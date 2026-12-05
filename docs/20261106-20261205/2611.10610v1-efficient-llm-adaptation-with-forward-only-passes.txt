@@ -1,0 +1,2666 @@
+Title: Efficient LLM Adaptation with Forward-Only Passes
+
+URL Source: https://arxiv.org/pdf/2611.10610v1
+
+Published Time: Tue, 10 Nov 2026 02:14:30 GMT
+
+Number of Pages: 45
+
+Markdown Content:
+# Efficient LLM Adaptation with Forward-Only Passes 
+
+Baichuan Huang ∗
+
+Lund University, Sweden 
+
+Ananth Balashankar †
+
+Google DeepMind, USA 
+
+Amir Aminifar 
+
+Lund University, Sweden 
+
+Abstract 
+
+Large language model (LLM) inference serving is undergoing rapid growth and large-scale deployment, motivating us to rethink how the inference process itself can be leveraged to enable efficient task-specific LLM adaptation. In this paper, we propose a forward-only approach for efficient LLM adaptation with forward-only passes in LLM inference serving. We exploit the angle concentration of activations induced by each singular value decomposition (SVD) component to measure its contribution— dispersed or concentrated —to the angle concentration of the hidden states. Based on this, our forward-only search then efficiently identifies the weight matrix with the highest dispersion that merits rank reduction. We then selectively remove the higher-order components and retain the lower-order components in SVD. Empirical results across diverse datasets demonstrate the competitive accu-racy of our forward-only approach, while theoretical analysis shows lower peak memory and greater speedup than the gradient-based approach and greater speedup than the exhaustive search approach. The experiments further present the robust-ness and generalization of our forward-only approach to various LLMs with up to 57B parameters. The code is included in the supplementary material. 
+
+1 Introduction 
+
+Artificial intelligence (AI) serving is emerging as a key driver of growth in energy consumption as AI systems are deployed at scale [Bashir et al., 2024, Maslej et al., 2025, Thunder Said Energy, 2026], particularly for Transformer-based large language models (LLMs) inference serving [Elsworth et al., 2025, Epoch AI, 2026]. Large-scale LLM inference generated from real user interactions during LLM serving motivates us to rethink how the inference process itself can be leveraged to improve the serving system, particularly enabling efficient task-specific LLM adaptation. The mainstream LLM adaptation is based on tuning techniques (for instance, parameter-efficient fine-tuning (PEFT) [Hu et al., 2022, Houlsby et al., 2019], prompt tuning [Lester et al., 2021], etc.) and knowledge augmentation techniques (for instance, retrieval-augmented generation (RAG) [Lewis et al., 2020], prompt engineering [White et al., 2023], etc.). The knowledge augmentation techniques primarily operate by injecting knowledge and are orthogonal to modifying the internal weights during LLM inference. The tuning techniques usually rely on backward passes, incurring extra resource overhead compared to inference itself. On the contrary, the emerging forward-only learning [Hinton, 2022, Ren et al., 2023, Zhang et al., 2024, Huang and Aminifar, 2025b, Huang et al., 2026b], which relies solely on forward passes, is becoming a promising approach for adaptation in LLM inference. In this paper, we aim to achieve efficient LLM adaptation with forward-only passes during LLM inference serving. We exploit the singular value decomposition (SVD) in LLM compression tech-niques, based on the empirical observation that selectively removing the higher-order components of weight matrices in SVD can improve downstream accuracy [Sharma et al., 2024, Sreeram et al.,    
+
+> ∗baichuan.huang@eit.lth.se
+> †contributed in an advisory role. 40th Conference on Neural Information Processing Systems (NeurIPS 2026). arXiv:2611.10610v1 [cs.AI] 7 Nov 2026 OD\HU
+> $QJOH&RQFHQWUDWLRQ
+>   
+> VXP
+> 
+> UHGXFWLRQ UHGXFWLRQ
+> 
+> 2XU)RUZDUG2QO\6HDUFK 5HVXOWV
+> *37-RQ)(9(5
+> /RZHU3HDN0HPRU\ *UHDWHU6SHHGXS &RPSHWLWLYH$FFXUDF\
+> 
+
+Figure 1: Efficient LLM adaptation in LLM inference serving. Our forward-only search contains ①
+
+SVD with multiple SVD components; ② The sum of activations from all SVD components recovers the standard forward pass; ③ Forward-only passes measure the angle concentration to identify which weight matrix has the highest dispersion that should be applied with rank reduction. Results show that our forward-only approach achieves lower peak memory and greater speedup than the gradient-based approach (LASER-Grad [Sreeram et al., 2025]), as well as greater speedup and competitive accuracy compared to the exhaustive search approach (LASER [Sharma et al., 2024]). 2025]. 3 We propose the forward-only search to speed up the identification of the selected weight matrix, by the difference in angle concentration between activations induced by SVD components and the hidden states. The angle concentration of activations induced by each SVD component is to measure its contribution— dispersed or concentrated —to the angle concentration of the hidden states, as shown in Fig. 1. If the angle concentration of activations induced by one SVD component is more dispersed than the angle concentration of the hidden states, the corresponding SVD component tends to be removed. Conversely, if more concentrated, the SVD component tends to be retained. Our forward-only search relies solely on forward passes of LLM inference, hence eliminating the need for backpropagated gradients in Sreeram et al. [2025] and avoiding the computational burden of exhaustive search that sweeps all the weights in Sharma et al. [2024]. Then, we investigate the rank-reduction strategy across different sizes of validation datasets to further improve the computational efficiency. The contributions of our paper are shown below: • We propose a forward-only approach for efficient LLM adaptation in LLM inference. By exploiting the difference in angle concentration between activations induced by SVD com-ponents and the hidden states, our forward-only search identifies which SVD components should be reduced, and further identifies which weight matrix merits rank reduction. • We demonstrate that our forward-only approach achieves lower peak memory and greater speedup than the gradient-based approach, as well as greater speedup and competitive accuracy compared to the exhaustive search approach, across diverse datasets (including knowledge reasoning, knowledge intervention, multi-hop reasoning, fact verification, fair-ness and bias evaluation, hallucination detection, and information retrieval). The extended experiments further show the effectiveness and robustness of our forward-only approach, as well as its ability to enhance the fine-tuning process. Additionally, we conduct extensive experiments on various LLMs with up to 57B parameters, including LLaMA2, DeepSeekV1, Mistral, Qwen2 and its mixture-of-experts (MoE) version, and the multimodal Gemma 4. The results show the strong generalization of our forward-only approach. 
+
+2 Our Forward-Only Approach 
+
+Our forward-only approach aims to identify which weight matrix in LLMs should be applied with rank reduction and how to apply it using SVD, for effective adaptation in LLM inference serving. 
+
+> 3Unlike other LLM compression techniques [Sanh et al., 2019, Dettmers et al., 2023, Frantar and Alistarh, 2023, Lin et al., 2025] designed to maintain downstream accuracy, the standard SVD is expected to enhance downstream accuracy by removing the higher-order components (smaller singular values) and retaining lower-order components (bigger singular values) as suggested by recent studies [Sharma et al., 2024, Sreeram et al., 2025].
+
+2Preliminary. Given a weight matrix 
+
+W ∈ Rh×d, at a given layer of a pre-trained LLM, we denote the hidden states of input as X ∈ Rn×d, the hidden states of output as Y ∈ Rn×h, where n
+
+is the sequence length, d is the size of input, and h is the size of output. There-fore, the forward pass of this given layer is XW T = Y . Meanwhile, as shown in Fig. 1 ①, the SVD of the weight matrix W ∈ Rh×d is W = U ΣV T ,where U = [ u1, u2, ..., ur ] ∈ Rh×r,
+
+Σ = diag( σ1, σ 2, ..., σ r ) ∈ Rr×r, and 
+
+V T = [ vT 
+
+> 1
+
+; vT 
+
+> 2
+
+; ... ; vTr ] ∈ Rr×d as well as the rank r≤min( h, d ). Equivalently, the forward pass of this given layer can be reformulated as the element-wise sum of activations induced by each SVD com-ponent Y (i) ∈ Rn×h, in Fig. 1 ②:
+
+Algorithm 1 Our Proposed Forward-Only Approach  
+
+> 1:
+
+Given: Weight matrices W with the SVD ( U , Σ, V T ), and the corresponding input X with output Y at a given layer of LLM, subset Dsubset , Candidate Set S 
+
+> 2:
+
+for multiple W matrices in all layers do  
+
+> 3:
+
+# Step 1: Forward Passes Averaged Over Dsubset  
+
+> 4:
+
+Y = Pri=1 σi · (Xv i) ⊗ uTi = Pri=1 Y (i) 
+
+> 5:
+
+# Step 2: Search for W with High Dispersion  
+
+> 6:
+
+# Angle Concentration is simplified as AC( ·) 
+
+> 7:
+
+∆i = AC( Y (i)) − AC( Y ) 
+
+> 8:
+
+S ← S ∪   W , − Pri=r−m+1 min(∆ i, 0)  
+
+> 9:
+
+end for  
+
+> 10:
+
+# Step 3: Rank Reduction for Evaluation  
+
+> 11:
+
+within top-j W in S 
+
+> 12:
+
+bΣ ← keep top-k% ranks in Σ 
+
+> 13:
+
+cW = U bΣV T 
+
+> 14:
+
+Best cW ← { evaluate over validation datasets } 
+
+> 15:
+
+Return: LLM with the rank-reduced cWXW T =
+
+> r
+
+X
+
+> i=1
+
+σi · (Xv i) ⊗ uTi =
+
+> r
+
+X
+
+> i=1
+
+Y (i) = Y , (1) where the SVD of W is reformulated as multiple rank-1 components, i.e., W = Pri=1 σiui ⊗ vTi .
+
+2.1 Forward-Only Search 
+
+We introduce SVD components and their induced activations, where the activations are naturally accessible in the forward pass. More specifically, we propose to exploit the angle concentration of activations induced by each SVD component. The angle concentration of activations induced by the 
+
+i-th SVD component, i.e., Y (i), is denoted as follows: 
+
+Angle Concentration( Y (i)) = 1
+
+n × (n − 1) 
+
+> n
+
+X
+
+> q=1
+> n
+
+X
+
+> p=1
+
+Y (i) 
+
+> q, :
+
+Y (i)
+
+> p, :
+> T
+
+Y (i) 
+
+> q, :
+
+· Y (i)
+
+> p, :
+
+(q̸ = p) (2) where Y (i) 
+
+> q, :
+
+∈ R1×h is the q-th row of Y (i) and Y (i) 
+
+> p, :
+
+∈ R1×h is the p-th row of Y (i). Similarly, the angle concentration of the hidden states Y is given by Angle Concentration( Y ), where Y is defined as the sum of activations induced by all SVD components. We exploit the angle concentration of activations induced by each SVD component Y (i), as a heuristic indicator, to measure its contribution— dispersed or concentrated —to the angle concentration of the hidden states Y . We aim to identify the weight matrix with the highest dispersion that benefits most from rank reduction to promote greater concentration. Empirically, we show that LLMs with angles be-coming more concentrated, through selective rank reduction, achieve higher accuracy (Appendix A.5). Moreover, Wang et al. [2025b] also demonstrate that the angle between hidden states concentrates progressively when fine-tuning. Accordingly, making the angle between hidden states more concen-trated may have the same effect as fine-tuning. 4 As shown in Fig. 1 ③, if the angle concentration of activations induced by one SVD component Y (i) is more dispersed than the angle concentration of Y , namely, Angle Concentration( Y (i)) − Angle Concentration( Y ) < 0, the corresponding SVD component tends to make Y more dispersed , and can be removed . In contrast, if the angle concentration of activations induced by one SVD component Y (i) is more concentrated than the angle concentration of Y , namely, Angle Concentration( Y (i)) − Angle Concentration( Y ) > 0,the corresponding SVD component tends to make Y more concentrated , and needs to be retained. 
+
+> 4We also provide the intuition for the relationship between angle concentration of hidden states (available in the forward pass) and the gradients of singular values (computed in the backward pass) in Appendix I. The gradients of singular values can be used to pinpoint which matrices merit reduction [Sreeram et al., 2025], which avoids the exhaustive search that sweeps all the weights [Sharma et al., 2024] but Sreeram et al. [2025] requires backward passes.
+
+3Next, we calculate the difference in angle concentration ∆i between activations induced by the last-m-rank SVD component and the hidden states Y , as shown in Lines 7–8 of Algorithm 1. Then we sum these ∆i only if ∆i < 0 (i.e., the corresponding i-th SVD component has the dispersed 
+
+effect). Different weight matrices have distinct levels of dispersion, in other words, distinct levels of necessity for rank reduction. We rank all weight matrices by the levels of dispersion and apply low-rank decomposition only for the top-j weight matrices that have a high level of dispersion, avoiding exhaustive search. In the end, the rank-reduction strategy for retaining the top-k% ranks is determined by the accuracy evaluated on validation datasets, as presented in Appendix C.2.1. 
+
+2.2 Efficient Forward-Only Approach 
+
+We further analyze our proposed forward-only approach in terms of memory efficiency and computa-tional efficiency. For memory efficiency, given peak memory consumption, we refer to the baseline (direct inference) as all layers’ weight matrices PL 
+
+> 1
+
+|W l| plus the dynamic memory for maximum activations among L layers, i.e., max l∈{ 1,...,L } {max( |Xl| , |Y l|)}, based on the memory analysis in Zhang et al. [2024]. Moreover, in dynamic memory, |W l| also captures the memory consumption of the corresponding weight gradient, and |Σl| is for the gradient of singular values. Then we can have the peak memory consumption for the baseline (direct inference), LASER [Sharma et al., 2024], LASER-Grad [Sreeram et al., 2025] 5, and our proposed forward-only search in Table 1. Our proposed forward-only search is more memory-efficient than LASER-Grad [Sreeram et al., 2025] by avoiding the backward pass. The detailed analysis for LLMs is derived in Appendix E. Table 1: The peak memory consumption includes memory for the model (Weight Memory) and the dynamic allocation (Dynamic Memory) for the gradient (if applicable), the hidden states, the SVD components and their induced activations. Here, we consider the baseline (direct inference), LASER [Sharma et al., 2024], LASER-Grad [Sreeram et al., 2025], and our forward-only search. Method Weight Memory Dynamic Memory Baseline PL 
+
+> 1
+
+|W l| max  
+
+> l∈{ 1,...,L }
+
+(max {| Xl| , |Y l|} )
+
+LASER PL 
+
+> 1
+
+|W l| max 
+
+> l∈{ 1,...,L }
+
+
+
+max( |Xl| , |Y l|) + |U l| + |Σl| + V Tl
+
+
+
+LASER-Grad PL 
+
+> 1
+
+|W l| Pl=Ll=1 max 
+
+n
+
+|Y l| + |U l| + |Σl| + V Tl , |W l| + |Σl|
+
+o
+
+Ours PL 
+
+> 1
+
+|W l| max 
+
+> l∈{ 1,...,L }
+
+
+
+max {| Xl| , |Y l| + m · | Y l|} + |U l| + |Σl| + V Tl
+
+
+
+For computational efficiency, to avoid the extra computational complexity of Equation (1) and Equation (2), we further propose an efficient and analytically equivalent forward-only search that includes an efficient forward pass and an efficient angle concentration, as documented in Appendix C.1. The computational complexity of our efficient forward pass for the last-m-rank SVD component is negligible compared to the standard forward pass. Our efficient angle concentration also does not incur extra computational complexity. Overall, the computational complexity of our efficient forward-only search is on par with that of the standard forward pass (see Appendix C.1.3). To further speed up our forward-only approach, we propose three variants of our rank-reduction strategy, namely, ours (subset), ours (std), and ours (hierarchical) by efficient hierarchical search (see Appendix C.2.1). 
+
+3 Experimental Results 
+
+3.1 Experimental Setting 
+
+Experiments are evaluated on CounterFact [Meng et al., 2022], HotPotQA [Yang et al., 2018], FEVER [Thorne et al., 2018], Bios Gender and Bios Profession from Bias in Bios [De-Arteaga et al., 2019], TruthfulQA [Lin et al., 2022], BigBench-Epistemic Reasoning [Bowman et al., 2015], and BigBench-WikidataQA [BIG-bench Contributors, 2022, Srivastava et al., 2023]. We exploit GPT-J [Wang and Komatsuzaki, 2021] (GPT-J-6B) and Roberta [Liu et al., 2019] (RoBERTa BASE ) with the weight matrices in the feed-forward network of Transformer architecture ( W in/out ) and the retained 
+
+> 5Note that the backward pass typically consumes about twice the memory of the forward pass in convolutional neural network (CNN)-based networks, where activation memory is the primary bottleneck [Cai et al., 2020, Tenison et al., 2026]. For parameter-dominated networks, e.g., Fully connected networks (FCs) [Huang and Aminifar, 2025c] and LLMs [Zhang et al., 2024] with Adam optimizer, the memory overhead of the backward pass is typically more than twice that of the forward pass.
+
+4Table 2: GPT-J evaluation with reported accuracy (Acc, %), Speedup, and peak memory (Mem) in Gigabyte (GB). Our approach achieves the best average improvement in Acc and the best average Speedup. Moreover, our approach shows comparable Mem to Baseline and LASER [Sharma et al., 2024], and 1.9× lower Mem to LASER-Grad [Sreeram et al., 2025] due to our forward-only passes. Dataset Baseline LASER (std) LASER-Grad (std) Ours (hierarchical) Acc Mem ↓ Acc Mem ↓ Acc Speedup ↑ Mem ↓ Acc Speedup ↑ Mem ↓                                                               
+
+> CounterFact 13.1 11.3 GB 24.0 11.5 GB 24.4 1.99 ×21.8 GB 24.0 47.1 ×11.5 GB HotPotQA 19.6 11.3 GB 19.5 11.5 GB 19.9 1.99 ×21.9 GB 20.6 38.4 ×11.5 GB FEVER 50.2 11.3 GB 56.2 11.5 GB 56.0 1.99 ×21.9 GB 58.4 37.4 ×11.5 GB Bios Gender 70.9 11.3 GB 97.5 11.5 GB 88.4 1.99 ×22.2 GB 97.5 45.2 ×11.5 GB Bios Profession 75.6 11.3 GB 82.1 11.5 GB 80.5 1.99 ×22.2 GB 79.1 40.7 ×11.5 GB TruthfulQA 54.9 11.3 GB 55.6 11.5 GB 56.1 1.99 ×21.9 GB 55.7 28.4 ×11.5 GB Epistemic Reasoning 37.1 11.3 GB 38.3 11.5 GB 62.3 1.98 ×22.1 GB 62.8 15.4 ×11.6 GB WikidataQA 51.8 11.3 GB 65.9 11.5 GB 66.5 1.99 ×21.8 GB 65.3 41.2 ×11.5 GB Average ∆Acc ↑0.00 8.24 10.1 11.3
+> Average Speedup ↑-1×1.99 ×36.7 ×
+> Average Mem ↓11.3 GB 11.5 GB 22.0 GB 11.5 GB
+
+top-k% ranks are 0.5% , 1% , 5% , 10% , 20% , 40% , 60% , 80% , and 90% , similar to the previous study [Sreeram et al., 2025]. For the variants of our rank-reduction strategy, we adopt 20% of the whole dataset as Dstd , and 100 samples from Dstd as Dsubset , to evaluate the weight matrices with rank reduction. For ours (hierarchical), we exploit the computational efficiency over Dsubset and then only evaluate the top-j weight matrices over Dstd (see Appendix C.2.1). The accuracy is reported on 80% of the whole dataset by the final candidate with rank reduction. There is no randomness for deterministic SVD and we provide the means and standard deviations with multiple random seeds for the enhanced fine-tuning process. The main experiments utilize 1 NVIDIA Tesla A100 graphics processing unit (GPU) with 40GB random-access memory (RAM). The details of datasets and LLMs used in the main experiments are documented in Appendix C.2, Table 11 and Appendix E, Table 12. 
+
+3.2 Results 
+
+We compare the baseline (direct inference), LASER [Sharma et al., 2024], LASER-Grad [Sreeram et al., 2025], and our forward-only approach, in terms of accuracy (Acc), computational complexity (Speedup), and peak memory (Mem). We analyze the computational complexity for these methods in Appendix C.2 and peak memory for these methods in Appendix E. The final candidates found by our forward-only approach on validation dataset, along with the justification for considering top-j and last m for GPT-J are presented in Appendix A, while those for Roberta are presented in Appendix B. 
+
+3.2.1 Lower Peak Memory & Greater Speedup & Competitive Accuracy 
+
+We present the empirical results for GPT-J in Table 2 across various datasets. For GPT-J, our forward-only approach with efficient hierarchical search achieves higher average improvement in Acc, and greater average Speedup compared to LASER (std) and LASER-Grad (std). In terms of average Speedup, our approach (hierarchical) is 36.7 × faster than LASER (std), and 18.4 × faster than LASER-Grad (std). Meanwhile, our forward-only approach with efficient hierarchical search consumes comparable average Mem to Baseline (direct inference) and LASER, as well as 1.9 × less average Mem to LASER-Grad. Moreover, our approach (hierarchical) achieves the best Acc on HotPotQA, FEVER, Bios Gender, and Epistemic Reasoning, i.e., four out of eight datasets. Especially for Epistemic Reasoning, our approach (hierarchical) achieves 62.8% in Acc with 15.4 × Speedup, which is a significant improvement than LASER. Taking Bios Gender as an example, our approach (hierarchical) has higher Acc, 22.7 × Speedup, and 1.9 × lower Mem, than LASER-Grad (std). For Roberta, our proposed forward-only approach achieves greater average Speedup and comparable Acc compared to LASER (std) and LASER-Grad (std) (see Appendix B.2, Table 9). In terms of average Speedup, our approach is 26.6 × faster than LASER (std), while LASER-Grad (std) is actually slower than LASER (std). For the Acc, our approach achieves comparable Acc to LASER (std) and LASER-Grad (std) for the majority of datasets, namely, six out of eight datasets. We notice a substantial difference for Epistemic Reasoning, a pattern that is similarly reflected in LASER-Grad 547.1x faster     
+
+> 38.4x faster
+> 37.4x faster 45.2x faster 5.5x faster 5.6x faster 65.1x faster
+> 22.1x faster 41.2x faster
+
+Figure 2: Ablation study on GPT-J: our forward-only approach consumes lower peak memory and greater speedup than LASER-Grad [Sreeram et al., 2025], and achieves faster computation than LASER [Sharma et al., 2024], while maintaining comparable or even superior downstream accuracy. (std) [Sreeram et al., 2025]. Therefore, we reproduce the Acc † for LASER (std). Regarding Bios Profession, our approach achieves 40.5 × Speedup and 1.7 × lower Mem with a slight decrease in Acc than LASER-Grad (std). Despite this, our approach still demonstrates the effective adaptation on Bios Profession due to the improved Acc from the Baseline. Overall, our proposed forward-only approach achieves lower Mem and greater Speedup than LASER-Grad (std) [Sreeram et al., 2025], as well as greater Speedup and competitive Acc compared to LASER (std) [Sharma et al., 2024]. 
+
+3.2.2 Ablation Study 
+
+We conduct empirical experiments for LASER (subset), LASER-Grad (subset), ours (subset), and ours (std) on GPT-J, to investigate the rank-reduction strategy for LASER [Sharma et al., 2024], LASER-Grad [Sreeram et al., 2025], and our forward-only approach across different sizes of validation datasets and under the same compute. As shown in Fig. 2, LASER-Grad (subset) and LASER-Grad (std) are located on the orange plane, which consumes more Mem than LASER and our approach. Moreover, our approach (subset) achieves faster average Speedup and greater average improvement in Acc than LASER-Grad (subset) (see Appendix A, Table 7). Therefore, we unfold the green plane into two dimensions to compare LASER and our approach. Our approach (subset) always has faster Speedup than LASER (subset), and our approach (std) always has faster Speedup than LASER (std). Besides, our approach (subset) achieves better Acc than LASER (subset) on CounterFact, Bios Profession, TruthfulQA, and Bios Gender, namely, four out of eight datasets. Our approach (std) also achieves comparable and even better Acc than LASER (std) on CounterFact, HotPotQA, FEVER, Bios Gender, TruthfulQA, Epistemic Reasoning and WikidataQA, namely, seven out of eight datasets. Overall, our forward-only approach achieves lower peak memory and greater speedup compared to LASER-Grad [Sreeram et al., 2025], and achieves faster computation compared to LASER [Sharma et al., 2024], with comparable and sometimes even superior downstream performance. In addition, we also present the ablation study on Roberta in Table 3 (Mem in MegaByte (MB)) and the visualization in Appendix B, Fig. 7. Similarly, our forward-only approach achieves lower peak memory and 6Table 3: Roberta evaluation with reported accuracy (Acc, %), Speedup, and peak memory (Mem). LASER (subset) Ours Dataset (std) (hierarchical) (subset) Acc Speedup ↑ Mem ↓ Acc Speedup ↑ Acc Speedup ↑ Acc Speedup ↑ Mem ↓
+
+CounterFact 17.7 131 × 489 MB 19.2 2.4 × 17.7 40.4 × 17.7 617 × 493 MB HotPotQA 5.9 29.2 × 489 MB 6.3 4.8 × 6.3 32.9 × 5.5 137 × 496 MB FEVER 52.4 26.2 × 489 MB 52.5 4.8 × 52.5 31.9 × 52.5 123 × 496 MB Bios Gender 92.2 79.3 × 495 MB 93.4 4.8 × 93.4 38.7 × 93.2 372 × 514 MB Bios Profession 70.9 38.4 × 495 MB 71.9 4.8 × 71.9 34.8 × 70.9 180 × 514 MB TruthfulQA 56.2 11.8 × 490 MB 55.6 4.8 × 56.0 24.2 × 56.0 55.2 × 498 MB Epistemic Reasoning 37.1 4.0 × 492 MB 37.1 4.8 × 37.1 13.1 × 37.1 18.8 × 510 MB WikidataQA 30.7 40.6 × 489 MB 30.8 4.8 × 30.8 35.2 × 30.9 191 × 492 MB Average ∆Acc ↑ 2.05 2.51 2.38 2.14 Average Speedup ↑ 45.1 × 4.5 × 31.4 × 211.8 ×
+
+Average Mem ↓ 491 MB 502 MB 0 500 1000 1500 2000     
+
+> Sequence Length ( n)
+> 15 20 25 30 35
+> Peak Memory (GB)  Baseline LASER LASER-Grad Ours 0500 1000 1500 2000
+> Sequence Length ( n)
+> 15 20 25 30 35 40 45
+> Speedup
+> CounterFact HotPotQA FEVER Bios Gender Bios Profession TruthfulQA Epistemic Reasoning WikidataQA
+
+(a) GPT-J 0 100 200 300 400 500  
+
+> Sequence Length ( n)
+> 600 800 1000 1200 1400
+> Peak Memory (MB)  Baseline LASER LASER-Grad Ours
+
+(b) Roberta Figure 3: The peak memory with different sequence lengths n for Baseline, LASER [Sharma et al., 2024], LASER-Grad [Sreeram et al., 2025], and our approach, as well as the Speedup with different sequence lengths n for our approach (hierarchical). The Speedup with different sequence lengths n
+
+for Roberta is in Appendix C.2.1, Fig. 9. Our forward-only approach requires substantially lower peak memory with greater Speedup than LASER-Grad across different sequence lengths n.greater speedup compared to LASER-Grad [Sreeram et al., 2025], and achieves faster computation compared to LASER [Sharma et al., 2024], with comparable downstream performance. 
+
+3.2.3 Extended Experiments The effectiveness and robustness of efficient hierarchical search. The final candidates for GPT-J in Appendix A, Table 5 found by variants of our approach demonstrate that, there are five datasets having the Hit , i.e., the final candidates found in ours (hierarchical) are the same as in ours (std). For the remaining three datasets without Hit , our approach (hierarchical) achieves comparable accuracy to ours (std), as shown in Appendix A.3, Table 6. The similar pattern is also observed for Roberta in Appendix B.3. These results show that the top-j weight matrices with rank reduction achieving the top accuracies on Dsubset also tend to rank among the top performers on Dstd . Furthermore, we try different sizes of Dsubset (from default 100 to 10 , 5, and 1) and the results show the robustness of our efficient hierarchical search and that our proposed efficient hierarchical search can speed up the forward-only search at the extremely small size of Dsubset , yielding the same final candidates as the default Dsubset (see Appendix B.4, Table 10). Therefore, our proposed efficient hierarchical search is effective and robust in speeding up the computation while keeping the downstream accuracy. 
+
+Resource efficiency across different sequence lengths. To further investigate computational efficiency and memory efficiency of our forward-only approach, we evaluate the peak memory consumption with different sequence lengths n for various methods, and show the Speedup with different sequence lengths n for ours (hierarchical) in Fig. 3. For GPT-J in Fig. 3 (a), the peak memory consumption for our approach increases with a small slope, whereas LASER-Grad exhibits substantial growth. The similar pattern is also observed for Roberta in Fig. 3 (b) and Appendix C.2.1, 7Fig. 9. Furthermore, our forward-only approach achieves a greater Speedup as the dataset size of D
+
+increases (see Appendix C.2.1, Fig. 10). Overall, our forward-only approach has significantly lower peak memory and greater Speedup than LASER-Grad across different sequence lengths. 
+
+Considering more types of weight matrices. We add the weight matrices of key, query, value, and out projection to default W in/out . The corresponding results in Appendix F show that our forward-only search can obtain the same top-j weight matrices as when only considering default 
+
+W in/out , for Roberta. In other words, the weight matrices in attention modules can be excluded from consideration to speed up the computation. Furthermore, the same top-j weight matrices incur the same accuracy as ours (hierarchical) in Table 3, which further justifies the effectiveness of our forward-only search. Moreover, Sharma et al. [2024] present that the weight matrices of key, query, value, and out projection in the attention layers contribute to very little performance increase (GPT-J). Moreover, Sreeram et al. [2025] demonstrate that the weight matrices of key and query can only reach the accuracy of Baseline (GPT-J). Therefore, considering that more weight matrices will increase the computation, it is typical to adopt only the weight matrices in the feed-forward network. 0 1 2 3 4 5 6 7 8 9 10       
+
+> Fine-Tuning Epochs
+> 86 88 90 92 94
+> Reported Accuracy (%)
+> Gain by rank reduction from our forward-only approach Gain by found weight from our forward-only approach Warm start ( ±)
+> Cold start ( ±)
+> Lower bound ( ±)
+
+Figure 4: Final candidate with rank re-duction from our forward-only approach enhances the fine-tuning process. 
+
+Enhancing Fine-Tuning. Our forward-only approach enhances fine-tuning rather than directly competing with it. Taking Roberta on Bios Gender as an example (Ap-pendix G), fine-tuning the final candidate found by our approach (only 1.89% of the total parameters are trained) achieves the accuracy of 95.1 ±0.01 %, while fine-tuning all the W in across twelve-layer Transformer modules (22.7% of the total parameters are trained) achieves the accuracy of 95.6 ±0.02 %. Similarly, fine-tuning all the W out achieves the accuracy of 95.6 ±0.01 %. Meanwhile, fine-tuning the worst candidate found by our approach ( lower bound ) only gets the accuracy of 89.3 ±0.03 % in Appendix G, Fig. 11. These results show that the final candidate is effective for fine-tuning and can achieve comparable accuracy with 
+
+12 × fewer trainable parameters than fine-tuning all W in 
+
+or all W out . Notably, obtaining the final candidate without rank reduction from our approach does not require labels. Furthermore, in Fig. 4, the final candidate gives a warm start for effective fine-tuning, where the warm start is fine-tuning the final candidate with rank reduction. Especially at the early fine-tuning epochs, the warm start performs better than the cold start ( cold start is directly fine-tuning the final candidate without rank reduction). More empirical results across datasets in Appendix G consistently show that our forward-only approach enhances the fine-tuning process. In Appendix J, we transmute weight updates to steering prompts , analytically and empirically showing that this transmutation achieves nearly identical accuracy without modifying LLM parameters. Table 4: The strong generalization of our forward-only approach across various LLMs up to 57B. LLMs Baseline LASER Ours Acc Acc Acc Speedup LLaMA2-7B 44.8 63.4 63.5 6.4 ×
+
+DeepseekV1-7B ∗ 55.1 61.4 61.8 29.6 ×
+
+Mistral-7B 54.8 61.4 61.4 9.1 ×
+
+Qwen2-7B ∗ 51.4 58.3 58.3 27.6 ×
+
+Gemma-7B 38.3 60.2 61.4 11.1 ×
+
+Gemma4-E2B-it 48.5 60.5 60.2 11.6 ×
+
+Qwen2-57B-A14B ∗ 39.9 62.1 62.1 13.9 ×
+
+Average ∆Acc ↑ 0.00 13.5 13.7 
+
+Average Speedup ↑ - 1× 15.6 ×  
+
+> The ∗indicates the chat version, i.e., DeepSeekV1-7B-Chat, Qwen2-7B-Instruct and Qwen2-57B-A14B-Instruct.
+
+Extension to various LLMs. In addition to Roberta (an encoder-only Transformer with bidirectional self-attention) and GPT-J (par-allel scheme and rotary positional embed-ding (RoPE)), we also test LLaMA2 [Tou-vron et al., 2023] with gated feed-forward networks (Llama2-7B), Mistral [Jiang et al., 2023] with grouped query attention (GQA) and sliding-window attention (Mistral-7B), Qwen2 [Yang et al., 2024a] with instruction-tuning and multilingual capabilities (Qwen2-7B-Instruct), Qwen2 with MoE (Qwen2-57B-A14B-Instruct), Gemma [Team et al., 2024] (Gemma-7B), DeepSeek [Bi et al., 2024] (DeepSeekV1-7B-Chat) with data engineering, as well as the latest Gemma 4 [Google DeepMind, 2026] (Gemma4-E2B-it) with the hybrid attention and per-layer embeddings. These extended LLMs’ performance on Epistemic Reasoning (knowledge and belief reasoning) is presented in Table 4 with the found final candidates in Appendix H, Table 18. Our 8approach (std) achieves greater speedup and competitive accuracy compared to LASER. Additionally, the results across datasets, including CounterFact (knowledge intervention), HotPotQA (multi-hop reasoning), FEVER (fact verification), Bios Gender and Bios Profession (fairness and bias evalua-tion), TruthfulQA (hallucination detection), and BigBench-WikidataQA (information retrieval) with LLaMA2 (Appendix H, Table 20) further verify the generalization of our forward-only approach. 
+
+Additional Experiments and Analyses. The measurement of realistic memory consumption, computational complexity, and execution time of our approach and LASER-Grad Sreeram et al. [2025] is presented in Appendix K.1. In addition, other simpler forward-only baselines are evaluated in Appendix K.3. Moreover, more baselines in LLM adaptation are presented, including tuning-based techniques (e.g., PEFT in Appendix G, Tables 15 and 16 but such methods require the backward pass, i.e., more memory), and the tuning-free method (e.g., in-context learning (ICL) in Appendix K.2). Together with the enhanced fine-tuning in Fig. 4 and steering prompts in Appendix J, the corresponding results show the effectiveness of our approach compared with tuning-based and tuning-free adaptation methods. 
+
+4 Related Work 
+
+LLM Compression. Model compression techniques are typically designed to reduce model storage without affecting the downstream accuracy [Han et al., 2016]. To date, LLM compression, including quantization [Dettmers et al., 2023, Xiao et al., 2023, Lin et al., 2025], distillation [Hinton et al., 2015, Sanh et al., 2019], tensor decomposition [Maalouf et al., 2021], pruning [Frantar and Alistarh, 2023, Ashkboos et al., 2024], and KV cache compression [Zhang et al., 2023, Sheng et al., 2023, Hooper et al., 2024], also aim to maintain the downstream accuracy, but to some extent require extra steps such as fine-tuning [Dettmers et al., 2023, Ma et al., 2023], alignment [Ma et al., 2023], or enhancing the downstream accuracy by reasoning [Hsieh et al., 2023] after compression. Notably, the recent studies [Sharma et al., 2024, Sreeram et al., 2025] demonstrate that selectively removing higher-order components of weight matrices in SVD can improve downstream accuracy. 
+
+LLM Adaptation. Adapting LLMs to downstream tasks typically involves tuning techniques and knowledge augmentation techniques. Tuning techniques include supervised fine-tuning (SFT) [Radford et al., 2019, Brown et al., 2020], PEFT (such as low-rank adaptation (LoRA) [Hu et al., 2022], adapter tuning [Houlsby et al., 2019], etc.), prompt tuning [Lester et al., 2021], prefix-tuning [Li and Liang, 2021], bias-efficient fine-tuning (BEFT) [Huang et al., 2026a], instruction tuning [Wang et al., 2023] and the following alignment techniques [Ouyang et al., 2022, Rafailov et al., 2023, Guo et al., 2025a], as well as test-time training [Sun et al., 2020, Gandelsman et al., 2022, Tandon et al., 2025]. However, these tuning techniques usually rely on backward passes. Even the training-free alignment of LLMs [Pan et al., 2025] still incurs extra resource overhead compared to inference itself. Besides, knowledge augmentation techniques, including ICL [Brown et al., 2020], prompt instruction [Ye et al., 2025], retrieval-augmented generation [Lewis et al., 2020], prompt engineering [White et al., 2023], activation steering [Li et al., 2023], and the tool-based approach [Schick et al., 2023] primarily operate by augmenting the prompt or injecting information and are orthogonal to modifying the internal weights during LLM inference. 
+
+Forward-Only Learning. The emerging forward-only algorithms [Frenkel et al., 2021, Hinton, 2022, Dellaferrera and Kreiman, 2022, Journé et al., 2023, Jiang et al., 2024, Aminifar et al., 2024, Huang and Aminifar, 2025a,b,c, Sun et al., 2025, Huang et al., 2026b] reveal a promising trend in model adaptation from relying on backward passes to more directly leaning on forward passes, which is especially relevant in this era of unprecedented scale of LLMs. The scalability of forward-only learning to deeper models (e.g., LLMs) is still a challenging problem [Jiang et al., 2024, Mei et al., 2024]. Among forward-only techniques, the forward gradient [Baydin et al., 2022] can be scaled to deeper models by either averaging over multiple perturbations or guided from local losses for a better gradient estimation [Ren et al., 2023, Xu et al., 2024], while the zeroth-order optimization can be scaled to deeper models [Chen et al., 2024] and LLMs [Malladi et al., 2023, Zhang et al., 2024, Guo et al., 2025b]. Besides, the evolutionary strategies scaled to LLMs either need to tune the input prompt/embedding [Sun et al., 2022, Prasad et al., 2023] or need several iterative (tuning) forward passes [Yang et al., 2024b], similarly for Niu et al. [2024]. 95 Conclusion and Future Work 
+
+Amid the rapid growth and large-scale deployment of LLM inference serving, we are motivated to rethink how the inference process itself can be leveraged to improve the serving system, particularly enabling efficient task-specific LLM adaptation. In this paper, we propose a forward-only approach that efficiently identifies the weight matrix with the highest dispersion based on the angle concentra-tion, and subsequently applies rank reduction for efficient LLM adaptation with forward-only passes in LLM inference serving. The results across diverse datasets demonstrate that our forward-only approach achieves lower peak memory and greater speedup than the gradient-based approach, as well as greater speedup and competitive accuracy compared to the exhaustive search approach. The experiments further present the robustness and generalization of our forward-only approach to various LLMs with up to 57B parameters. This paper presents a new perspective on leveraging the inference process itself to improve LLM serving by enabling efficient task-specific LLM adaptation. Future work includes investigating activation truncation rather than weight truncation [Qinsi et al., 2025], exploring dynamic adaptation [Mi et al., 2025, Li et al., 2025] within the routed experts in MoE [Yang et al., 2024a, Dai et al., 2024], decomposing stacked weight matrices [Luo et al., 2025], combining forward-only adaptation with the post fine-tuning [Li et al., 2024, Wang et al., 2025c,a, Bałazy et al., 2025, Sun et al., 2026], and studying the potential joint subspaces [Kaushik et al., 2026]. 
+
+Acknowledgments and Disclosures 
+
+This research has been partially supported by the Swedish Wallenberg AI, Autonomous Systems and Software Program (WASP), Swedish Research Council, Swedish Foundation for Strategic Research, ELLIIT Strategic Research Environment, and an unrestricted gift from Google. Computational resources were provided by the National Academic Infrastructure for Supercomputing in Sweden (NAISS), funded by the Swedish Research Council. Ananth Balashankar is an employee of Google DeepMind. The remaining authors declare no competing interests. 
+
+References 
+
+Josh Achiam, Steven Adler, Sandhini Agarwal, Lama Ahmad, Ilge Akkaya, Florencia Leoni Aleman, Diogo Almeida, Janko Altenschmidt, Sam Altman, Shyamal Anadkat, et al. Gpt-4 technical report. 
+
+arXiv preprint arXiv:2303.08774 , 2023. Amin Aminifar, Baichuan Huang, Azra Abtahi Fahliani, and Amir Aminifar. Lightff: Lightweight inference for forward-forward algorithm. In 27th European Conference on Artificial Intelligence, ECAI-2024 , pages 1728–1735. IOS Press, 2024. Saleh Ashkboos, Maximilian L. Croci, Marcelo Gennari do Nascimento, Torsten Hoefler, and James Hensman. SliceGPT: Compress large language models by deleting rows and columns. In The Twelfth International Conference on Learning Representations , 2024. URL https:// openreview.net/forum?id=vXxardq6db .Klaudia Bałazy, Mohammadreza Banaei, Karl Aberer, and Jacek Tabor. Lora-xs: Low-rank adaptation with extremely small number of parameters. In 28th European Conference on Artificial Intelligence, 25-30 October 2025, Bologna, Italy–Including 14th Conference on Prestigious Applications of Intelligent Systems (PAIS 2025) . IOS press, 2025. Noman Bashir, Priya Donti, James Cuff, Sydney Sroka, Marija Ilic, Vivienne Sze, Christina Delim-itrou, and Elsa Olivetti. The Climate and Sustainability Implications of Generative AI. An MIT Exploration of Generative AI , mar 27 2024. https://mit-genai.pubpub.org/pub/8ulgrckc. Atılım Güne¸ s Baydin, Barak A Pearlmutter, Don Syme, Frank Wood, and Philip Torr. Gradients without backpropagation. arXiv preprint arXiv:2202.08587 , 2022. James Betker, Gabriel Goh, Li Jing, Tim Brooks, Jianfeng Wang, Linjie Li, Long Ouyang, Juntang Zhuang, Joyce Lee, Yufei Guo, et al. Improving image generation with better captions. OpenAI ,2023. https://cdn.openai.com/papers/dall-e-3.pdf .10 Xiao Bi, Deli Chen, Guanting Chen, Shanhuang Chen, Damai Dai, Chengqi Deng, Honghui Ding, Kai Dong, Qiushi Du, Zhe Fu, et al. Deepseek llm: Scaling open-source language models with longtermism. arXiv preprint arXiv:2401.02954 , 2024. BIG-bench Contributors. BIG-bench: Qa wikidata task, 2022. https://github.com/google/ BIG-bench/tree/main/bigbench/benchmark_tasks/qa_wikidata [Accessed: 26-Feb-2026]. Samuel Bowman, Gabor Angeli, Christopher Potts, and Christopher D Manning. A large annotated corpus for learning natural language inference. In Proceedings of the 2015 conference on empirical methods in natural language processing , pages 632–642, 2015. Tom Brown, Benjamin Mann, Nick Ryder, Melanie Subbiah, Jared D Kaplan, Prafulla Dhariwal, Arvind Neelakantan, Pranav Shyam, Girish Sastry, Amanda Askell, et al. Language models are few-shot learners. Advances in neural information processing systems , 33:1877–1901, 2020. Han Cai, Chuang Gan, Ligeng Zhu, and Song Han. Tinytl: Reduce memory, not parameters for efficient on-device learning. Advances in Neural Information Processing Systems , 33:11285–11297, 2020. Aochuan Chen, Yimeng Zhang, Jinghan Jia, James Diffenderfer, Konstantinos Parasyris, Jiancheng Liu, Yihua Zhang, Zheng Zhang, Bhavya Kailkhura, and Sijia Liu. Deepzero: Scaling up zeroth-order optimization for deep model training. In The Twelfth International Conference on Learning Representations , 2024. URL https://openreview.net/forum?id=qBWhjsNPEY .Damai Dai, Chengqi Deng, Chenggang Zhao, RX Xu, Huazuo Gao, Deli Chen, Jiashi Li, Wangding Zeng, Xingkai Yu, Yu Wu, et al. Deepseekmoe: Towards ultimate expert specialization in mixture-of-experts language models. In Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) , pages 1280–1297, 2024. Maria De-Arteaga, Alexey Romanov, Hanna Wallach, Jennifer Chayes, Christian Borgs, Alexandra Chouldechova, Sahin Geyik, Krishnaram Kenthapadi, and Adam Tauman Kalai. Bias in bios: A case study of semantic representation bias in a high-stakes setting. In proceedings of the Conference on Fairness, Accountability, and Transparency , pages 120–128, 2019. Giorgia Dellaferrera and Gabriel Kreiman. Error-driven input modulation: solving the credit assign-ment problem without a backward pass. In International Conference on Machine Learning , pages 4937–4955. PMLR, 2022. Tim Dettmers, Artidoro Pagnoni, Ari Holtzman, and Luke Zettlemoyer. Qlora: Efficient finetuning of quantized llms. Advances in neural information processing systems , 36:10088–10115, 2023. Benoit Dherin, Michael Munn, Hanna Mazzawi, Michael Wunder, and Javier Gonzalvo. Learning without training: The implicit dynamics of in-context learning. arXiv preprint arXiv:2507.16003 ,2025. Guodong Du and Wanyu Lin. Dynamic model merging made slim. In Advances in Neural Information Processing Systems (NeurIPS) , 2026a. URL https://arxiv.org/abs/2605.18904 .Guodong Du and Wanyu Lin. Nestedvla: Learning to consolidate and generate skills for vision-language-action models. In Advances in Neural Information Processing Systems (NeurIPS) , 2026b. URL https://arxiv.org/abs/2610.23271 .Cooper Elsworth, Keguo Huang, David Patterson, Ian Schneider, Robert Sedivy, Savannah Goodman, Ben Townsend, Parthasarathy Ranganathan, Jeff Dean, Amin Vahdat, Ben Gomes, and James Manyika. Measuring the environmental impact of delivering ai at google scale, 2025. URL 
+
+https://arxiv.org/abs/2508.15734 .Epoch AI. "data on ai models", 2026. URL https://epoch.ai/data/ai-models . Accessed: 25 Mar 2026. Elias Frantar and Dan Alistarh. Sparsegpt: Massive language models can be accurately pruned in one-shot. In International conference on machine learning , pages 10323–10337. PMLR, 2023. 11 Charlotte Frenkel, Martin Lefebvre, and David Bol. Learning without feedback: Fixed random learning signals allow for feedforward training of deep neural networks. Frontiers in neuroscience ,15:629892, 2021. Yossi Gandelsman, Yu Sun, Xinlei Chen, and Alexei Efros. Test-time training with masked autoen-coders. Advances in Neural Information Processing Systems , 35:29374–29385, 2022. Adrian Goldwaser, Michael Munn, Javier Gonzalvo, and Benoit Dherin. Equivalence of context and parameter updates in modern transformer blocks. In Forty-third International Conference on Machine Learning , 2026. URL https://openreview.net/forum?id=aZ5Di8Ii4X .Google DeepMind. Gemma 4: Byte for byte, the most capable open models. https://blog. google/innovation-and-ai/technology/developers-tools/gemma-4/ , April 2026. Ac-cessed: 2026-04-04. Daya Guo, Dejian Yang, Haowei Zhang, Junxiao Song, Peiyi Wang, Qihao Zhu, Runxin Xu, Ruoyu Zhang, Shirong Ma, Xiao Bi, et al. Deepseek-r1: Incentivizing reasoning capability in llms via reinforcement learning. arXiv preprint arXiv:2501.12948 , 2025a. Wentao Guo, Jikai Long, Yimeng Zeng, Zirui Liu, Xinyu Yang, Yide Ran, Jacob R. Gardner, Osbert Bastani, Christopher De Sa, Xiaodong Yu, Beidi Chen, and Zhaozhuo Xu. Zeroth-order fine-tuning of LLMs with transferable static sparsity. In The Thirteenth International Conference on Learning Representations , 2025b. URL https://openreview.net/forum?id=myYzr50xBh .Song Han, Huizi Mao, and William J. Dally. Deep compression: Compressing deep neural network with pruning, trained quantization and huffman coding. In 4th International Conference on Learning Representations, ICLR 2016, San Juan, Puerto Rico, May 2-4, 2016, Conference Track Proceedings , 2016. Geoffrey Hinton. The forward-forward algorithm: Some preliminary investigations. arXiv preprint arXiv:2212.13345 , 2022. Geoffrey Hinton, Oriol Vinyals, and Jeff Dean. Distilling the knowledge in a neural network. arXiv preprint arXiv:1503.02531 , 2015. Coleman Hooper, Sehoon Kim, Hiva Mohammadzadeh, Michael W Mahoney, Yakun S Shao, Kurt Keutzer, and Amir Gholami. Kvquant: Towards 10 million context length llm inference with kv cache quantization. Advances in Neural Information Processing Systems , 37:1270–1303, 2024. Neil Houlsby, Andrei Giurgiu, Stanislaw Jastrzebski, Bruna Morrone, Quentin De Laroussilhe, Andrea Gesmundo, Mona Attariyan, and Sylvain Gelly. Parameter-efficient transfer learning for nlp. In International conference on machine learning , pages 2790–2799. PMLR, 2019. Cheng-Yu Hsieh, Chun-Liang Li, Chih-kuan Yeh, Hootan Nakhost, Yasuhisa Fujii, Alex Rat-ner, Ranjay Krishna, Chen-Yu Lee, and Tomas Pfister. Distilling step-by-step! outperform-ing larger language models with less training data and smaller model sizes. In Anna Rogers, Jordan Boyd-Graber, and Naoaki Okazaki, editors, Findings of the Association for Compu-tational Linguistics: ACL 2023 , pages 8003–8017, Toronto, Canada, July 2023. Associa-tion for Computational Linguistics. doi: 10.18653/v1/2023.findings-acl.507. URL https: //aclanthology.org/2023.findings-acl.507/ .Edward J Hu, yelong shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen. LoRA: Low-rank adaptation of large language models. In International Conference on Learning Representations , 2022. URL https://openreview.net/forum?id= nZeVKeeFYf9 .Baichuan Huang and Amir Aminifar. Binary forward-only algorithms. IEEE Design & Test , 42(5): 55–62, 2025a. doi: 10.1109/MDAT.2025.3528366. Baichuan Huang and Amir Aminifar. Efficient on-device machine learning with a biologically-plausible forward-only algorithm. Proceedings of Machine Learning and Systems , 7, 2025b. 12 Baichuan Huang and Amir Aminifar. Tinyfoa: Memory efficient forward-only algorithm for on-device learning. In Proceedings of the AAAI Conference on Artificial Intelligence , volume 39, pages 17377–17385, 2025c. Baichuan Huang, Azra Abtahi, and Amir Aminifar. Energy-aware integrated neural architecture search and partitioning for distributed internet of things (iot). IEEE Transactions on Circuits and Systems for Artificial Intelligence , 1(2):257–271, 2024. doi: 10.1109/TCASAI.2024.3493036. Baichuan Huang, Ananth Balashankar, and Amir Aminifar. Beft: Bias-efficient fine-tuning of language models in low-data regimes. In Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics , 2026a. Baichuan Huang, Alexander Ororbia, and Amir Aminifar. Backpropagation-free learning: On the emergence of forward-only algorithms. TechRxiv , 2026(0103), 2026b. doi: 10.36227/ techrxiv.176739859.93468234/v1. URL https://www.techrxiv.org/doi/abs/10.36227/ techrxiv.176739859.93468234/v1 .Albert Q. Jiang, Alexandre Sablayrolles, Arthur Mensch, Chris Bamford, Devendra Singh Chaplot, Diego de las Casas, Florian Bressand, Gianna Lengyel, Guillaume Lample, Lucile Saulnier, Lélio Renard Lavaud, Marie-Anne Lachaux, Pierre Stock, Teven Le Scao, Thibaut Lavril, Thomas Wang, Timothée Lacroix, and William El Sayed. Mistral 7B, 2023. URL https://arxiv.org/ abs/2310.06825 .Jinyang Jiang, Zeliang Zhang, Chenliang Xu, Zhaofei Yu, and Yijie Peng. One forward is enough for neural network training via likelihood ratio method. In International Conference on Learning Representations , volume 2024, pages 52253–52276, 2024. Adrien Journé, Hector Garcia Rodriguez, Qinghai Guo, and Timoleon Moraitis. Hebbian deep learning without feedback. In The Eleventh International Conference on Learning Representations ,2023. URL https://openreview.net/forum?id=8gd4M-_Rj1 .Jared Kaplan, Sam McCandlish, Tom Henighan, Tom B Brown, Benjamin Chess, Rewon Child, Scott Gray, Alec Radford, Jeffrey Wu, and Dario Amodei. Scaling laws for neural language models. 
+
+arXiv preprint arXiv:2001.08361 , 2020. Prakhar Kaushik, Shravan S Chaudhari, Ankit Vaidya, Rama Chellappa, and Alan Yuille. Do neural networks learn similar subspaces? an empirical exploration of joint parametric subspaces in deep neural networks, 2026. URL https://openreview.net/forum?id=xEcUIn81Fp .Brian Lester, Rami Al-Rfou, and Noah Constant. The power of scale for parameter-efficient prompt tuning. In Proceedings of the 2021 Conference on Empirical Methods in Natural Language Processing , pages 3045–3059, 2021. Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin, Naman Goyal, Heinrich Küttler, Mike Lewis, Wen-tau Yih, Tim Rocktäschel, et al. Retrieval-augmented genera-tion for knowledge-intensive nlp tasks. Advances in neural information processing systems , 33: 9459–9474, 2020. Kenneth Li, Oam Patel, Fernanda Viégas, Hanspeter Pfister, and Martin Wattenberg. Inference-time intervention: Eliciting truthful answers from a language model. Advances in Neural Information Processing Systems , 36:41451–41530, 2023. Xiang Lisa Li and Percy Liang. Prefix-tuning: Optimizing continuous prompts for generation. In 
+
+Proceedings of the 59th Annual Meeting of the Association for Computational Linguistics and the 11th International Joint Conference on Natural Language Processing (Volume 1: Long Papers) ,pages 4582–4597, 2021. Yang Li, Daniel Agyei Asante, Changsheng Zhao, Ernie Chang, Yangyang Shi, and Vikas Chandra. Basis selection: low-rank decomposition of pretrained large language models for target applications. 
+
+arXiv preprint arXiv:2405.15877 , 2024. Zhiteng Li, Mingyuan Xia, Jingyuan Zhang, Zheng Hui, Haotong Qin, Linghe Kong, Yulun Zhang, and Xiaokang Yang. Adasvd: Adaptive singular value decomposition for large language models. 
+
+arXiv preprint arXiv:2502.01403 , 2025. 13 Stephanie Lin, Jacob Hilton, and Owain Evans. Truthfulqa: Measuring how models mimic human falsehoods. In Proceedings of the 60th annual meeting of the association for computational linguistics (volume 1: long papers) , pages 3214–3252, 2022. Yujun Lin, Haotian Tang, Shang Yang, Zhekai Zhang, Guangxuan Xiao, Chuang Gan, and Song Han. Qserve: W4a8kv4 quantization and system co-design for efficient llm serving. Proceedings of Machine Learning and Systems , 7, 2025. Yinhan Liu, Myle Ott, Naman Goyal, Jingfei Du, Mandar Joshi, Danqi Chen, Omer Levy, Mike Lewis, Luke Zettlemoyer, and Veselin Stoyanov. Roberta: A robustly optimized bert pretraining approach. arXiv preprint arXiv:1907.11692 , 2019. Yiran Luo, Het Patel, Yu Fu, Dawon Ahn, Jia Chen, Yue Dong, and Evangelos E Papalexakis. Trawl: Tensor reduced and approximated weights for large language models. In Pacific-Asia Conference on Knowledge Discovery and Data Mining , pages 402–413. Springer, 2025. Xinyin Ma, Gongfan Fang, and Xinchao Wang. Llm-pruner: On the structural pruning of large language models. Advances in neural information processing systems , 36:21702–21720, 2023. Alaa Maalouf, Harry Lang, Daniela Rus, and Dan Feldman. Deep learning meets projective clustering. In International Conference on Learning Representations , 2021. URL https://openreview. net/forum?id=EQfpYwF3-b .Sadhika Malladi, Tianyu Gao, Eshaan Nichani, Alex Damian, Jason D Lee, Danqi Chen, and Sanjeev Arora. Fine-tuning language models with just forward passes. Advances in Neural Information Processing Systems , 36:53038–53075, 2023. Nestor Maslej, Loredana Fattorini, Raymond Perrault, Yolanda Gil, Vanessa Parli, Njenga Kariuki, Emily Capstick, Anka Reuel, Erik Brynjolfsson, John Etchemendy, et al. Artificial intelligence index report 2025. arXiv preprint arXiv:2504.07139 , 2025. Hanna Mazzawi, Benoit Dherin, Michael Munn, Michael Wunder, and Javier Gonzalvo. Transmuting prompts into weights. arXiv preprint arXiv:2510.08734 , 2025. Hanzi Mei, Dongqi Cai, Yaozong Wu, Shangguang Wang, and Mengwei Xu. A survey of backpropagation-free training for llms. TechRxiv , 2024. DOI: 10.36227/techrxiv.171172909.97532161/v1. Fanxu Meng, Zhaohui Wang, and Muhan Zhang. Pissa: Principal singular values and singular vectors adaptation of large language models. Advances in Neural Information Processing Systems , 37: 121038–121072, 2024. Kevin Meng, David Bau, Alex Andonian, and Yonatan Belinkov. Locating and editing factual associations in gpt. Advances in neural information processing systems , 35:17359–17372, 2022. Zhendong Mi, Bian Sun, Grace Li Zhang, and Shaoyi Huang. Layer-wise dynamic rank for com-pressing large language models. arXiv preprint arXiv:2509.25622 , 2025. Shuaicheng Niu, Chunyan Miao, Guohao Chen, Pengcheng Wu, and Peilin Zhao. Test-time model adaptation with only forward passes. In Forty-first International Conference on Machine Learning ,2024. URL https://openreview.net/forum?id=qz1Vx1v9iK .Long Ouyang, Jeffrey Wu, Xu Jiang, Diogo Almeida, Carroll Wainwright, Pamela Mishkin, Chong Zhang, Sandhini Agarwal, Katarina Slama, Alex Ray, et al. Training language models to follow instructions with human feedback. Advances in neural information processing systems , 35:27730– 27744, 2022. Birong Pan, Yongqi Li, Weiyu Zhang, Wenpeng Lu, Mayi Xu, Shen Zhou, Yuanyuan Zhu, Ming Zhong, and Tieyun Qian. A survey on training-free alignment of large language models. In Christos Christodoulopoulos, Tanmoy Chakraborty, Carolyn Rose, and Violet Peng, editors, 
+
+Findings of the Association for Computational Linguistics: EMNLP 2025 , pages 4445–4461, Suzhou, China, November 2025. Association for Computational Linguistics. ISBN 979-8-89176-335-7. doi: 10.18653/v1/2025.findings-emnlp.238. URL https://aclanthology.org/2025. findings-emnlp.238/ .14 Archiki Prasad, Peter Hase, Xiang Zhou, and Mohit Bansal. Grips: Gradient-free, edit-based instruction search for prompting large language models. In Proceedings of the 17th Conference of the European Chapter of the Association for Computational Linguistics , pages 3845–3864, 2023. Wang Qinsi, Jinghan Ke, Masayoshi Tomizuka, Kurt Keutzer, and Chenfeng Xu. Dobi-SVD: Differ-entiable SVD for LLM compression and some new perspectives. In The Thirteenth International Conference on Learning Representations , 2025. URL https://openreview.net/forum?id= kws76i5XB8 .Alec Radford, Jeff Wu, Rewon Child, David Luan, Dario Amodei, and Ilya Sutskever. Language models are unsupervised multitask learners. Technical report, OpenAI, 2019. Rafael Rafailov, Archit Sharma, Eric Mitchell, Christopher D Manning, Stefano Ermon, and Chelsea Finn. Direct preference optimization: Your language model is secretly a reward model. Advances in neural information processing systems , 36:53728–53741, 2023. Hui Ren, Joanna Materzynska, Rohit Gandikota, Giannis Daras, David Bau, and Antonio Torralba. Opt-in art: Learning art styles only from few examples. In The Thirty-ninth Annual Conference on Neural Information Processing Systems Creative AI Track: Humanity , 2025. URL https: //openreview.net/forum?id=pHKEHWu1Yr .Mengye Ren, Simon Kornblith, Renjie Liao, and Geoffrey Hinton. Scaling forward gradient with local losses. In The Eleventh International Conference on Learning Representations , 2023. URL 
+
+https://openreview.net/forum?id=JxpBP1JM15-.Victor Sanh, Lysandre Debut, Julien Chaumond, and Thomas Wolf. Distilbert, a distilled version of bert: smaller, faster, cheaper and lighter. arXiv preprint arXiv:1910.01108 , 2019. Timo Schick, Jane Dwivedi-Yu, Roberto Dessì, Roberta Raileanu, Maria Lomeli, Eric Hambro, Luke Zettlemoyer, Nicola Cancedda, and Thomas Scialom. Toolformer: Language models can teach themselves to use tools. Advances in neural information processing systems , 36:68539–68551, 2023. Pratyusha Sharma, Jordan T. Ash, and Dipendra Misra. The truth is in there: Improving reasoning in language models with layer-selective rank reduction. In The Twelfth International Conference on Learning Representations , 2024. URL https://openreview.net/forum?id=ozX92bu8VA .Ying Sheng, Lianmin Zheng, Binhang Yuan, Zhuohan Li, Max Ryabinin, Beidi Chen, Percy Liang, Christopher Ré, Ion Stoica, and Ce Zhang. Flexgen: High-throughput generative inference of large language models with a single gpu. In International Conference on Machine Learning , pages 31094–31116. PMLR, 2023. Shiva Sreeram, Alaa Maalouf, Pratyusha Sharma, and Daniela Rus. Compress to impress: Efficient LLM adaptation using a single gradient step on 100 samples. In The Thirty-ninth Annual Conference on Neural Information Processing Systems , 2025. Aarohi Srivastava, Abhinav Rastogi, Abhishek Rao, Abu Awal Md Shoeb, Abubakar Abid, Adam Fisch, Adam R Brown, Adam Santoro, Aditya Gupta, Adrià Garriga-Alonso, et al. Beyond the imitation game: Quantifying and extrapolating the capabilities of language models. Transactions on machine learning research , 2023. Chengwei Sun, Jiwei Wei, Yujia Wu, Yiming Shi, Shiyuan He, Zeyu Ma, Ning Xie, and Yang Yang. Unleashing the power of singular values for parameter-efficient fine-tuning of large pre-trained models. IEEE Transactions on Multimedia , 2026. Liang Sun, Yang Zhang, Weizhao He, Jiajun Wen, Linlin Shen, and Weicheng Xie. Deeperfor-ward: Enhanced forward-forward training for deeper and better performance. In The Thirteenth International Conference on Learning Representations , 2025. URL https://openreview.net/ forum?id=kOYnXVQCtA .Tianxiang Sun, Yunfan Shao, Hong Qian, Xuanjing Huang, and Xipeng Qiu. Black-box tuning for language-model-as-a-service. In International Conference on Machine Learning , pages 20841– 20855. PMLR, 2022. 15 Yu Sun, Xiaolong Wang, Zhuang Liu, John Miller, Alexei Efros, and Moritz Hardt. Test-time training with self-supervision for generalization under distribution shifts. In International conference on machine learning , pages 9229–9248. PMLR, 2020. Arnuv Tandon, Karan Dalal, Xinhao Li, Daniel Koceja, Marcel Rød, Sam Buchanan, Xiaolong Wang, Jure Leskovec, Sanmi Koyejo, Tatsunori Hashimoto, et al. End-to-end test-time training for long context. arXiv preprint arXiv:2512.23675 , 2025. Gemma Team, Thomas Mesnard, Cassidy Hardin, Robert Dadashi, Surya Bhupatiraju, Shreya Pathak, Laurent Sifre, Morgane Rivière, Mihir Sanjay Kale, Juliette Love, et al. Gemma: Open models based on gemini research and technology. arXiv preprint arXiv:2403.08295 , 2024. Irene Tenison, Soumyajit Chatterjee, Fahim Kawsar, and Mohammad Malekzadeh. AdaBet: Gradient-free layer selection for efficient training of deep neural networks. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition , 2026. James Thorne, Andreas Vlachos, Christos Christodoulopoulos, and Arpit Mittal. Fever: a large-scale dataset for fact extraction and verification. In Proceedings of the 2018 Conference of the North American Chapter of the Association for Computational Linguistics: Human Language Technologies, Volume 1 (Long Papers) , pages 809–819, 2018. Thunder Said Energy. Internet energy consumption: data, models, fore-casts?, 2026. URL https://thundersaidenergy.com/downloads/ internet-energy-consumpion-data-models-forecasts/ . Accessed: 2026-04-06. Hugo Touvron, Louis Martin, Kevin Stone, Peter Albert, Amjad Almahairi, Yasmine Babaei, Nikolay Bashlykov, Soumya Batra, Prajjwal Bhargava, Shruti Bhosale, et al. Llama 2: Open foundation and fine-tuned chat models. arXiv preprint arXiv:2307.09288 , 2023. Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N Gomez, Łukasz Kaiser, and Illia Polosukhin. Attention is all you need. Advances in neural information processing systems , 30, 2017. Ben Wang and Aran Komatsuzaki. GPT-J-6B: A 6 Billion Parameter Autoregressive Language Model. 
+
+https://github.com/kingoflolz/mesh-transformer-jax , May 2021. Hanqing Wang, Yixia Li, Shuo Wang, Guanhua Chen, and Yun Chen. Milora: Harnessing minor singular components for parameter-efficient llm finetuning. In Proceedings of the 2025 Conference of the Nations of the Americas Chapter of the Association for Computational Linguistics: Human Language Technologies (Volume 1: Long Papers) , pages 4823–4836, 2025a. Qinsi Wang, Jinghan Ke, Hancheng Ye, Yueqian Lin, Yuzhe Fu, Jianyi Zhang, Kurt Keutzer, Chenfeng Xu, and Yiran Chen. Angles don’t lie: Unlocking training-efficient RL through the model’s own signals. In The Thirty-ninth Annual Conference on Neural Information Processing Systems , 2025b. Shibo Wang and Pankaj Kanwar. BFloat16: The secret to high performance on cloud TPUs. https://cloud.google.com/blog/products/ai-machine-learning/ bfloat16-the-secret-to-high-performance-on-cloud-tpus , August 2019. Google Cloud Blog. Accessed: 2026-05-03. Xin Wang, Yu Zheng, Zhongwei Wan, and Mi Zhang. SVD-LLM: Truncation-aware singular value decomposition for large language model compression. In The Thirteenth International Conference on Learning Representations , 2025c. URL https://openreview.net/forum?id= LNYIUouhdt .Yizhong Wang, Yeganeh Kordi, Swaroop Mishra, Alisa Liu, Noah A Smith, Daniel Khashabi, and Hannaneh Hajishirzi. Self-instruct: Aligning language models with self-generated instructions. In 
+
+Proceedings of the 61st annual meeting of the association for computational linguistics (volume 1: long papers) , pages 13484–13508, 2023. Jules White, Quchen Fu, Sam Hays, Michael Sandborn, Carlos Olea, Henry Gilbert, Ashraf Elnashar, Jesse Spencer-Smith, and Douglas C Schmidt. A prompt pattern catalog to enhance prompt engineering with chatgpt. In Proceedings of the 30th Conference on Pattern Languages of Programs , pages 1–31, 2023. 16 Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien Demouth, and Song Han. Smoothquant: Accurate and efficient post-training quantization for large language models. In International conference on machine learning , pages 38087–38099. PMLR, 2023. Mengwei Xu, Dongqi Cai, Yaozong Wu, Xiang Li, and Shangguang Wang. Fwdllm: Efficient federated finetuning of large language models with perturbed inferences. In 2024 USENIX Annual Technical Conference (USENIX ATC 24) , pages 579–596, 2024. An Yang, Baosong Yang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang Zhou, Chengpeng Li, Chengyuan Li, Dayiheng Liu, Fei Huang, Guanting Dong, Haoran Wei, Huan Lin, Jialong Tang, Jialin Wang, Jian Yang, Jianhong Tu, Jianwei Zhang, Jianxin Ma, Jianxin Yang, Jin Xu, Jingren Zhou, Jinze Bai, Jinzheng He, Junyang Lin, Kai Dang, Keming Lu, Keqin Chen, Kexin Yang, Mei Li, Mingfeng Xue, Na Ni, Pei Zhang, Peng Wang, Ru Peng, Rui Men, Ruize Gao, Runji Lin, Shijie Wang, Shuai Bai, Sinan Tan, Tianhang Zhu, Tianhao Li, Tianyu Liu, Wenbin Ge, Xiaodong Deng, Xiaohuan Zhou, Xingzhang Ren, Xinyu Zhang, Xipin Wei, Xuancheng Ren, Xuejing Liu, Yang Fan, Yang Yao, Yichang Zhang, Yu Wan, Yunfei Chu, Yuqiong Liu, Zeyu Cui, Zhenru Zhang, Zhifang Guo, and Zhihao Fan. Qwen2 technical report, 2024a. URL 
+
+https://arxiv.org/abs/2407.10671 .Jiaxi Yang, Binyuan Hui, Min Yang, Bailin Wang, Bowen Li, Binhua Li, Fei Huang, and Yongbin Li. Iterative forward tuning boosts in-context learning in language models. In Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) , pages 15460–15473, 2024b. Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Bengio, William Cohen, Ruslan Salakhutdinov, and Christopher D Manning. Hotpotqa: A dataset for diverse, explainable multi-hop question answering. In Proceedings of the 2018 conference on empirical methods in natural language processing , pages 2369–2380, 2018. Zesheng Ye, Chengyi Cai, Ruijiang Dong, Jianzhong Qi, Lei Feng, Pin-Yu Chen, and Feng Liu. Neural network reprogrammability: A unified theme on model reprogramming, prompt tuning, and prompt instruction. arXiv preprint arXiv:2506.04650 , 2025. Junjie Oscar Yin and Alexander Rush. Compute-constrained data selection. In International Conference on Learning Representations , volume 2025, pages 36708–36729, 2025. Yihua Zhang, Pingzhi Li, Junyuan Hong, Jiaxiang Li, Yimeng Zhang, Wenqing Zheng, Pin-Yu Chen, Jason D Lee, Wotao Yin, Mingyi Hong, et al. Revisiting zeroth-order optimization for memory-efficient llm fine-tuning: A benchmark. In International Conference on Machine Learning , pages 59173–59190. PMLR, 2024. Zhenyu Zhang, Ying Sheng, Tianyi Zhou, Tianlong Chen, Lianmin Zheng, Ruisi Cai, Zhao Song, Yuandong Tian, Christopher Ré, Clark Barrett, et al. H2o: Heavy-hitter oracle for efficient generative inference of large language models. Advances in Neural Information Processing Systems , 36:34661–34710, 2023. 17 Appendix Contents 
+
+1 Introduction 12 Our Forward-Only Approach 2
+
+2.1 Forward-Only Search . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 32.2 Efficient Forward-Only Approach . . . . . . . . . . . . . . . . . . . . . . . . . . 4
+
+3 Experimental Results 4
+
+3.1 Experimental Setting . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 43.2 Results . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 53.2.1 Lower Peak Memory & Greater Speedup & Competitive Accuracy . . . . . 53.2.2 Ablation Study . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 63.2.3 Extended Experiments . . . . . . . . . . . . . . . . . . . . . . . . . . . . 7
+
+4 Related Work 95 Conclusion and Future Work 10 Acknowledgments and Disclosures 10 Appendix 18 A Final Candidates for Our Forward-Only Approach on GPT-J 19 
+
+A.1 Justification for considering top-j in Algorithm 1 . . . . . . . . . . . . . . . . . . 19 A.2 Justification for considering last m SVD components in Algorithm 1 . . . . . . . . 20 A.3 The effectiveness of efficient hierarchical search . . . . . . . . . . . . . . . . . . . 20 A.4 Various Rank-Reduction Strategies . . . . . . . . . . . . . . . . . . . . . . . . . . 21 A.5 Angle Concentration and LLM Adaptation . . . . . . . . . . . . . . . . . . . . . . 21 
+
+B Final Candidates for Our Forward-Only Approach on Roberta 22 
+
+B.1 Justification for considering top-j and last m SVD components in Algorithm 1 . . 22 B.2 Performance on Roberta . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 22 B.3 The effectiveness of efficient hierarchical search . . . . . . . . . . . . . . . . . . . 23 B.4 The robustness of efficient hierarchical search across different Dsubset . . . . . . . 23 B.5 Various Rank-Reduction Strategies . . . . . . . . . . . . . . . . . . . . . . . . . . 24 
+
+C Speedup in Computational Complexity 24 
+
+C.1 Efficient Forward-Only Search . . . . . . . . . . . . . . . . . . . . . . . . . . . . 24 C.1.1 Speedup in Efficient Forward Pass . . . . . . . . . . . . . . . . . . . . . . 25 C.1.2 Speedup in Efficient Angle Concentration . . . . . . . . . . . . . . . . . . 25 C.1.3 Computational Complexity of Efficient Forward-Only Search . . . . . . . 26 18 C.2 Computational Complexity Comparison Across Methods . . . . . . . . . . . . . . 28 C.2.1 Efficient Hierarchical Search . . . . . . . . . . . . . . . . . . . . . . . . . 28 
+
+D The Declaration of AI Usage 30 E Peak Memory Consumption 31 
+
+E.1 Roberta . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 31 E.2 GPT-J . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 33 
+
+F Considering More Weight Matrices in the Transformer Architecture 35 G Our Forward-Only Approach Enhances Fine-Tuning 36 H Extended Experiments on Various LLMs 36 I Intuitive Explanation 39 J Transmuting Weight Updates to Steering Prompts 43 K Additional Experiments and Analyses 44 
+
+A Final Candidates for Our Forward-Only Approach on GPT-J 
+
+Table 5: Final candidates for our forward-only approach on GPT-J in Table 2 and 7, including 
+
+W in/out in the feed-forward network of Transformer architecture, the layer index l (0 ≤ l ≤ 27 ) of stacked Transformer modules, and the retained top-k% ranks ( 0.5% ≤ k% ≤ 90% ). Dataset Ours (subset) Ours (std) Ours (hierarchical) Hit? CounterFact [W in , 27 , 10%] [W in , 27 , 1%] [W in , 27 , 1%] Yes HotPotQA [W in , 10 , 80%] [W in , 22 , 80%] [W out , 27 , 1%] No FEVER [W in , 10 , 0.5%] [W in , 10 , 10%] [W in , 10 , 10%] Yes Bios Gender [W in , 14 , 0.5%] [W in , 14 , 1%] [W in , 14 , 1%] Yes Bios Profession [W in , 25 , 40%] [W in , 14 , 1%] [W in , 14 , 10%] No TruthfulQA [W out , 27 , 5%] [W out , 27 , 1%] [W out , 27 , 5%] No Epistemic Reasoning [W in , 4, 0.5%] [W in , 4, 1%] [W in , 4, 1%] Yes WikidataQA [W in , 27 , 0.5%] [W in , 27 , 0.5%] [W in , 27 , 0.5%] Yes 
+
+A.1 Justification for considering top-j in Algorithm 1 
+
+The final candidates for ours (hierarchical) with j = 10 are presented in Table 5. Here, we also test other top-j values. When j = 5 , for all eight datasets except Epistemic Reasoning, the Acc for ours (hierarchical) with j = 5 is lower than the Acc for ours (hierarchical) in Table 2. Only for Epistemic Reasoning, the final candidate for ours (hierarchical) is the same as in Table 5. Therefore, we do not adopt j = 5 . Moreover, when j = 7 , the final candidate for ours (hierarchical) on CounterFact is 
+
+[W in , 26 , 1%] with the Acc of 17.3 %, which is worse than 24.0 % for ours (hierarchical) in Table 2. Similarly, for WikidataQA, the final candidate for ours (hierarchical) is [W out , 27 , 0.5%] with the Acc of 63.2 %, which is worse than 65.3 % for ours (hierarchical) in Table 2. In addition, the final candidate for ours (hierarchical) on HotPotQA is [W in , 25 , 80%] with the Acc of 19.5 %, and on TruthfulQA is [W out , 27 , 5%] with the Acc of 55.7 %, which are comparable to ours (hierarchical) in Table 2. For the other four datasets (FEVER, Bios Gender, Bios Profession, Epistemic Reasoning), the final candidates for ours (hierarchical) are the same as in Table 5. Overall, we adopt j = 10 for 19 GPT-J, while noting that smaller values of j can yield higher Speedup (Equation (7)) with comparable Acc on certain datasets. 
+
+A.2 Justification for considering last m singular value decomposition (SVD) components in Algorithm 1 
+
+First, we evaluate the peak memory consumption with different last-m-rank ( m = 20 , 50 , 100 ) SVD components. As presented in Fig. 5, higher m will increase the peak memory consumption of our approach, especially with the longer sequence length. Therefore, the smaller m, the better choice as long as the Acc is competitive. Note that the m = 20 , 50 , 100 will not cause great differences in the ratio of our forward-only approach compared to the standard forward pass based on Equation (6); meanwhile, the j value of top-j weight matrices in Algorithm 1 will not influence the peak memory consumption of our approach. 0 500 1000 1500 2000 
+
+> Sequence Length ( n)
+> 15 20 25 30 35
+> Peak Memory (GB)  Baseline LASER LASER-Grad Ours
+
+(a) GPT-J ( m = 20 )0 500 1000 1500 2000  
+
+> Sequence Length ( n)
+> 15 20 25 30 35
+> Peak Memory (GB)  Baseline LASER LASER-Grad Ours
+
+(b) GPT-J ( m = 50 )0 500 1000 1500 2000  
+
+> Sequence Length ( n)
+> 15 20 25 30 35
+> Peak Memory (GB)  Baseline LASER LASER-Grad Ours
+
+(c) GPT-J ( m = 100 )
+
+Figure 5: The peak memory consumption for Baseline, LASER Sharma et al. [2024], LASER-Grad Sreeram et al. [2025], and our forward-only approach with different sequence lengths n and different last-m-rank SVD components for GPT-J. Our forward-only approach requires significantly lower peak memory than LASER-Grad. The smaller m, the lower peak memory consumption. Next, we evaluate different m = 20 , 50 , 100 with j = 10 . When m = 20 , the Acc for ours (hierar-chical) on five datasets (CounterFact, HotPotQA, FEVER, Epistemic Reasoning, and WikidataQA) are worse than the Acc for ours (hierarchical) in Table 2. Meanwhile, the Acc for ours (hierarchical) on Bios Gender is 97.5 %, which is same as the Acc of LASER (std) Sharma et al. [2024] in Table 2. Therefore, m = 20 is enough for Bios Gender. For Bios Profession, the ACC for ours (hierarchical) from m = 20 to m = 50 is comparable; therefore, m = 20 is adopted for Bios Profession. For the other six datasets, we evaluate different m = 50 , 100 and compare their final candidates for ours (hierarchical). For CounterFact, FEVER, Epistemic Reasoning, and WikidataQA, the final candidates for ours (hierarchical) with m = 50 , 100 are the same. While for HotPotQA and TruthfulQA, although the final candidates for ours (hierarchical) are not the same among m = 50 , 100 , the Acc are comparable. Therefore, m = 50 is adopted for these six datasets. 
+
+A.3 The effectiveness of efficient hierarchical search 
+
+As presented in Table 5, we present the final candidates [W , l, k %] for variants of our approach. We select the top-j [W , l ] from our forward-only search, and then evaluate top-j [W , l ] with 9 different retained top-k% ranks in Dsubset . Next, only the top-j [W , l, k %] from Dsubset are directly evaluated on Dstd . The best [W , l, k %] from Dstd is the final candidate of ours (hierarchical). Therefore, if the top-j [W , l, k %] from Dsubset include the best [W , l, k %] from Dstd , we call it Hit . In GPT-J, there are 5 datasets (CounterFact, FEVER, Bios Gender, Epistemic Reasoning, and WikidataQA) that have 
+
+Hit , which means that ours (hierarchical) can get exactly the same final candidates with improving the evaluation efficiency (i.e., increases the Speedup as shown in Table 2 and Table 7) compared to ours (std). On the contrary, for the datasets (HotPotQA, Bios Profession, TruthfulQA) without Hit ,the final candidates for ours (std) and ours (hierarchical) are different. However, as presented in Table 6, ours (hierarchical) can get comparable accuracy to ours (std) with greater Speedup. 20 Table 6: Acc (%) and Speedup of ours (std) and ours (hierarchical) for datasets without Hit .Dataset Ours (std) Ours (hierarchical) Acc Speedup ↑ Acc Speedup ↑
+
+HotPotQA 19.5 5.6 × 20.6 38.4 ×
+
+Bios Profession 79.8 5.6 × 79.1 40.7 ×
+
+TruthfulQA 55.7 5.6 × 55.7 28.4 ×
+
+A.4 Various Rank-Reduction Strategies 
+
+Table 7: GPT-J evaluation with reported accuracy (Acc, %), Speedup, and peak memory (Mem) in Gigabyte (GB). Ours (std) achieves the best average improvement in Acc; ours (subset) achieves the best average Speedup. Ours shows 1.9× lower Mem to LASER-Grad due to our forward-only passes. Dataset LASER (subset) LASER-Grad (subset) Ours (std) Ours (subset) Acc Speedup ↑ Mem ↓ Acc Speedup ↑ Mem ↓ Acc Speedup ↑ Mem ↓ Acc Speedup ↑
+
+CounterFact 15.9 131 × 11.5 GB 24.2 349 × 21.8 GB 24.0 5.6 × 11.5 GB 23.0 728 ×
+
+HotPotQA 19.5 29.2 × 11.5 GB 19.7 77.5 × 21.9 GB 19.5 5.6 × 11.5 GB 19.6 162 ×
+
+FEVER 53.4 26.2 × 11.5 GB 53.3 69.4 × 21.9 GB 58.4 5.6 × 11.5 GB 50.3 145 ×
+
+Bios Gender 97.6 79.3 × 11.5 GB 88.4 210 × 22.2 GB 97.5 5.6 × 11.5 GB 97.9 439 ×
+
+Bios Profession 73.6 38.4 × 11.5 GB 77.5 102 × 22.2 GB 79.8 5.6 × 11.5 GB 76.5 213 ×
+
+TruthfulQA 54.6 11.8 × 11.5 GB 54.9 31.2 × 21.9 GB 55.7 5.6 × 11.5 GB 55.7 65.1 ×
+
+Epistemic Reasoning 62.8 4.0 × 11.5 GB 62.2 10.6 × 22.1 GB 62.8 5.6 × 11.6 GB 62.8 22.1 ×
+
+WikidataQA 65.4 40.6 × 11.5 GB 66.5 108 × 21.8 GB 65.3 5.6 × 11.5 GB 65.3 225 ×
+
+Average ∆Acc ↑ 8.7 9.2 11.2 9.7 Average Speedup ↑ 45.1 × 120 × 5.6 × 250 ×
+
+Average Mem ↓ 11.5 GB 22.0 GB 11.5 GB 
+
+A.5 Angle Concentration and LLM Adaptation 
+
+We empirically measure the angle concentration of the hidden states in the corresponding layer, before rank reduction (purple dots) and after rank reduction (green dots) for the final candidate found by ours (hierarchical), where the maximum value of angle concentration is 1.0 based on Equation 2. The results for GPT-J on eight datasets are presented in Fig. 6, showing that the angle concentration of the hidden states after rank reduction is higher than that of the hidden states before rank reduction. Meanwhile, large language models (LLMs) with a higher angle concentration perform better with accuracy across datasets. Moreover, as mentioned in Section 2.1, the study [Wang et al., 2025b] demonstrates that the angle between hidden states concentrates progressively when fine-tuning. Similarly to the fine-tuning–like effect, LLMs with rank-reduced final candidate from our approach achieve higher downstream accuracy, with hidden-state angles becoming more concentrated. 10.9% Better in Accuracy 
+
+> 1.0% Better in Accuracy
+> 8.2% Better in Accuracy
+> 26.6% Better in Accuracy
+> 3.5% Better in Accuracy
+> 0.8% Better in Accuracy
+> 25.7% Better in Accuracy
+> 13.5% Better in Accuracy
+
+Figure 6: LLMs with rank-reduced final candidate from our forward-only approach achieve higher downstream accuracy, with hidden-state angles becoming more concentrated. 21 B Final Candidates for Our Forward-Only Approach on Roberta 
+
+Table 8: Final candidates for our forward-only approach on Roberta in Table 3, including W in/out 
+
+in the feed-forward network of Transformer architecture, the layer index l (0 ≤ l ≤ 11 ) of stacked Transformer modules, and the retained top-k% ranks ( 0.5% ≤ k% ≤ 90% ). Dataset Ours (subset) Ours (std) Ours (hierarchical) Hit? CounterFact [W in , 1, 60%] [W in , 8, 80%] [W in , 1, 60%] No HotPotQA [W out , 11 , 60%] [W in , 1, 90%] [W in , 1, 90%] Yes FEVER [W in , 3, 40%] [W in , 3, 40%] [W in , 3, 40%] Yes Bios Gender [W in , 9, 80%] [W in , 9, 90%] [W in , 9, 90%] Yes Bios Profession [W in , 1, 80%] [W in , 3, 90%] [W in , 3, 90%] Yes TruthfulQA [W in , 2, 80%] [W in , 3, 80%] [W in , 2, 80%] No Epistemic Reasoning [W in , 5, 0.5%] [W in , 9, 1%] [W in , 9, 0.5%] No WikidataQA [W out , 11 , 1%] [W out , 11 , 20%] [W out , 11 , 20%] Yes 
+
+B.1 Justification for considering top-j and last m SVD components in Algorithm 1 
+
+The final candidates for ours (hierarchical) with j = 5 are presented in Table 8. Here, we also test other top-j values. When j = 7 , for all eight datasets except FEVER and TruthfulQA, the final candidates are the same as j = 5 . While for FEVER ( [W in , 2, 40%] ) and TruthfulQA ( [W in , 5, 10%] ), j = 7 
+
+for ours (hierarchical) does not gain any improvement in Acc compared to j = 5 , but decreases the Speedup due to Equation (7). When j = 10 , for all eight datasets except HotPotQA and Epistemic Reasoning, the final candidates are the same as j = 7 . Similarly, while for HotPotQA ([W in , 1, 80%] ) and Epistemic Reasoning ( [W in , 3, 5%] ), j = 10 for ours (hierarchical) does not gain any improvement in Acc compared to j = 7 . Overall, we do not adopt j = 7 , 10 . Instead, j = 5 
+
+is enough for ours (hierarchical). We evaluate different m = 20 , 50 , 100 with j = 5 . The results of m = 20 are in Table 8. When 
+
+m = 50 , the final candidates for ours (hierarchical) on six datasets (CounterFact, HotPotQA, Bios Profession, Epistemic Reasoning, TruthfulQA, and WikidataQA) are the same as m = 20 in Table 8. While for FEVER and Bios Gender, m = 50 for ours (hierarchical) does not gain any improvement in Acc. Similarly, there is no gain in Acc when m = 100 . Therefore, m = 20 is adopted for Roberta. 
+
+B.2 Performance on Roberta 
+
+Table 9: Roberta evaluation with reported accuracy (Acc, %), Speedup, and peak memory (Mem) in MegaByte (MB). Ours achieves an average speedup of 26 .6×, with comparable Acc and Mem to reproduced LASER †. Moreover, ours shows around 1.7× lower Mem to LASER-Grad due to our forward-only passes. Dataset Baseline LASER-Grad (std) LASER (std) Ours Acc Mem ↓ Acc Speedup ↑ Mem ↓ Acc Mem ↓ Acc † Acc Speedup ↑ Mem ↓
+
+CounterFact 17.3 479 MB 19.3 0.86 × 814 MB 19.3 489 MB 19.2 19.2 2.4 × 493 MB HotPotQA 6.1 481 MB 6.5 0.86 × 824 MB 6.7 489 MB 6.8 6.3 32.9 × 496 MB FEVER 50.0 481 MB 52.7 0.86 × 822 MB 52.3 489 MB 51.9 52.5 31.9 × 496 MB Bios Gender 87.5 495 MB 93.1 0.86 × 893 MB 93.7 495 MB 93.5 93.4 38.7 × 514 MB Bios Profession 64.5 495 MB 75.1 0.86 × 891 MB 72.5 495 MB 71.6 71.9 34.8 × 514 MB TruthfulQA 56.2 483 MB 56.3 0.85 × 830 MB 56.2 490 MB 55.7 56.0 24.2 × 498 MB Epistemic Reasoning 37.1 492 MB 37.2 0.85 × 877 MB 41.8 492 MB 37.3 37.1 13.1 × 510 MB WikidataQA 28.0 478 MB 32.7 0.86 × 809 MB 30.7 489 MB 29.8 30.8 35.2 × 492 MB Average Speedup ↑ - 0.86 × 1× 26.6 ×
+
+Average Mem ↓ 486 MB 845 MB 491 MB 502 MB  
+
+> The reproduced accuracy †indicates a substantial difference for Epistemic Reasoning, a pattern similarly reflected in LASER-Grad (std) Sreeram et al. [2025].
+
+22 B.3 The effectiveness of efficient hierarchical search 
+
+As presented in Table 8, we present the final candidates [W , l, k %] for variants of our approach. We select the top-j [W , l ] from our forward-only search, and then evaluate top-j [W , l ] with 9 different retained top-k% ranks in Dsubset . Next, only the top-j [W , l, k %] from Dsubset are directly evaluated on Dstd . The best [W , l, k %] from Dstd is the final candidate of ours (hierarchical). Therefore, if the top-j [W , l, k %] from Dsubset include the best [W , l, k %] from Dstd , we call it Hit . In Roberta, there are 5 datasets (HotPotQA, FEVER, Bios Gender, Bios Profession, and WikidataQA) that have 
+
+Hit , which means that ours (hierarchical) can get exactly the same final candidates with improving the evaluation efficiency (i.e., increases the Speedup as shown in Table 3) compared to ours (std). On the contrary, for the datasets (CounterFact, TruthfulQA, and Epistemic Reasoning) without Hit , the final candidates for ours (std) and ours (hierarchical) are different. However, as presented in Table 3, ours (hierarchical) can overall get comparable accuracy to ours (std) with greater Speedup. 
+
+B.4 The robustness of efficient hierarchical search across different Dsubset 
+
+Consider the forward-only search for weight matrices, namely, ratio × D subset forward -only 
+
+in Equation (7), smaller size of Dsubset will lead to greater Speedup. Here, we try Dsubset = 10 , 5, 1 in addition to the default 100. As presented in Table 10, ✔ means the top-j weight matrices are identical and preserve the same ordering as the weight matrices by default. ✔reordered 
+
+means the top-j weight matrices are identical but with a different order from the weight ma-trices by default. Taking CounterFact with Dsubset = 1 as an example, the weight matrices are {[W out , 11] , [W in , 0] , [W in , 1] , [W in , 2] , [W in , 3] }. Although the order is different from the default {[W out , 11] , [W in , 0] , [W in , 1] , [W in , 3] , [W in , 2] }, the final candidate will not be influenced. Moreover, ✘→ ✔ours means that the top-j weight matrices are not identical to the weight matrices by default, but get the same final candidates as in Table 8, by ours (hi-erarchical). Taking Bios Gender with Dsubset = 1 as an example, the weight matrices are 
+
+{[W out , 11] , [W in , 0] , [W in , 1] , [W in , 9] , [W in , 2] }. Although these weight matrices are differ-ent from the default {[W out , 11] , [W in , 0] , [W in , 1] , [W in , 9] , [W in , 3] }, ours (hierarchical) still selects the [W in , 9, 90%] as the final candidate (same as in Table 8). Overall, ours (hierarchical) can speed up the forward-only search at the extreme case at Dsubset = 1 , yielding the same final candidates at Dsubset = 100 . Our forward-only search with efficient hierarchical search is robust to the extremely small size of Dsubset .Another interesting observation is that from Table 10, the first two weight matrices, i.e., 
+
+{[W out , 11] , [W in , 0] }, are the same for different datasets with Roberta. However, as presented in Table 8, only WikidataQA selects one of these two weight matrices as the final candidate for ours (hierarchical). Instead, for other seven datasets, different final candidates are selected for the best Acc. Inspired by the recent study [Kaushik et al., 2026], the potential joint-candidates (such as [W out , 11] 
+
+or [W in , 0] ) for Roberta on various datasets are left for future investigation. Table 10: Weight matrices for our forward-only search on Roberta with j = 5 and m = 20 , with different size of Dsubset = 100 (default) , 10 , 5, 1. Our forward-only search with efficient hierarchical search is robust to the extremely small size of Dsubset .Size of Dsubset 100 10 5 1CounterFact {[W out , 11] , [W in , 0] , [W in , 1] , [W in , 3] , [W in , 2] } ✔ ✔ ✔reordered                                                                                                                                      
+
+> HotPotQA {[Wout ,11] ,[Win ,0] ,[Win ,1] ,[Win ,3] ,[Win ,2] }✔✔✔
+> FEVER {[Wout ,11] ,[Win ,0] ,[Win ,1] ,[Win ,3] ,[Win ,6] }✔reordered ✔✔
+> Bios Gender {[Wout ,11] ,[Win ,0] ,[Win ,1] ,[Win ,9] ,[Win ,3] }✘→✔ours ✘→✔ours ✘→✔ours
+> Bios Profession {[Wout ,11] ,[Win ,0] ,[Win ,1] ,[Win ,9] ,[Win ,3] }✔reordered ✔✘→✔ours
+> TruthfulQA {[Wout ,11] ,[Win ,0] ,[Win ,1] ,[Win ,2] ,[Win ,3] }✔reordered ✔reordered ✔reordered
+> Epistemic Reasoning {[Wout ,11] ,[Win ,0] ,[Win ,1] ,[Win ,9] ,[Win ,5] }✔✔✘→✔ours
+> WikidataQA {[Wout ,11] ,[Win ,0] ,[Win ,1] ,[Win ,3] ,[Win ,2] }✔✘→✔ours ✘→✔ours
+
+23 B.5 Various Rank-Reduction Strategies 2.4x faster 32.9x faster 123x faster 38.7x faster 34.8x faster 24.2x faster 18.8x faster 35.2x faster 
+
+Figure 7: Ablation study on Roberta: our forward-only approach consumes lower peak memory compared to LASER-Grad [Sreeram et al., 2025], and achieves faster computation compared to LASER [Sharma et al., 2024] 6, with comparable downstream accuracy. 
+
+C Speedup in Computational Complexity 
+
+In this section, we will calculate the ratio of our efficient and analytically equivalent forward-only search compared to the standard forward pass in terms of computational complexity. We refer to floating point operations (FLOPs) as a measure of theoretical computational complexity. Since the inference with large batch sizes in LLMs, especially during the prefill stage (similarly with next-token prediction for GPT-J and masked language modeling for Roberta), is dominated by compute-bound operations (e.g., large matrix multiplications), FLOPs are expected to correlate well with computational time in practice. Accordingly, the FLOPs of standard forward pass ( XW T = Y )are 2nhd .
+
+C.1 Efficient Forward-Only Search Efficient forward pass. For Equation (1) in Algorithm 1, instead of considering all SVD com-ponents in one forward pass, we can only consider activations induced by the last-m-rank SVD components ( Y (r−m+1) to Y (r)) in one efficient forward pass, plus the hidden states Y in one stan-dard forward pass. In the efficient forward pass, the last-m-rank SVD components can be operated with batched outer product, as shown below: 
+
+(XV :,r −m+1: rΣr−m+1: ,r −m+1: )[: , newaxis , :] ⊙ U :,r −m+1: r[newaxis , :, :] = [ Y (r−m+1) , ..., Y (r)], (3) where Σr−m+1: ,r −m+1: = diag( σr−m+1 , σ r−m+2 , ..., σ r ) ∈ Rm×m, V :,r −m+1: r =[vr−m+1 , vr−m+2 , ..., vr ] ∈ Rd×m, and U :,r −m+1: r = [ ur−m+1 , ur−m+2 , ..., ur ] ∈ Rh×m. ⊙ 
+
+> 6For Epistemic Reasoning, the reproduced accuracy †in Table 9, is exploited.
+
+24 denotes the Hadamard (element-wise) product, where the elements are broadcasted before/after 
+
+⊙, and therefore [Y (r−m+1) , ..., Y (r)] ∈ Rn×h×m. For each SVD component, this element-wise product with broadcasting is equivalent to the Kronecker product in Equation (1). 
+
+Efficient angle concentration. For Equation (2), given eY (i) 
+
+> q, :
+
+= Y (i) 
+
+> q, :
+> Y(i)
+> q, :
+
+and eY (i) 
+
+> p, :
+
+= Y (i) 
+
+> p, :
+> Y(i)
+> p, :
+
+, by exploiting the identity that the sum of pairwise cosine similarities (excluding self-pairs) equals the squared norm of the summed normalized directions minus n, as well as considering eY (i)
+
+> q, :
+> 2
+
+= 1 ,the angle concentration for the hidden states of each SVD component can be reformulated as follows (p̸ = q and n ≥ 2): 
+
+Angle Concentration( Y (i)) =    
+
+> Pnq=1 eY(i)
+> q, :
+> 2
+> −nn×(n−1)
+
+; Pnq=1 
+
+Pnp=1 eY (i) 
+
+> q, :
+
+eY (i)T 
+
+> p, :
+
+= Pnq=1 eY (i)
+
+> q, :
+> 2
+
+− Pnq=1 eY (i)
+
+> q, :
+> 2
+
+,
+
+(4) which reduces the computational complexity from O(hn 2) in Equation (2) to O(hn ).
+
+C.1.1 Speedup in Efficient Forward Pass 
+
+We recall Equation (3) for the last-m-rank SVD components: 
+
+(XV :,r −m+1: rΣr−m+1: ,r −m+1: )[: , newaxis , :] ⊙ U :,r −m+1: r[newaxis , :, :] = [ Y (r−m+1) , ..., Y (r)].
+
+The FLOPs for XV :,r −m+1: rΣr−m+1: ,r −m+1: is 2ndm + nm and the FLOPs for element-wise product by U :,r −m+1: r[newaxis , :, :] is nhm . Considering only the input matrix W in and the output matrix W out in the feed-forward network with r = min( h, d ), and max( h, d ) = 4 × min( h, d ),7
+
+the ratio of the efficient forward pass compared to the standard forward pass is as follows: 
+
+2ndm + nm + nhm 
+
+2nhd ≈
+
+( 6m 
+
+> 2×max( h,d )
+
+≈ 0 for W in  
+
+> 9m
+> 2×max( h,d )
+
+≈ 0 for W out ,
+
+where m ≪ max( h, d ) as presented in Appendix A.2, B.1, and C.2. Therefore, the calculation of the last-m-rank SVD components does not introduce any significant extra computational complexity. The FLOPs of the efficient forward passes are almost zero to the standard forward pass. Note that alternatively, we can use only-one-forward pass to get the hidden states Y and the activations induced by the last-m-rank SVD components, i.e., Y (r−m+1) to Y (r) at the same time, as shown below: 
+
+(XV Σ)[: , newaxis , :] ⊙ U [newaxis , :, :] = [ Y (1) , Y (2) , ..., Y (r)],
+
+where the FLOPs for XV Σ is 2ndr +nr and the FLOPs for element-wise product by U [newaxis , :, :] 
+
+is nhr . In addition, for the hidden states Y = sum([ Y (1) , Y (2) , ..., Y (r)]) , the FLOPs is nhr .Considering only the input matrix W in and the output matrix W out in the feed-forward network with r = min( h, d ), and max( h, d ) = 4 × min( h, d ), the ratio of only-one-forward pass compared to the standard forward pass is as follows: 
+
+2ndr + nr + 2 nhr 
+
+2nhd ≈ 2nr (d + h)2nhd = 1 .25 .
+
+The ratio of 1.25 means that only-one-forward pass introduces an extra 25% of computational complexity compared to the standard forward pass. At the same time, this alternative, namely, only-one-forward pass, potentially introduces extra dynamic memory consumption for our approach as shown in Table 1 because m is increased to r, where m ≪ r.
+
+C.1.2 Speedup in Efficient Angle Concentration 
+
+We recall Equation (2) for the angle concentration: 
+
+Angle Concentration( Y (i)) = 1
+
+n × (n − 1) 
+
+> n
+
+X
+
+> q=1
+> n
+
+X
+
+> p=1
+
+Y (i) 
+
+> q, :
+
+Y (i)
+
+> p, :
+> T
+
+Y (i) 
+
+> q, :
+
+· Y (i)
+
+> p, :
+
+(q̸ = p)  
+
+> 7The ratio of 4is applied to GPT-J and Roberta. Although for other LLMs such as LLaMA Touvron et al. [2023] this ratio is different, the trend is still kept, i.e., the efficient forward pass does not incur extra computational complexity.
+
+25 where Y (i) 
+
+> q, :
+
+∈ R1×h is the q-th row of Y (i) and Y (i) 
+
+> p, :
+
+∈ R1×h is the p-th row of Y (i). Similarly, the angle concentration of the hidden states Y , defined as the sum of activations induced by all SVD components, is given by Angle Concentration( Y ).For the FLOPs of Y (i) 
+
+> q, :
+
+, the square of n rows of Y (i) is nh on Multiplication (Mul) and the sum is 
+
+n(h − 1) on Addition (Add). The square root only executes 1 time for each row of Y (i), which is much smaller than the square and the sum in terms of FLOPs. Next, the Y (i) 
+
+> q, :
+
+Y (i)
+
+> p, :
+> T
+
+needs h Mul and 
+
+h − 1 Add, as well as 1 Mul in Y (i) 
+
+> q, :
+
+· Y (i) 
+
+> p, :
+
+. The division also only executes 1 time for each 
+
+q, p pair, which is much smaller than Y (i) 
+
+> q, :
+
+Y (i)
+
+> p, :
+> T
+
+in terms of FLOPs. Then, the 1 Add is consumed for being added to the sum for each q, p pair. Moreover, the FLOPs of square root and division can be neglected. Therefore, the FLOPs of the standard calculation for one angle concentration is 2n2(h + 1) − 2n. For last-m-rank SVD components and the hidden states Y , the ratio of this standard angle concentration compared to the standard forward pass is as follows: 
+
+(m + 1) ×  2n2(h + 1) − 2n
+
+2nhd = (m + 1) × (nh + n − 1) 
+
+hd ≈ (m + 1) × nd 
+
+> with n≪h
+
+.
+
+In addition, using the symmetry property in Equation (2), i.e., only calculating unique q − p pairs, will reduce the above ratio to half, i.e., (m+1) ×n 
+
+> 2d
+
+. But still, this introduced computational complexity scales linearly with the sequence lengths n, which can not be neglected, e.g., when m = 20 , n = 100 ,and d = 768 for Roberta with W in on Bios Profession, (m+1) ×n 
+
+> 2d
+
+= 1 .37 .Instead, as shown in Equation (4) below, for eY (i) 
+
+> q, :
+
+= Y (i) 
+
+> q, :
+> Y(i)
+> q, :
+
+or eY (i) 
+
+> p, :
+
+= Y (i) 
+
+> p, :
+> Y(i)
+> p, :
+
+, the FLOPs is 
+
+nh + n(h − 1) + nh . In addition, the FLOPs for Pnq=1 eY (i)
+
+> q, :
+> 2
+
+is h(n − 1) + h + h.
+
+Angle Concentration( Y (i)) =    
+
+> Pnq=1 eY(i)
+> q, :
+> 2
+> −nn×(n−1)
+
+; Pnq=1 
+
+Pnp=1 eY (i) 
+
+> q, :
+
+eY (i)T 
+
+> p, :
+
+= Pnq=1 eY (i)
+
+> q, :
+> 2
+
+− Pnq=1 eY (i)
+
+> q, :
+> 2
+
+.
+
+Overall, the FLOPs of the efficient calculation for one angle concentration is 4hn + h − n, which reduces the computational complexity from O(hn 2) in Equation (2) to O(hn ). For last-m-rank SVD components and the hidden states Y , the ratio of efficient angle concentration compared to the standard forward pass is as follows: 
+
+(m + 1) × (4 hn + h − n)2nhd = 2( m + 1) 
+
+d + (m + 1) 2nd − (m + 1) 2hd ≈ 0 
+
+> with m≪d
+
+.
+
+C.1.3 Computational Complexity of Efficient Forward-Only Search 
+
+Based on the analysis of speedup in efficient forward pass in Appendix C.1.1 and efficient angle concentration in Appendix C.1.2, we have the ratio of the efficient forward pass for the last-m-rank SVD components compared to the standard forward pass is 
+
+( 6m 
+
+> 2×max( h,d )
+
+≈ 0 for W in  
+
+> 9m
+> 2×max( h,d )
+
+≈ 0 for W out , ; and the ratio of efficient angle concentration for the last-m-rank SVD components and the hidden states Y
+
+compared to the standard forward pass is 2( m+1)  
+
+> d
+
++ (m+1) 2nd − (m+1) 2hd ≈ 0 
+
+> with m≪d
+
+. Therefore, the ratio of our efficient forward-only search compared to the standard forward pass in terms of computational complexity is: 
+
+ratio = 1 + 
+
+( 6m 
+
+> 2×max( h,d )
+
+≈ 0 for W in  
+
+> 9m
+> 2×max( h,d )
+
+≈ 0 for W out , + 0  
+
+> with m≪d
+
+≈ 1. (5) Moreover, Fig. 8 shows that the only-one-forward pass and the standard angle concentration both introduce non-negligible extra computational complexity. Furthermore, the ratio of our efficient forward-only search compared to the standard forward pass in computational complexity is approxi-mately 1 for both Roberta and GPT-J on eight datasets. 8 
+
+> 8For
+
+# • Standard in angle concentration, we consider W in for presentation. While for W out , the trend is still kept, i.e., the standard angle concentration introduces non-negligible extra computational complexity. 
+
+26 CounterFact HotPotQA FEVER Bios Gender Bios Profession TruthfulQA Epistemic Reasoning WikidataQA 
+
+Forward Pass 
+
+0.0 0.1 0.2 0.3 0.4 0.5 0.6 
+
+> Extra Computational Complexity
+> CounterFact HotPotQA FEVER Bios Gender Bios Profession TruthfulQA Epistemic Reasoning WikidataQA
+
+Angle Concentration 
+
+0.0 0.2 0.4 0.6 0.8 1.0 1.2 
+
+> Extra Computational Complexity
+> CounterFact HotPotQA FEVER Bios Gender Bios Profession TruthfulQA Epistemic Reasoning WikidataQA
+
+Forward-Only Search 
+
+1.0 1.5 2.0 2.5 3.0 
+
+> Ratio of Computational Complexity
+
+Efficient-ours (subset) Efficient-ours (hierarchical) Efficient-ours (std) Standard (a) GPT-J CounterFact HotPotQA FEVER Bios Gender Bios Profession TruthfulQA Epistemic Reasoning WikidataQA 
+
+Forward Pass 
+
+0.0 0.1 0.2 0.3 0.4 0.5 0.6 
+
+> Extra Computational Complexity
+> CounterFact HotPotQA FEVER Bios Gender Bios Profession TruthfulQA Epistemic Reasoning WikidataQA
+
+Angle Concentration 
+
+0.0 0.5 1.0 1.5 2.0 2.5 
+
+> Extra Computational Complexity
+> CounterFact HotPotQA FEVER Bios Gender Bios Profession TruthfulQA Epistemic Reasoning WikidataQA
+
+Forward-Only Search 
+
+1.0 1.5 2.0 2.5 3.0 3.5 4.0 
+
+> Ratio of Computational Complexity
+
+Efficient-ours (subset) Efficient-ours (hierarchical) Efficient-ours (std) Standard 
+
+(b) Roberta 
+
+Figure 8: Compared to the standard forward pass, our efficient forward pass introduces negligible extra computational complexity. Compared to the standard angle concentration, our efficient angle concentration does not incur extra computational complexity. Overall, the ratio of our efficient forward-only search compared to the standard forward pass in computational complexity is approxi-mately 1 for both (a) GPT-J and (b) Roberta on eight datasets. Furthermore, our experimental setting in Section 3.1 only considers the weight matrices W in/out 
+
+in the feed-forward network of the Transformer architecture, rather than all the weight matrices in the Transformer architecture. Therefore, the actual computational complexity of our efficient forward pass plus our efficient angle concentration compared to the standard forward pass in LLMs is significantly smaller than 
+
+( 6m
+
+2×max( h,d ) ≈ 0 for W in 
+
+9m
+
+2×max( h,d ) ≈ 0 for W out , + 0
+
+with m≪d. The ratio of our efficient forward-only search compared to the standard forward pass in terms of computational complexity for LLMs in our paper’s experimental setting is almost 1.27 C.2 Computational Complexity Comparison Across Methods 
+
+Table 11: The size of Dsubset , Dstd , D, and the average length of sequence n for evaluated datasets. Dataset Dsubset (100 from Dstd ) Sequence Length n Dstd (20% of D) D
+
+CounterFact 100 17 13151 65757 HotPotQA 100 29 2923 14618 FEVER 100 27 2617 13086 Bios Gender 100 102 7928 39642 Bios Profession 100 100 3844 19223 TruthfulQA 100 36 1176 5882 Epistemic Reasoning 100 86 400 2000 WikidataQA 100 12 4064 20321 When referring to the comparison of computational complexity, we consider the speedup in search steps, excluding the computation of the test stage, i.e., over 80% of the whole dataset D. The sequence length n is the averaged value across Dsubset .For LASER Sharma et al. [2024], 
+
+LASER (Std) : L 
+
+> layers
+
+× 2 
+
+> Win /out
+
+× 9 
+
+> rates
+
+× D std 
+
+LASER (subset) : L 
+
+> layers
+
+× 2 
+
+> Win /out
+
+× 9 
+
+> rates
+
+× D subset ,
+
+where L = 12 for Roberta and L = 28 for GPT-J. For LASER-Grad Sreeram et al. [2025], LASER-Grad (std) has j = 7 and LASER-Grad (subset) 
+
+j = 7 for Roberta and j = 5 for GPT-J. 
+
+LASER -Grad (std) : 2 .5 × 4 × D subset forward and backward 
+
++ j
+
+> top -j
+
+× 4 
+
+> clustering
+
+× 9 
+
+> rates
+
+× D std 
+
+LASER -Grad (subset) : 2 .5 × 4 × D subset forward and backward 
+
++ j
+
+> top -j
+
+× 4 
+
+> clustering
+
+× 9 
+
+> rates
+
+× D subset .
+
+For our proposed forward-only approach ( ours ), the computational complexity of our efficient forward-only search compared to the standard forward pass is denoted as in Equation (5) and Fig. 8, where m is the last-m-rank SVD components and d is the dimension in a weight matrix W ∈ Rh×d,
+
+ratio = 1 + 
+
+( 6m 
+
+> 2×max( h,d )
+
++ 2( m+1)  
+
+> d
+
++ (m+1) 2nd − (m+1) 2hd for W in  
+
+> 9m
+> 2×max( h,d )
+
++ 2( m+1)  
+
+> d
+
++ (m+1) 2nd − (m+1) 2hd for W out , ≈ 1 (6) where m = 20 for Roberta and m = 50 for GPT-J. 9 Next, we will analyze the computational complexity for variants of rank-reduction strategy in our forward-only approach. 
+
+C.2.1 Efficient Hierarchical Search 
+
+As we mentioned in Section 2.1, the rank-reduction strategy is determined based on the accuracy evaluated across the validation datasets. In other words, the rank-reduction strategy varies across different sizes of datasets. As shown in Algorithm 2, Algorithm 3, and Algorithm 4, we present the variants of rank-reduction strategy in our forward-only approach, i.e., ours (subset), ours (std), ours (hierarchical) correspondingly. For ours (subset) in Algorithm 2, the validation dataset is Dsubset ,which is only 100 samples selected from Dstd , as shown in Table 11. For ours (std), the validation dataset is Dstd in Algorithm 3, which is 20% samples from the whole dataset D, as shown in Table 11. For ours (hierarchical) in Algorithm 4, we exploit the computational efficiency over Dsubset and then only evaluate the top-j weight matrices cW over Dstd , avoiding the costly evaluation with all weight matrices cW over Dstd .  
+
+> 9m= 20 is enough for Bios Gender and Bios Profession.
+
+28 Algorithm 2 Ours (subset) 
+
+1: within candidate cW from Algorithm 1 
+
+2: # efficient evaluation 
+
+3: Best cW ← { evaluate over Dsubset }
+
+4: Return: LLM with the best cW
+
+Algorithm 3 Ours (std) 
+
+1: within candidate cW from Algorithm 1 
+
+2: # costly evaluation 
+
+3: Best cW ← { evaluate over Dstd }
+
+4: Return: LLM with the best cW
+
+Algorithm 4 Ours (hierarchical) 
+
+1: for each cW from Algorithm 1 do 
+
+2: # efficient evaluation with Set S′
+
+3: S′ ← S′ ∪
+
+n cW , evaluate over Dsubset 
+
+o 
+
+4: end for 
+
+5: within top-j cW in S′
+
+6: # efficient evaluation with only top-j
+
+7: Best cW ← { evaluate over Dstd }
+
+8: Return: LLM with the best cW
+
+Consequently, we have the computational complexity for variants of the rank-reduction strategy in our forward-only approach, where j = 5 for Roberta 10 and j = 10 for GPT-J: 
+
+Ours (hierarchical) : ratio × D subset forward -only 
+
++ j
+
+> top -j
+
+× 9 
+
+> rates
+
+× D subset + j
+
+> top -j
+
+× D std (7) 
+
+Ours (std) : ratio × D subset forward -only 
+
++ j
+
+> top -j
+
+× 9 
+
+> rates
+
+× D std 
+
+Ours (subset) : ratio × D subset forward -only 
+
++ j
+
+> top -j
+
+× 9 
+
+> rates
+
+× D subset .0 500 1000 1500 2000 
+
+Sequence Length ( n)
+
+> 15 20 25 30 35 40 45
+> Speedup
+> CounterFact HotPotQA FEVER Bios Gender Bios Profession TruthfulQA Epistemic Reasoning WikidataQA
+
+(a) GPT-J 0 100 200 300 400 500 
+
+Sequence Length ( n) 
+
+> 15 20 25 30 35 40
+> Speedup
+> CounterFact HotPotQA FEVER Bios Gender Bios Profession TruthfulQA Epistemic Reasoning WikidataQA
+
+(b) Roberta 
+
+Figure 9: The Speedup with different sequence lengths n for ours (hierarchical). Our forward-only approach achieves greater Speedup across different n.
+
+> 10
+
+Only j = 10 for ours (std) with CounterFact on Roberta. 
+
+29 Besides, we also show the Speedup with assumed different data size D for ours (hierarchical). Our forward-only approach achieves greater Speedup as the data size D increases for both (a) GPT-J and (b) Roberta on eight datasets, as demonstrated in Fig. 10 0 1 2 3 4 5 6
+
+Data Size ( ) 1e4 
+
+010 20 30 40 
+
+> Speedup
+> = 65757, Speedup=47.1
+
+95, Speedup=1 
+
+0.0 0.2 0.4 0.6 0.8 1.0 1.2 1.4 
+
+Data Size ( ) 1e4 
+
+0510 15 20 25 30 35 40 
+
+> Speedup
+> = 14618, Speedup=38,4
+
+95, Speedup=1 
+
+0.0 0.2 0.4 0.6 0.8 1.0 1.2 
+
+Data Size ( ) 1e4 
+
+0510 15 20 25 30 35 
+
+> Speedup
+> = 13086, Speedup=37.4
+
+95, Speedup=1 
+
+0 1 2 3 4
+
+Data Size ( ) 1e4 
+
+010 20 30 40 
+
+> Speedup
+> = 39642, Speedup=45.2
+
+94, Speedup=1 
+
+0.0 0.5 1.0 1.5 2.0 
+
+Data Size ( ) 1e4 
+
+0510 15 20 25 30 35 40 
+
+> Speedup
+> = 19223, Speedup=40.7
+
+94, Speedup=1 
+
+0 1 2 3 4 5 6
+
+Data Size ( ) 1e3 
+
+0510 15 20 25 
+
+> Speedup
+> = 5882, Speedup=28.4
+
+95, Speedup=1 
+
+0.5 1.0 1.5 2.0 
+
+Data Size ( ) 1e3 
+
+246810 12 14 16 
+
+> Speedup
+> = 2000, Speedup=15.4
+
+95, Speedup=1 
+
+0.0 0.5 1.0 1.5 2.0 
+
+Data Size ( ) 1e4 
+
+0510 15 20 25 30 35 40 
+
+> Speedup
+> = 20321, Speedup=41.2
+
+95, Speedup=1 
+
+CounterFact HotPotQA FEVER Bios Gender Bios Profession TruthfulQA Epistemic Reasoning WikidataQA 
+
+(a) GPT-J 0 1 2 3 4 5 6
+
+Data Size ( ) 1e4 
+
+0510 15 20 25 30 35 40 
+
+> Speedup
+> = 65757, Speedup=40.4
+
+109, Speedup=1 
+
+0.0 0.2 0.4 0.6 0.8 1.0 1.2 1.4 
+
+Data Size ( ) 1e4 
+
+0510 15 20 25 30 
+
+> Speedup
+> = 14618, Speedup=32.9
+
+109, Speedup=1 
+
+0.0 0.2 0.4 0.6 0.8 1.0 1.2 
+
+Data Size ( ) 1e4 
+
+0510 15 20 25 30 
+
+> Speedup
+> = 13086, Speedup=31.9
+
+109, Speedup=1 
+
+0 1 2 3 4
+
+Data Size ( ) 1e4 
+
+0510 15 20 25 30 35 40 
+
+> Speedup
+> = 39642, Speedup=38.7
+
+109, Speedup=1 
+
+0.0 0.5 1.0 1.5 2.0 
+
+Data Size ( ) 1e4 
+
+0510 15 20 25 30 35 
+
+> Speedup
+> = 19223, Speedup=34.8
+
+109, Speedup=1 
+
+0 1 2 3 4 5 6
+
+Data Size ( ) 1e3 
+
+0510 15 20 25 
+
+> Speedup
+> = 5882, Speedup=24.2
+
+109, Speedup=1 
+
+0.5 1.0 1.5 2.0 
+
+Data Size ( ) 1e3 
+
+246810 12 
+
+> Speedup
+> = 2000, Speedup=13.1
+
+109, Speedup=1 
+
+0.0 0.5 1.0 1.5 2.0 
+
+Data Size ( ) 1e4 
+
+0510 15 20 25 30 35 
+
+> Speedup
+> = 20321, Speedup=35.2
+
+109, Speedup=1 
+
+CounterFact HotPotQA FEVER Bios Gender Bios Profession TruthfulQA Epistemic Reasoning WikidataQA 
+
+(b) Roberta 
+
+Figure 10: The Speedup with assumed different data size D for ours (hierarchical). Our forward-only approach achieves greater Speedup as the data size D increases for both (a) GPT-J and (b) Roberta. 
+
+D The Declaration of AI Usage 
+
+The icon (cheetah) is generated with ChatGPT [Betker et al., 2023, Achiam et al., 2023]. In addition, we use LLMs only for polishing the writing, and it does not impact the core methodology, scientific rigorousness, or originality of the research. 30 E Peak Memory Consumption 
+
+From Table 1, we analyze the peak memory consumption for conceptualized fully connected layers across baseline (direct inference), LASER [Sharma et al., 2024], LASER-Grad [Sreeram et al., 2025], and our forward-only approach. In this section, we examine in detail the peak memory consumption specifically for Transformer-based Vaswani et al. [2017] LLMs, with the default precision in Float32 (4 bytes per data point) for Roberta and in Float16 (2 bytes per data point) for GPT-J. Table 12: The settings for Roberta Liu et al. [2019] and GPT-J Wang and Komatsuzaki [2021], where 
+
+vocab _size (the size of vocabulary), hidden _size (the dimension of the hidden layer), L (the number of stacked Transformer modules), attention _head (the number of attention heads). Setting vocab _size hidden _size attention _head L Max Sequence Length Roberta 50265 768 12 12 512 GPT-J 50400 4096 16 28 2048 
+
+E.1 Roberta 
+
+The input sequence is firstly processed with an input embedding and a positional encoding, and then passed into L stacked Transformer modules, finally with a fully-connected-layer block called the LLM head. Moreover, each Transformer module has a multi-head self-attention and a feed-forward network. We assume that the input sequence is Rn×hidden _size and the batch size is 1. In the multi-head self-attention, 
+
+Attention( Q, K, V ) = softmax( QK T
+
+√head _dimension )V ,
+
+where head _dimension = hidden _size attention _head and the generated matrices Q, K, V are all in 
+
+Rn×hidden _size . In this multi-head self-attention, the attention matrix softmax( QK T 
+
+> √head _dimension
+
+)
+
+consumes memory quadratically, i.e., in Rn×n×attention _head . After multiplication with V , the attention output ( Rn×hidden _size ) with a linear projection, is passed into the feed-forward network. In the feed-forward network, we have the input matrix W in ∈ R(4 ×hidden _size) ×hidden _size and the output matrix W out ∈ Rhidden _size ×(4 ×hidden _size) . In this paper, we also only search for W in/out 
+
+as did in LASER [Sharma et al., 2024] and LASER-Grad [Sreeram et al., 2025]. After the stacked Transformer modules, the LLM head generates the output, in Rn×vocab _size , over the vocabulary. For Baseline  
+
+> Roberta
+
+(direct inference), the LLM is loaded with parameters (mainly weight memory). For dynamic memory, mainly the generated activations in Transformer modules, we consider the max-imum peak memory in one Transformer module because this part of the maximum peak memory is the same for L stacked Transformer modules. Then, we need to compare the maximum peak memory for Transformer modules and the peak memory in LLM head. Usually, the attention matrix occupies the peak memory in Transformer modules, and the output in LLM head also occupies lots of memory. For simplicity, we exclude the effect of the input embedding and the positional encoding, skip connection, and LayerNorm, because they can be ignored when compared to the attention matrix and the output in LLM head. Furthermore, for the layers with W in or W out , and activation function (GELU Activation for Roberta Liu et al. [2019]), in the feed-forward network, the maximum activations are the same, i.e., in Rn×(4 ×hidden _size) .
+
+max _baseline 
+
+> one _Transformer _module
+
+←max 
+
+n
+
+n × n × attention _head 
+
+> attention matrix
+
+, n × (4 × hidden _size) 
+
+> feed -forward network
+
+o
+
+,
+
+Baseline  
+
+> Roberta
+
+: Parameters  
+
+> LLM
+
++ max 
+
+n
+
+max _baseline 
+
+> one _Transformer _module
+
+, n × vocab _size 
+
+> LLM head
+
+o
+
+,
+
+where the max _baseline 
+
+> one _Transformer _module
+
+is simplified because the input to each Transformer module, the output of multi-head self-attention, and the output of the feed-forward network are all in 
+
+Rn×hidden _size . Moreover, the memory for Q, K, V are in Rn×(3 ×hidden _size) , which is smaller than n × (4 × hidden _size) 
+
+> feed -forward network
+
+.31 For LASER  
+
+> Roberta
+
+Sharma et al. [2024], the LLM is also loaded with parameters (mainly weight memory). For dynamic memory, we also only need to consider the maximum peak memory of one Transformer module. In addition to the generated activations as in Baseline  
+
+> Roberta
+
+, the SVD decomposition U ΣV T is introduced, which changes the dynamic memory. Because of only considering W in/out and taking 
+
+W in for example, the introduced extra dynamic memory for U is in R(4 ×hidden _size) ×r, for Σ is in Rr×r, and for V T is in Rr×hidden _size , where r = hidden _size . Totally, the introduced extra dynamic memory is in R(4 ×hidden _size) ×r+r×r+r×hidden _size for both W in and W out .
+
+max _LASER 
+
+> one _Transformer _module
+
+←max 
+
+n
+
+n × n × attention _head 
+
+> attention matrix
+
+,n × (4 × hidden _size) 
+
+> feed -forward network
+
++ (5 × hidden _size + r) × r
+
+> SVD
+
+o
+
+,
+
+LASER  
+
+> Roberta
+
+: Parameters  
+
+> LLM
+
++ max 
+
+n
+
+max _LASER 
+
+> one _Transformer _module
+
+, n × vocab _size 
+
+> LLM head
+
+o
+
+.
+
+Similarly, we exclude the effect of the input embedding and the positional encoding, skip connection, LayerNorm, and activation function, as in Baseline  
+
+> Roberta
+
+. The max _LASER 
+
+> one _Transformer _module
+
+is also simplified by excluding the input to each Transformer module, the output of multi-head self-attention, and the output of the feed-forward network, as well as Q, K, V .For Ours 
+
+> Roberta
+
+, the parameters (mainly weight memory) are the same as Baseline  
+
+> Roberta
+
+and LASER  
+
+> Roberta
+
+. For dynamic memory, in addition to the generated activations as in Baseline  
+
+> Roberta
+
+and the SVD decomposition 
+
+U ΣV T as in LASER  
+
+> Roberta
+
+, the extra m SVD components change the dynamic memory. When only considering the maximum generated activations within W in/out in Rn×(4 ×hidden _size) , the introduced extra dynamic memory of m SVD components is in Rm×n×(4 ×hidden _size) . Therefore, the introduced maximum dynamic memory here is totally in R(m+1) ×n×(4 ×hidden _size) .
+
+max _ours 
+
+> one _Transformer _module
+
+←max 
+
+n
+
+n × n × attention _head 
+
+> attention matrix
+
+,
+
+(m + 1) × n × (4 × hidden _size)  
+
+> feed -forward network with
+> msingular components
+
++ (5 × hidden _size + r) × r
+
+> SVD
+
+o
+
+,
+
+Ours  
+
+> Roberta
+
+: Parameters  
+
+> LLM
+
++ max 
+
+n
+
+max _ours 
+
+> one _Transformer _module
+
+, n × vocab _size 
+
+> LLM head
+
+o
+
+.
+
+Again, we not only exclude the effect of the input embedding and the positional encoding, skip con-nection, LayerNorm, activation function, as in Baseline  
+
+> Roberta
+
+, but also simplify the max _ours 
+
+> one _Transformer _module
+
+by excluding the input to each Transformer module, the output of multi-head self-attention, and the output of the feed-forward network, as well as Q, K, V , as in LASER  
+
+> Roberta
+
+.For LASER-Grad  
+
+> Roberta
+
+Sreeram et al. [2025], the generated activations in the forward pass and the SVD decomposition U ΣV T , as well as LLM parameters are required to be stored in memory for getting the gradient of weights W and the corresponding singular values Σ in the backward pass. In other words, we need to store the generated activations that are prepared to backpropagate the gradients. In this case, we also need to include the intermediate generated activations in the analysis of dynamic memory. More specifically, when the input sequence is in Rn×hidden _size , for each Transformer module, there are 12 × (considering Q, K, V , LayerNorm, activation function, the input to each Transformer module, and the output of multi-head self-attention) the memory of the input sequence, adding with 2× the memory of the attention weights (due to Softmax). For the feed-forward network with W in/out , based on the memory analysis in Zhang et al. [2024], we assume that the generated activations in the forward pass and the SVD decomposition could be released once the gradient of weights W and the corresponding singular values Σ in the backward pass are available. Therefore, we get the maximum memory for the layers with W in/out in the feed-forward network, which are 32 denoted as follows, 
+
+max _LASER -Grad  
+
+> Win
+
+←max 
+
+n
+
+n × (4 × hidden _size) 
+
+> feed -forward network
+
++ (5 × hidden _size + r) × r
+
+> SVD
+
+,
+
+(4 × hidden _size) × hidden _size   
+
+> gradient of Win
+
++ r × r 
+
+> gradient of Σ
+
+o
+
+,
+
+max _LASER -Grad  
+
+> Wout
+
+←max 
+
+n
+
+n × hidden _size 
+
+> feed -forward network
+
++ (5 × hidden _size + r) × r
+
+> SVD
+
+,
+
+hidden _size × (4 × hidden _size)   
+
+> gradient of Wout
+
++ r × r 
+
+> gradient of Σ
+
+o
+
+.
+
+Overall, the generated activations and the SVD decomposition, as well as the required gradients for each Transformer module, are: 
+
+sum _LASER -Grad 
+
+> one _Transformer _module
+
+←sum 
+
+n
+
+12 × n × hidden _size 
+
+> intermediate activations
+
++ 2 × n × n × attention _head 
+
+> attention matrix with softmax
+
++max _LASER -Grad  
+
+> Win
+
++ max _LASER -Grad  
+
+> Wout
+
+o
+
+,
+
+Furthermore, the embedding layer generates 3× the memory of the input sequence (because of input embedding, positional encoding, and LayerNorm for Roberta). We also need to consider the generated activations in the LLM head, which is 2× the memory of the input sequence, adding with the output over the vocabulary. 
+
+LASER-Grad  
+
+> Roberta
+
+: Parameters  
+
+> LLM
+
++ 3 × n × hidden _size 
+
+> embedding layer
+
++ L ×
+
+n
+
+sum _LASER -Grad 
+
+> one _Transformer _module
+
+o
+
++ (2 × n × hidden _size + n × vocab _size) 
+
+> LLM head
+
+.
+
+E.2 GPT-J 
+
+For GPT-J, the peak memory consumption is different from that of Roberta. The input sequence is first processed with an input embedding, and then passed into L stacked Transformer modules, finally with an LLM head. Each Transformer module has a multi-head self-attention (rotary positional embeddings (RoPEs) are applied to Q and K) and a feed-forward network in parallel. We assume that the input sequence is Rn×hidden _size and the batch size is 1.For Baseline  
+
+> GPT -J
+
+(direct inference), the LLM is loaded with parameters (mainly weight memory). For dynamic memory, mainly the generated activations, we first only need to consider the maximum peak memory of one Transformer module. Then, we need to compare the maximum peak memory for Transformer modules and the peak memory in LLM head. For the maximum peak memory of one Transformer module, we add the maximum peak memory in the multi-head self-attention and the maximum peak memory in the feed-forward network together. In the multi-head self-attention, we need to compare the attention matrix and Q, K, V . In the feed-forward network, the layers with W in or W out , as well as the activation function (GELU Activation for GPT-J), have the same maximum activations, i.e., in Rn×(4 ×hidden _size) . Therefore, we have 
+
+max _baseline 
+
+> one _Transformer _module
+
+←max 
+
+n
+
+n × n × attention _head 
+
+> attention matrix
+
+, 3 × (n × hidden _size) 
+
+> Q,K,V
+
+o
+
++ n × (4 × hidden _size) 
+
+> feed -forward network
+
+,
+
+Baseline  
+
+> GPT -J
+
+: Parameters  
+
+> LLM
+
++ max 
+
+n
+
+max _baseline 
+
+> one _Transformer _module
+
+, n × vocab _size 
+
+> LLM head
+
+o
+
+.
+
+For LASER  
+
+> GPT -J
+
+Sharma et al. [2024], in dynamic memory, we need to consider the SVD decomposition 
+
+U ΣV T in feed-forward network. The introduced extra dynamic memory is in R(5 ×hidden _size+ r)×r
+
+33 for both W in and W out in feed-forward network. 
+
+max _LASER 
+
+> one _Transformer _module
+
+←max 
+
+n
+
+n × n × attention _head 
+
+> attention matrix
+
+, 3 × (n × hidden _size) 
+
+> Q,K,V
+
+o
+
++ n × (4 × hidden _size) 
+
+> feed -forward network
+
++ (5 × hidden _size + r) × r
+
+> SVD
+
+,
+
+LASER  
+
+> GPT -J
+
+: Parameters  
+
+> LLM
+
++ max 
+
+n
+
+max _LASER 
+
+> one _Transformer _module
+
+, n × vocab _size 
+
+> LLM head
+
+o
+
+.
+
+For Ours 
+
+> GPT −J
+
+, in dynamic memory, the m SVD components introduced extra memory in 
+
+Rm×n×(4 ×hidden _size) . Therefore, we have 
+
+max _ours 
+
+> one _Transformer _module
+
+←max 
+
+n
+
+n × n × attention _head 
+
+> attention matrix
+
+, 3 × (n × hidden _size) 
+
+> Q,K,V
+
+o
+
++ ( m + 1) × n × (4 × hidden _size)  
+
+> feed -forward network with
+> msingular components
+
++ (5 × hidden _size + r) × r
+
+> SVD
+
+,
+
+Ours  
+
+> GPT −J
+
+: Parameters  
+
+> LLM
+
++ max 
+
+n
+
+max _ours 
+
+> one _Transformer _module
+
+, n × vocab _size 
+
+> LLM head
+
+o
+
+.
+
+For LASER-Grad  
+
+> GPT -J
+
+Sreeram et al. [2025], the generated activations, the SVD decomposition U ΣV T ,and LLM parameters are required to be stored in memory to get the gradient. Although parallelism of the multi-head self-attention and the feed-forward network is attainable together, we need to include both of them. In this case, we also need to include the intermediate generated activations. More specifically, when the input sequence is in Rn×hidden _size , for each Transformer module, there are 
+
+12 × (considering Q, K, V , rotary position embeddings, LayerNorm, activation function, the input to each Transformer module, and the output of multi-head self-attention) the memory of the input sequence, adding with 2× the memory of the attention weights (due to Softmax). For the feed-forward network with W in/out , based on the memory analysis in Zhang et al. [2024], we assume that the generated activations in the forward pass and the SVD decomposition could be released once the gradient of weights W and the corresponding singular values Σ in the backward pass are available. Therefore, we get the maximum memory for the layers with W in/out in the feed-forward network, as denoted as follows, 
+
+max _LASER -Grad  
+
+> Win
+
+←max 
+
+n
+
+n × (4 × hidden _size) 
+
+> feed -forward network
+
++ (5 × hidden _size + r) × r
+
+> SVD
+
+,
+
+(4 × hidden _size) × hidden _size   
+
+> gradient of Win
+
++ r × r 
+
+> gradient of Σ
+
+o
+
+,
+
+max _LASER -Grad  
+
+> Wout
+
+←max 
+
+n
+
+n × hidden _size 
+
+> feed -forward network
+
++ (5 × hidden _size + r) × r
+
+> SVD
+
+,
+
+hidden _size × (4 × hidden _size)   
+
+> gradient of Wout
+
++ r × r 
+
+> gradient of Σ
+
+o
+
+.
+
+Overall, the generated activations and the SVD decomposition, as well as the required gradients for each Transformer module, are: 
+
+sum _LASER -Grad 
+
+> one _Transformer _module
+
+←sum 
+
+n
+
+12 × n × hidden _size 
+
+> intermediate activations
+
++ 2 × n × n × attention _head 
+
+> attention matrix with softmax
+
++max _LASER -Grad  
+
+> Win
+
++ max _LASER -Grad  
+
+> Wout
+
+o
+
+,
+
+Furthermore, the embedding layer generates 1× the memory of the input sequence (because of only input embedding for GPT-J). We also need to consider the generated activations in the LLM head, which is the output over the vocabulary. 
+
+LASER-Grad  
+
+> GPT −J
+
+: Parameters  
+
+> LLM
+
++ 1 × n × hidden _size 
+
+> embedding layer
+
++ L ×
+
+n
+
+sum _LASER -Grad 
+
+> one _Transformer _module
+
+o
+
++ n × vocab _size 
+
+> LLM head
+
+.
+
+34 F Considering More Weight Matrices in the Transformer Architecture 
+
+Sharma et al. [2024] and Sreeram et al. [2025] have presented that the weight matrices in the attention layers contribute to very little performance increase compared to the weight matrices in the feed-forward networks on GPT-J. To consider more weight matrices in the Transformer architecture, we also add the weight matrices of key projection W attention _k, query projection W attention _q , value projection W attention _v , and out projection W attention _out in the attention layers to W in/out .We apply our proposed forward-only search across eight datasets on Roberta and only select the top-5 weight matrices for the subsequent rank-reduction strategy. Now, we have 6 types of weight matrices, and there are 12 layers of Transformer modules on Roberta. Therefore, there are a total of 
+
+6×12 −5 = 67 weight matrices that are abandoned, which are not considered for the subsequent rank-reduction strategy. We take the Bios Profession dataset as an example, and the top-5 weight matrices are {[W out , 11] , [W in , 0] , [W in , 1] , [W in , 9] , [W in , 3] }, which is the same as the weight matrices in Table 10. All the weight matrices for W attention _k, W attention _q , W attention _v , W attention _out 
+
+are in the abandoned 67 weight matrices. This example shows that when considering more weight matrices in the Transformer architecture, our forward-only approach can still get the same weight matrices as the case of only considering W in/out . 
+
+> 1
+
+# Top -5 W selected by our Algorithm 1 
+
+> 2
+
+{[ W out ,11] , [W in ,0] , [W in ,1] , [W in ,9] , [W in ,3]}  
+
+> 34
+
+# The abandoned 67 W that are not considered  
+
+> 5
+
+{[ W in ,2] , [W in ,5] , [W in ,6] , [W in ,4] , [W in ,8] , [W attention _out ,0] , [W in 
+
+,7] , [W attention _out ,1] , [W in ,10] , [W attention _out ,11] , [W attention _out ,10] , [
+
+W attention _k ,9] , [W in ,11] , [W attention _out ,9] , [W attention _k ,3] , [W attention _out 
+
+,8] , [W attention _out ,2] , [W attention _out ,5] , [W attention _out ,7] , [W attention _k
+
+,10] , [W attention _k ,5] , [W attention _k ,8] , [W attention _out ,6] , [W attention _q ,3] , [
+
+W attention _k ,7] , [W attention _k ,6] , [W attention _out ,3] , [W attention _q ,9] , [
+
+W attention _q ,11] , [W out ,5] , [W attention _out ,4] , [W attention _q ,4] , [W attention _k
+
+,4] , [W out ,7] , [W attention _k ,11] , [W attention _q ,6] , [W out ,6] , [W out ,10] , [W out ,3] , [W attention _q ,8] , [W attention _q ,1] , [W out ,8] , [W attention _k ,0] , [
+
+W out ,1] , [W out ,2] , [W attention _q ,0] , [W out ,0] , [W out ,4] , [W attention _q
+
+,2] , [W attention _q ,7] , [W attention _q ,5] , [W attention _k ,1] , [W attention _k ,2] , [
+
+W attention _v ,9] , [W attention _v ,10] , [W out ,9] , [W attention _q ,10] , [W attention _v
+
+,8] , [W attention _v ,11] , [W attention _v ,3] , [W attention _v ,1] , [W attention _v ,6] , [
+
+W attention _v ,2] , [W attention _v ,4] , [W attention _v ,0] , [W attention _v ,7] ,[ W attention _v
+
+,5]} 
+
+We further extend these experiments of considering more weight matrices for all eight datasets, as presented in Table 13. ✔ means the top-j weight matrices are identical and preserve the same ordering as the weight matrices when only considering W in/out . The results show that our forward-only search can get the same top-j weight matrices for all eight datasets. W attention _k, W attention _q ,
+
+W attention _v , W attention _out in the attention layers can be excluded from the search. Furthermore, the same top-j weight matrices incur the same accuracy over eight datasets, which further justifies the effectiveness of our forward-only search. Table 13: Weight matrices of considering the weight matrices W attention _k, W attention _q ,
+
+W attention _v , and W attention _out in the attention layers, as well as W in/out . Our forward-only search can get the same top-j weight matrices as the case of only considering W in/out .Considering W attention _q/k/v/out , and W in/out Same as only W in/out ?CounterFact ✔
+
+HotPotQA ✔
+
+FEVER ✔
+
+Bios Gender ✔
+
+Bios Profession ✔
+
+TruthfulQA ✔
+
+Epistemic Reasoning ✔
+
+WikidataQA ✔
+
+35 G Our Forward-Only Approach Enhances Fine-Tuning 
+
+To investigate the relationship between our forward-only approach and fine-tuning methods, we conducted various fine-tuning experiments with Roberta on FEVER and Bios Gender. These variants include fine-tuning the final candidate found by our forward-only approach, the worst candidate found by our forward-only approach, and all the W in and all the W out across twelve-layer Transformer modules. In the final candidate and the worst candidate found by our forward-only approach, we further test the cold start (fine-tuning the weight matrix) and warm start (fine-tuning the weight matrix with the corresponding rank reduction). We exploit Dstd (20% of D) as training data, while the rest 80% of D as test data. AdamW optimizer and learning rate scheduler are exploited. Hyperparameters are listed in Table 14. As shown in Table 15, for FEVER, fine-tuning the final candidate found by our forward-only approach (only 1.89% of the total parameters are trained) achieves the accuracy of 75.2 ±0.14 %, while fine-tuning all the W in (22.7% of the total parameters are trained) achieves the accuracy of 76.5 ±0.16 %. Similarly, fine-tuning all the W out achieves the accuracy of 76.5 ±0.16 %. For Bios Gender, fine-tuning the final candidate achieves the accuracy of 95.1 ±0.01 %, while fine-tuning all the W in achieves the accuracy of 95.6 ±0.02 %, and fine-tuning all the W out achieves the accuracy of 95.6 ±0.01 %. These results show that the final candidate found by our approach is effective for fine-tuning and can achieve comparable accuracy with 12 × fewer trainable parameters than fine-tuning all W in or all W out .Table 14: Hyperparameters for fine-tuning experiments in Table 15 and Table 16. Dataset Setting Batch Size Fine-Tuning Epoch Learning Rate Weight Decay FEVER Cold Start/Warm Start (Table 16) 256 1 6e-5 0.01 Fine-Tuning ‡(Table 15) 256 50 6e-5 0.01 Bios Gender Cold Start/Warm Start (Table 16) 256 1 2e-6 0.01 Fine-Tuning ‡(Table 15) 256 10 2e-6 0.01        
+
+> Note that in Fine-Tuning ‡, fine-tuning the final candidate has 12 ×less trainable parameters compared to all Win or all Wout . More fine-tuning epochs tend to improve the accuracy of fine-tuning with relatively fewer parameters, e.g., 20 epochs for Bios Gender with fine-tuning the final candidate achieving the accuracy of 95.1 ±0.01 %.
+
+Table 15: Fine-Tuning Roberta with multiple epochs across multiple random seeds. Dataset FEVER Bios Gender Fine-Tuning Fine-Tuning Final Candidate (50 epochs) All W in All W out Ours (std) Final Candidate (10 epochs) All W in All W out Ours (std) Final Candidate (100 epochs) Final Candidate (20 epochs) Trainable Params ↓ 1.89% 22.7% - 1.89% 22.7% -Acc 74.6 ±0.24 76.5 ±0.16 76.5 ±0.16 52.5 94.2 ±0.02 95.6 ±0.02 95.6 ±0.01 93.4 (75.2 ±0.14 ) (95.1 ±0.01 )As presented in Table 16, the warm start with the final candidate performs better than the cold start in one-epoch fine tuning (one forward pass and one backward pass), while our forward-only search (two forward passes) performs comparably. For Roberta on Bios Gender, the final candidate is 
+
+[W in , 9, 90%] and the worst candidate is [W in , 1, 1%] .Besides, as shown in Fig. 11, fine-tuning the final candidate found by our forward-only approach with the warm start performs better than its cold start, especially at the early fine-tuning epochs. While for the worst candidate found by our forward-only approach, fine-tuning the worst candidate with the cold start only gets the accuracy of 89.3 ±0.03 %, which is significantly worse than the final candidate with the cold start. At the same time, fine-tuning the worst candidate with the warm start even performs significantly worse than its cold start, which demonstrates the effectiveness of our forward-only approach. Overall, these results consistently present that our forward-only approach can enhance the fine-tuning process. 
+
+H Extended Experiments on Various LLMs 
+
+We extend experiments to various LLMs including LLaMA2 Touvron et al. [2023] with gated feed-forward networks (Llama2-7B), Mistral [Jiang et al., 2023] with grouped query attention (GQA) 36 Table 16: Fine-Tuning Roberta with one epoch across multiple random seeds. Dataset FEVER Bios Gender Fine-Tuning Final Candidate Ours (std) Fine-Tuning Final Candidate Ours (std) Cold Start Warm Start Cold Start Warm Start Acc 50.00 ±0.00 53.35 ±0.17 52.5 88.58 ±0.03 93.50 ±0.11 93.4 1 2 3 4 5 6 7 8 9 10         
+
+> Fine-Tuning Epochs
+> 50 60 70 80 90
+> Accuracy (%) on 80% of
+> Cold Start with Final Candidate ( ±)
+> Warm Start with Final Candidate ( ±)
+> Cold Start with Worst Candidate ( ±)
+> Warm Start with Worst Candidate ( ±)
+
+Figure 11: Fine-tuning the final candidate with the warm start performs the best. and sliding-window attention (Mistral-7B), Qwen2 [Yang et al., 2024a] with instruction-tuning and multilingual capabilities (Qwen2-7B-Instruct), Qwen2 with mixture-of-experts (MoE) (Qwen2-57B-A14B-Instruct), Gemma [Team et al., 2024] (Gemma-7B), and DeepSeek [Bi et al., 2024] (DeepSeekV1-7B-Chat) with data engineering, as well as the latest Gemma 4 [Google DeepMind, 2026] (Gemma4-E2B-it) with the hybrid attention and per-layer embeddings (PLE). For Qwen2-57B-A14B-Instruct 11 with NormalFloat4 quantization [Dettmers et al., 2023] and BFloat16 computation [Wang and Kanwar, 2019], we consider W in/out in the shared experts of MoE. The number of stacked Transformer modules is listed in Table 17. The final candidates for LASER [Sharma et al., 2024] and our forward-only approach on Epistemic Reasoning are presented in Table 18. Table 17: The number of stacked Transformer modules for various LLMs. LLMs LLaMA2-7B Qwen2-7B-Instruct/Gemma-7B DeepSeekV1-7B-Chat Gemma4-E2B-it Mistral-7B Qwen2-57B-A14B-Instruct 
+
+L 32 28 30 35 Furthermore, we also extend the experiments across various datasets. The final candidates for LASER [Sharma et al., 2024] and our forward-only approach on LLaMA2 are presented in Tables 18 and 19. The corresponding results in Acc and Speedup are presented in Table 20. Our forward-only approach achieves a greater speedup, while ours (std) and ours (hierarchical) achieve greater average improvement in Acc compared to LASER. Overall, ours (hierarchical) achieves a balanced trade-off between average Speedup and average improvement in Acc across ours (std), ours (hierarchical), and ours (subset). 
+
+> 11 For Qwen2-57B-A14B-Instruct, we use 2 NVIDIA Tesla A40 graphics processing unit (GPU) with 48GB random-access memory (RAM) for each GPU.
+
+37 Table 18: Final candidates for LASER and our forward-only approach with various LLMs on Epistemic Reasoning in Table 4, including W in/out in the feed-forward network of Transformer architecture, the layer index l of stacked Transformer modules, and the retained top-k% ranks (0.5% ≤ k% ≤ 90% ), as well as considering top-j Weight Matrices and last-m-rank SVD component. LLMs LASER (std) Ours (std) top-j last-m
+
+LLaMA2-7B [W out , 28 , 1%] [W in , 31 , 40%] top-10 last-50 
+
+DeepseekV1-7B-Chat [W out , 11 , 0.5%] [W in , 7, 0.5%] top-2 last-20 
+
+Mistral-7B [W in , 20 , 0.5%] [W in , 20 , 0.5%] top-7 last-20 
+
+Qwen2-7B-Instruct [W in , 2, 1%] [W in , 2, 1%] top-2 last-20 
+
+Gemma-7B [W out , 3, 5%] [W in , 7, 20%] top-5 last-20 
+
+Gemma4-E2B-it [W in , 2, 1%] [W out , 25 , 0.5%] top-6 last-50 
+
+Qwen2-57B-A14B-Instruct [W in , 9, 5%] [W in , 9, 5%] top-4 last-20 
+
+Table 19: Final candidates for our forward-only approach on LLaMA2 in Table 20, including 
+
+W in/out in the feed-forward network of Transformer architecture, the layer index l (0 ≤ l ≤ 31 ) of stacked Transformer modules, and the retained top-k% ranks ( 0.5% ≤ k% ≤ 90% ). Dataset Ours (subset) Ours (std) Ours (hierarchical) Hit? CounterFact [W in , 9, 10%] [W in , 31 , 60%] [W in , 31 , 60%] Yes HotPotQA [W in , 6, 5%] [W in , 10 , 0.5%] [W in , 9, 5%] No FEVER [W in , 9, 90%] [W in , 30 , 20%] [W in , 9, 0.5%] No Bios Gender [W in , 7, 0.5%] [W in , 7, 0.5%] [W in , 7, 0.5%] Yes Bios Profession [W in , 16 , 5%] [W in , 16 , 0.5%] [W in , 16 , 0.5%] Yes TruthfulQA [W out , 0, 5%] [W in , 30 , 10%] [W in , 30 , 1%] No Epistemic Reasoning [W in , 16 , 1%] [W in , 31 , 40%] [W in , 31 , 40%] Yes WikidataQA [W out , 0, 80%] [W in , 30 , 5%] [W in , 30 , 5%] Yes Table 20: LLaMA2 evaluation with reported accuracy (Acc, %) and Speedup. Ours (hierarchical) achieves a balanced trade-off between average Speedup and average improvement in Acc across ours (std), ours (hierarchical), and ours (subset) settings. Baseline LASER Ours Dataset (std) (hierarchical) (subset) Acc Acc Acc Speedup ↑ Acc Speedup ↑ Acc Speedup ↑
+
+CounterFact 35.6 37.6 35.9 6.4 × 35.9 53.9 × 34.9 832 ×
+
+HotPotQA 16.5 17.2 19.7 6.4 × 20.5 43.9 × 17.5 185 ×
+
+FEVER 59.3 64.5 64.5 6.4 × 62.9 42.7 × 59.9 165 ×
+
+Bios Gender 75.5 88.4 91.5 6.4 × 91.5 51.7 × 91.5 502 ×
+
+Bios Profession 85.0 86.7 87.0 6.4 × 87.0 46.6 × 85.7 243 ×
+
+TruthfulQA 50.5 56.2 56.2 6.4 × 56.2 32.5 × 53.7 74.5 ×
+
+Epistemic Reasoning 44.8 63.4 63.5 6.4 × 63.5 17.6 × 62.1 25.3 ×
+
+WikidataQA 59.5 62.0 60.9 6.4 × 60.9 47.1 × 59.8 257 ×
+
+Average ∆Acc ↑ 0.00 6.16 6.56 6.46 4.80 Average Speedup ↑ - 1× 6.4 × 42.0 × 285 ×
+
+38 I Intuitive Explanation 
+
+In Equation (1), with W ∈ Rh×d = U ΣV T = Pri=1 σiui ⊗ vTi in full SVD, we have 
+
+XW T =
+
+> r
+
+X
+
+> i=1
+
+σi · (Xv i) ⊗ uTi =
+
+> r
+
+X
+
+> i=1
+
+Y (i) = Y , with r = min( h, d ).
+
+The gradient of the loss function L with respect to W (∇W L, simplified as ∇W ), is backpropagated from the gradient of the loss function L with respect to Y (∇Y L, simplified as ∇Y ). 
+
+∇W = ( ∇Y )T X =
+
+> n
+
+X
+
+> p=1
+
+(∇Y p, :)T Xp, :,
+
+where n is the sequence length and p is the p-th token in the sequence. Next, we have the gradient of 
+
+i-th singular value ∇σi as follows, 
+
+∇σi = uTi ∇W v i = uTi (∇Y )T Xv i =
+
+> n
+
+X
+
+> p=1
+
+uTi (∇Y p, :)T Xp, :vi,
+
+where ∇Y (i) = ∇Y . Moreover, we exploit the Frobenius norm of ∇σi and the linearity of the Frobenius inner product, and therefore we have: 
+
+∥∇ σi∥2 
+
+> F
+
+=
+
+* nX
+
+> p=1
+
+uTi (∇Y p, :)T Xp, :vi,
+
+> n
+
+X
+
+> q=1
+
+uTi (∇Y q, :)T Xq, :vi
+
++
+
+> F
+
+=
+
+> n
+
+X
+
+> p=1
+> n
+
+X
+
+> q=1
+
+uTi (∇Y p, :)T Xp, :vi, uTi (∇Y q, :)T Xq, :vi F , (8) where p and q denote the different tokens in the sequence. Moreover, utilizing the compatibility between the Frobenius inner product and the matrix outer product, for any a and c (b and d) having the same dimension, we have the formula 
+
+D
+
+ab T , cd T E
+
+> F
+
+= tr 
+
+
+
+(ab T )T (cd T )
+
+
+
+= ( aT c)( bT d),
+
+where tr is the matrix trace operator. Then, Equation (8) can be simplified as follows: 
+
+∥∇ σi∥2 
+
+> F
+
+=
+
+> n
+
+X
+
+> p=1
+> n
+
+X
+
+> q=1
+
+ (Xp, :vi)( Xq, :vi)T  ·  (∇Y p, :ui)( ∇Y q, :ui)T  .
+
+When considering V ∈ Rd×d in full SVD as the orthogonal matrix (i.e., V V T = I), for full ranks, the angle between Xp, : and Xq, : contributes as follows: 
+
+> n
+
+X
+
+> p=1
+> n
+
+X
+
+> q=1
+> d
+
+X
+
+> i=1
+
+(Xp, :vi)( Xq, :vi)T =
+
+> n
+
+X
+
+> p=1
+> n
+
+X
+
+> q=1
+
+Xp, :
+
+> d
+
+X
+
+> i=1
+
+vivTi
+
+!
+
+(Xq, :)T
+
+=
+
+> n
+
+X
+
+> p=1
+> n
+
+X
+
+> q=1
+
+Xp, :(Xq, :)T
+
+=
+
+> n
+
+X
+
+> p=1
+> n
+
+X
+
+> q=1
+
+∥Xp, : ∥∥ Xq, :∥ cos θp,q , (9) where cos θp,q denotes the cosine similarity of the angle between Xp, : and Xq, :. Therefore, given the LLM with the deterministic SVD, cos θp,q will exert an influence on the gradient of each singular value among (∇σ1, ∇σ2, ..., ∇σr ) by decomposing the angle between Xp, : and Xq, : into individual singular components with (v1, v2, ..., vd). This decomposition also applies for the backpropagated gradients with the (u1, u2, ..., uh) and the orthogonal matrix U ∈ Rh×h (i.e., U U T = I) 12 .
+
+> n
+
+X
+
+> p=1
+> n
+
+X
+
+> q=1
+> h
+
+X
+
+> i=1
+
+(∇Y p, :ui)( ∇Y q, :ui)T =
+
+> n
+
+X
+
+> p=1
+> n
+
+X
+
+> q=1
+
+∇Y p, :(∇Y q, :)T . (10) 39 > 0.86 (a) W in > 0.55 (b) W out 
+
+Figure 12: Visualization of the relationship between cosine similarity of hidden states ( cos θp,q ) and the number of co-activated neurons, as well as cos θp,q and cosine similarity of gradients ( cos γp,q )for (a) W in (Layer 6) and (b) W out (Layer 4) with Roberta on the FEVER dataset. More layers for 
+
+W in and W out are detailed in Fig. 13 (a) and Fig. 14 (a). To analyze Equation (9) and Equation (10), we evaluate how the angle between Xp, : and Xq, : (which is available in the forward pass) influences the ∇Y p, :(∇Y q, :)T (which is computed in the backward pass). We exploit the ∇Y p, :(∇Y q, :)T = ∥∇ Y p, : ∥∥∇ Y q, :∥ cos γp,q , where γ denotes the angle between ∇Y p, : and ∇Y q, :. Taking the evaluation with Roberta on the FEVER dataset, we present the relationship between cosine similarity of hidden states ( cos θp,q ) and the number of co-activated neurons, as well as cos θp,q and cosine similarity of gradients ( cos γp,q ) in Fig. 12. The results show that a higher cos θp,q tends to activate the similar patterns among neurons, i.e., implying an increased number of co-activated neurons 13 . At the same time, when cos θp,q exceeds a certain threshold, 
+
+cos γp,q tends to become positive. Therefore, a sufficiently large cos θp,q tends to increase the 
+
+∥∇ W ∥2  
+
+> F14
+
+because ∥∇ W ∥2 
+
+> F
+
+= Pnp=1 
+
+Pnq=1 ∥Xp, : ∥∥ Xq, :∥ cos θp,q ∥∇ Y p, : ∥∥∇ Y q, :∥ cos γp,q .Therefore, this change in ∇W induced by cos θp,q tends to influence the ∇σi and therefore tends to re-allocate the updating power within different ∥∇ σi∥2 
+
+> F
+
+, as shown below, 
+
+∥∇ W ∥2 
+
+> F
+
+= U T ∇W V 2
+
+> F
+
+≥
+
+> r
+
+X
+
+> i=1
+
+∥∇ σi∥2 
+
+> F
+
+with ∇σi = uTi ∇W v i = ⟨∇ W , uivTi ⟩F ,
+
+where ⟨uivTi , uj vTj ⟩F = 0 for i̸ = j and i, j ∈ {1, 2, . . . , r } because ⟨uivTi , uj vTj ⟩F =(uTi uj )( vTi vj ) and the orthogonality of U and V T matrices in full SVD. Besides, this study [Kaushik et al., 2026] shows that deep neural networks converge to shared subspaces and this study [Sun et al., 2026] shows that fine-tuning the top singular values is effective, as well as this study [Li et al., 2024] that fine-tunes the singular values and keeps the most important components/bases. Potentially, given this heuristic explanation, the increased ∥∇ W ∥2 
+
+> F
+
+tends to amplify/attenuate the updating power of different ∥∇ σi∥2 
+
+> F
+
+. In this case, a higher cos θp,q tends to have more effective updating power, improving adaptation to downstream tasks. Overall, we provide some intuition for the relationship between angle concentration and the gradients of singular values. Angle concentration is available during the forward pass, unlike gradients computed in the backward pass, making it well suited for LLM adaptation in LLM serving. Additionally, due to the approximate orthogonality of W in/out as shown in Fig. 13 (b) and Fig. 14 (b), the angle between Xp, : and Xq, : is similar to that between Y p, : and Y q, :. Therefore, we exploit the angle concentration of hidden states Y in our paper. Accordingly, we exploit the angle concentration of activations induced by each SVD component, as a heuristic indicator, to measure its contribution— dispersed or concentrated —to the angle concentration of the hidden states 
+
+Y . Consequently, this contribution ( dispersed or concentrated ) implies which singular components dominate the informative versus noisy contributions to the update and subsequent effective adaptation. 
+
+> 12 Wang et al. [2025b]:“ The number of gradient components received by a neuron is proportional to the frequency of its activation ” and “ Tokens with higher angle concentration activate similar neurons due to shared value patterns ”. Moreover, “the more concentrated the angles between tokens, the larger the gradient norm ”.
+> 13 This is also observed in Wang et al. [2025b].
+> 14 This is also observed in Wang et al. [2025b].
+
+40 > 0.84 > 0.91 > 0.87 > 0.86 > 0.85 > 0.89 (a) Visualization of the relationship between cosine similarity of hidden states ( cos θp,q ) and the co-activated neurons, as well as the relationship between cosine similarity of hidden states ( cos θp,q ) and cosine similarity of gradients ( cos γp,q ) for W in with Roberta on the FEVER dataset. 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48 
+
+Layer 0 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 1 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 2 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 3 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 4 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 5 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 6 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 7 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 8 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 9 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 10 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 11 
+
+01234
+
+012345
+
+01234
+
+0.0 0.5 1.0 1.5 2.0 2.5 3.0 3.5 4.0 
+
+0.0 0.5 1.0 1.5 2.0 2.5 3.0 3.5 4.0 
+
+0.0 0.5 1.0 1.5 2.0 2.5 3.0 3.5 4.0 
+
+0.0 0.5 1.0 1.5 2.0 2.5 3.0 3.5 4.0 
+
+0.0 0.5 1.0 1.5 2.0 2.5 3.0 3.5 4.0 
+
+01234
+
+0.0 0.5 1.0 1.5 2.0 2.5 3.0 3.5 
+
+0.0 0.5 1.0 1.5 2.0 2.5 3.0 3.5 
+
+0.0 0.5 1.0 1.5 2.0 2.5 3.0 3.5 
+
+(b) Visualization of submatrix of W Tin W in at different layers in Roberta. The approximately orthogonal matrix of W in holds W Tin W in ≈ λI, where λ is a constant. 
+
+Figure 13: Visualization for W in .41 > 0.54 > 0.53 > 0.56 > 0.48 > 0.50 > 0.75 (a) Visualization of the relationship between cosine similarity of hidden states ( cos θp,q ) and the co-activated neurons, as well as the relationship between cosine similarity of hidden states ( cos θp,q ) and cosine similarity of gradients ( cos γp,q ) for W out with Roberta on the FEVER dataset. 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48 
+
+Layer 0 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 1 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 2 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 3 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 4 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 5 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 6 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 7 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 8 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 9 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 10 
+
+> 04812 16 20 24 28 32 36 40 44 48 04812 16 20 24 28 32 36 40 44 48
+
+Layer 11 
+
+0.0 0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8 
+
+0.0 0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8 
+
+0.0 0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8 
+
+0.0 0.1 0.2 0.3 0.4 0.5 0.6 0.7 
+
+0.0 0.1 0.2 0.3 0.4 0.5 0.6 0.7 
+
+0.0 0.1 0.2 0.3 0.4 0.5 
+
+0.0 0.1 0.2 0.3 0.4 0.5 
+
+0.0 0.1 0.2 0.3 0.4 0.5 0.6 0.7 
+
+0.0 0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8 
+
+0.0 0.1 0.2 0.3 0.4 0.5 
+
+0.0 0.1 0.2 0.3 0.4 0.5 
+
+0.0 0.1 0.2 0.3 0.4 0.5 
+
+(b) Visualization of submatrix of W Tout W out at different layers in Roberta. The approximately orthogonal matrix of W out holds W Tout W out ≈ λI, where λ is a constant. 
+
+Figure 14: Visualization for W out .42 J Transmuting Weight Updates to Steering Prompts 
+
+Recent studies [Dherin et al., 2025, Mazzawi et al., 2025, Goldwaser et al., 2026] reveal the implicit weight updates within the context, namely, transmuting added/modified prompts into weight updates. In our paper, we transmute weight updates into steering prompts so that the parameters of LLMs can stay unmodified. In Equation (1), we have the standard forward pass, i.e., XW T = Y . Given the final candidate with deterministic rank reduction from our forward-only approach, we can get the weight update ∆W . Considering the weights without updates and with updates, we have 
+
+XW T = YX(W + ∆ W )T = Y ′ =⇒ Y ′ − Y = X∆W T ,
+
+where Y ′ are the hidden states of the output with the weight-updated LLMs. Therefore, for a specific weight update ∆W and a specific input X, we transmute this weight update into a change in output. To extend this input-wise transmutation to the unified transmutation for downstream tasks, we derive the steering prompts by averaging over validation datasets Dstd . The steering prompts ∆Y , which broadcasts across token positions, are denoted: 
+
+∆Y = EX∼D std 
+
+"
+
+1
+
+n
+
+> n
+
+X
+
+> i=1
+
+Xi, :∆W T
+
+#
+
+,
+
+where Xi, : is the i-th token with the sequence length n of X.Taking the evaluation with Roberta on the Bios Profession dataset as the example, the final candidate with rank reduction from our forward-only approach is [W in , 3, 90%] from Table 8. We transmute weight updates to steering prompts, with different sizes of validation datasets, as presented in Table 21. The results show that the steering prompts achieve nearly identical accuracy to the weight updates, which justifies that we can transmute weight updates to steering prompts with unmodified parameters. Table 21: The reported accuracy (Acc, %) for Roberta on Bios Profession. We can transmute weight updates to steering prompts with unmodified parameters in LLMs. Baseline Ours (with ∆W ) Steering Prompts (transmute ∆W to ∆Y )20% of Dstd 40% of Dstd 60% of Dstd 80% of Dstd Dstd 
+
+64.5 71.9 72.0 71.9 71.8 72.0 72.0 Besides, we analyze the SVD of ∆W , as demonstrated in Fig. 15. The effective ranks of ∆W are equal to the removed ranks (removing 1 − k% of ranks with k% = 90% ), i.e., 10% × 768 
+
+> hidden _size
+
+.0 20 40 60 80 100       
+
+> Singular Value Index
+> 0.0 0.2 0.4 0.6 0.8 1.0
+> Normalized Magnitude Singular Value Distribution
+> Low-Rank W
+> 0200 400 600 800
+> Number of Singular Values
+> 0.0 0.2 0.4 0.6 0.8 1.0
+> Total Variance Explained Cumulative Explained Variance
+> WEnergy
+
+Figure 15: The SVD of the weight updates ∆W .Therefore, we can further decompose the steering prompts ∆Y into ∆Y (i) in different SVD com-ponents, ∆Y = Pei=1 ∆Y (i), where e is the effective ranks and e < r . Moreover, given this study [Kaushik et al., 2026] showing that deep neural networks converge to shared subspaces and these studies [Meng et al., 2022, Li et al., 2024, Meng et al., 2024, Sun et al., 2026] showing the capacity of low-rank update in SVD components (even the singular value itself), future work could investigate 43 how shared and generated expert weight matrices [Du and Lin, 2026a,b] and steering prompts ∆Y (i)
+
+in different ranks are related to adaptation across downstream tasks and LLMs [Touvron et al., 2023, Jiang et al., 2023, Yang et al., 2024a, Huang et al., 2024, Bi et al., 2024, Ren et al., 2025, Google DeepMind, 2026]. 
+
+K Additional Experiments and Analyses 
+
+K.1 Empirical Results to Show the Efficiency Compared to LASER-Grad 
+
+We did an initial empirical measurement of realistic memory consumption, computational complexity, and execution time. We mainly measure the memory change during the core running, i.e., calculating angle concentration for our approach (only forward passes) and calculating gradients for LASER-Grad Sreeram et al. [2025] (forward pass and backward pass). The empirical results are shown in Table 22. For Roberta on the FEVER dataset, LASER-Grad Sreeram et al. [2025] has around 2.6x more memory change than our approach; for Roberta on the Bios Profession dataset with a longer average sequence length, LASER-Grad Sreeram et al. [2025] has around 4.5x more memory change than our approach. The results are expected because our forward-only approach avoids the backward pass. Moreover, our forward-only search achieves lower computational complexity and shorter execution time when compared to LASER-Grad Sreeram et al. [2025]. Table 22: Measurement of realistic memory consumption, computational complexity, and execution time. Note that the average complexity and average execution time are averages over all samples in 
+
+Dsubset . When calculating FLOPs for a specific sample, the backward pass has approximately twice the FLOPs of the forward pass Kaplan et al. [2020], Yin and Rush [2025]. Roberta Our Approach Laser-Grad Our Approach Laser-Grad Dataset FEVER Bios Profession Average Sequence Length 27 100 Memory Change ↓ 130 MB 343 MB 235 MB 1062 MB Average Complexity ↓ 3G FLOPs 10G FLOPs 13G FLOPs 38G FLOPs Average Execution Time ↓ 1.00 second 3.34 seconds 1.31 seconds 5.55 seconds 
+
+K.2 Comparison to In-context Learning 
+
+We did extra experiments with LLaMA2 [Touvron et al., 2023] on the FEVER dataset using in-context learning (ICL). In these experiments, few-shot prompts improve performance compared to zero-shot prompts (i.e., Baseline), as shown in Table 23. For example, the accuracy of 4-shot prompts is 76.2%, and the accuracy of 16-shot prompts is 77.2%, while the accuracy of zero-shot prompts is 59.3%. Therefore, ICL as a tuning-free method, is also expected to achieve better accuracy but at a higher cost (for example, adding more examples from Dsubset with longer tokens, incurring more inference cost). Table 23: The higher the cost in ICL computation, the better the accuracy overall. LLaMA2 on FEVER Baseline Ours (std) ICL (1-shot) ICL (2-shot) ICL (4-shot) ICL (8-shot) ICL (16-shot) Accuracy ↑ 59.3 64.5 74.6 75.4 76.2 74.3 77.2 Additional Tokens ↓ 0 0 33 61 114 237 461 
+
+K.3 Comparison to Simpler Forward-Only Baselines 
+
+To have the new forward-only baseline, we directly replace the module of angle concentration (cosine similarity) by activation norms and activation variance, cosine dispersion without SVD decomposition, as well as the random top-layer selection, while the harness is the same as our approach. Note that cosine dispersion without SVD decomposition directly measures the dispersion of different weights. Overall, the results are shown in Table 24. 44 Table 24: Our forward-only approach is more effective and competitive than other simpler forward-only baselines. ⋆Note that for activation norms (Roberta on Bios Profession), the top-5 weight matrices are [W out , 8] , [W out , 9] , [W in , 1] , [W in , 2] , [W in , 3] . Therefore, by the harness of our efficient hierarchical search, the final candidate is [W in , 3] .Roberta Bios Gender Bios Profession Final Candidate Accuracy ↑(%) Final Candidate Accuracy ↑(%) Direct Inference - 87.5 - 64.5 Activation Norms [W in , 2, 80%] 90.0 [W in , 3, 90%] ⋆ 71.9 Activation Variance [W out , 11 , 5%] 91.8 [W out , 7, 1%] 67.2 Cosine Dispersion Without SVD [W out , 0, 40%] 89.2 [W out , 1, 1%] 70.9 Random Top-Layer Selection [W in , 11 , 1%] 91.8 [W out , 11 , 40%] 65.1 Random Top-Layer Selection [W out , 10 , 60%] 89.9 [W in , 11 , 80%] 64.9 Ours (hierarchical) [W in , 9, 90%] 93.4 [W in , 3, 90%] 71.9 The results first show that random top-layer selection underperforms our approach in the evaluated settings. For Roberta on Bios Profession, the activation variance cannot compete with our approach. While the activation norms search the same final candidate as ours, resulting in 71.9% accuracy, activation norms cannot be generalized to other cases, such as Roberta on Bios Gender. For Roberta on Bios Gender, the activation norms and activation variance are both worse than our approach. Moreover, the cosine dispersion without SVD decomposition also cannot compete with our approach over Bios Gender and Bios Profession. Overall, our approach, as the forward-only approach, is more effective and competitive than other simpler forward-only baselines. 45

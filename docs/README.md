@@ -18,54 +18,44 @@
 </div>
 
 ## 每次日报
-- 最新运行日期：2026-10-08
-- 运行时间：2026-10-08 23:59:47 UTC
+- 最新运行日期：2026-11-06 ~ 2026-12-05
+- 运行时间：2026-12-05 19:01:52 UTC
 - 运行状态：成功
-- 本次总论文数：11
+- 本次总论文数：8
 - 精读区：6
-- 速读区：5
+- 速读区：2
 
 ### 今日简报（AI）
-10月8日日报：11篇新论文中精读6篇、速读5篇，焦点落在“稀疏注意力+扩散加速”这条提速主线。  
-最值得先看两篇9分精读：Backend-Agnostic S
-- 详情：[/202610/08/README](/202610/08/README)
+本期日报精读6篇、速读2篇，共筛出8篇聚焦零阶优化与大模型微调的前沿工作；其中《Wanda-Guided Sparse Perturbations for Efficient Zeroth-Order Optimization》以满分10.0领跑，《Zeroth-Order Riemannian Optimization on Fixed-Rank Manifolds for LLM Fine-Tuning》以9.0分紧随其后。最值得关注的方向是稀疏扰动与固定秩流形上的零阶优化，即用更少计算量换取高效微调。普通读者可先读这两篇精读论文，再速览8.0分的AutoClip-DPZO，了解隐私裁剪的实用选择。
+- 详情：[/20261106-20261205/README](/20261106-20261205/README)
 
 ### 精读区论文标签
-1. [Backend-Agnostic Sparse Attention for Fast High-Resolution Visual Generation](/202610/08/2610.08772v2-backend-agnostic-sparse-attention-for-fast-high-resolution-visual-generation)  
-   标签：评分：9.0/10、query:sparse-attn
-   evidence：面向高分辨率图像视频生成的后端无关稀疏注意力
-2. [Koopman Observers for Diffusion Acceleration: Correcting Feature Forecasts with Shallow Measurements](/202610/08/2610.10366v1-koopman-observers-for-diffusion-acceleration-correcting-feature-forecasts-with-shallow-measurements)  
-   标签：评分：9.0/10、query:diff-accel
-   evidence：用Koopman观测器加速冻结扩散模型的特征预测
-3. [MORCA: Offline-to-Online Reinforcement Learning for Adaptive Cache Reuse in Video Diffusion Acceleration](/202610/08/2610.10457v1-morca-offline-to-online-reinforcement-learning-for-adaptive-cache-reuse-in-video-diffusion-acceleration)  
-   标签：评分：9.0/10、query:diff-accel
-   evidence：自适应缓存复用加速视频扩散推理
-4. [Lower Bounds for Parallel Diffusion Sampling](/202610/08/2610.09166v1-lower-bounds-for-parallel-diffusion-sampling)  
-   标签：评分：8.0/10、query:diff-accel
-   evidence：并行扩散采样加速的理论下界
-5. [Attention via Black-Box Vector Search](/202610/08/2610.10135v1-attention-via-black-box-vector-search)  
-   标签：评分：8.0/10、query:sparse-attn
-   evidence：基于MIPS检索的稀疏注意力估计
-6. [GRACE: Generation-aware latent compression for efficient video generation](/202610/08/2610.10524v1-grace-generation-aware-latent-compression-for-efficient-video-generation)  
-   标签：评分：8.0/10、query:diff-accel
-   evidence：通过生成感知潜在压缩加速视频扩散模型
+1. [Wanda-Guided Sparse Perturbations for Efficient Zeroth-Order Optimization](/20261106-20261205/2611.16317v1-wanda-guided-sparse-perturbations-for-efficient-zeroth-order-optimization)  
+   标签：评分：10.0/10、query:zeroth-order
+   evidence：基于 MeZO 构造任务相关稀疏扰动掩码的零阶大模型微调
+2. [Zeroth-Order Riemannian Optimization on Fixed-Rank Manifolds for LLM Fine-Tuning](/20261106-20261205/2611.10792v1-zeroth-order-riemannian-optimization-on-fixed-rank-manifolds-for-llm-fine-tuning)  
+   标签：评分：9.0/10、query:zeroth-order
+   evidence：面向大语言模型微调的固定秩流形零阶优化，使用低秩约束的梯度估计
+3. [Contrastive Activation-Guided Zeroth-Order Preference Optimisation for Memory-Efficient LLM Alignment](/20261106-20261205/2611.20635v1-contrastive-activation-guided-zeroth-order-preference-optimisation-for-memory-efficient-llm-alignment)  
+   标签：评分：9.0/10、query:zeroth-order
+   evidence：无需反向传播的零阶偏好优化，采用低秩激活引导子空间扰动
+4. [PAMS: Preconditioned Activation-Metric Subspace for Zeroth-Order LLM Fine-tuning](/20261106-20261205/2611.28476v1-pams-preconditioned-activation-metric-subspace-for-zeroth-order-llm-fine-tuning)  
+   标签：评分：9.0/10、query:zeroth-order
+   evidence：零阶大模型微调，基于低秩激活子空间扰动，无需梯度
+5. [Understanding Clipping In Zeroth-Order Optimization](/20261106-20261205/2611.33062v1-understanding-clipping-in-zeroth-order-optimization)  
+   标签：评分：9.0/10、query:zeroth-order
+   evidence：面向大语言模型微调的零阶两点梯度估计，无需反向传播，并系统研究逐样本裁剪
+6. [Stabilizing Zeroth-Order Fine-Tuning of Mixture-of-Experts via One-Sided Estimation and Expert Replay](/20261106-20261205/2612.03361v1-stabilizing-zeroth-order-fine-tuning-of-mixture-of-experts-via-one-sided-estimation-and-expert-replay)  
+   标签：评分：9.0/10、query:zeroth-order
+   evidence：面向MoE的零阶微调，仅用前向损失查询、单侧估计与专家重放
 
 ### 速读区论文标签
-1. [Consistent Distribution Matching for Data-Free Diffusion Distillation](/202610/08/2610.09221v1-consistent-distribution-matching-for-data-free-diffusion-distillation)  
-   标签：评分：7.0/10、query:diff-accel
-   evidence：无数据蒸馏加速扩散与流模型
-2. [Pooling Representation Autoencoders for Efficient Diffusion](/202610/08/2610.09242v1-pooling-representation-autoencoders-for-efficient-diffusion)  
-   标签：评分：7.0/10、query:diff-accel
-   evidence：词元池化加速扩散图像生成的采样
-3. [SPIN: Shadow Predictive Indexer for Sparse Attention](/202610/08/2610.09025v1-spin-shadow-predictive-indexer-for-sparse-attention)  
-   标签：评分：6.0/10、query:sparse-attn
-   evidence：基于索引器的稀疏注意力降低KV打分开销
-4. [A Self-Pruning Transformer: Extreme KV-Cache Compression with Universal Attention](/202610/08/2610.09051v1-a-self-pruning-transformer-extreme-kv-cache-compression-with-universal-attention)  
-   标签：评分：6.0/10、query:sparse-attn
-   evidence：通过复合衰减注意力剪枝KV缓存以降低推理开销
-5. [Denoising Blocks, Not Tokens: Efficient Compressed Continuous Diffusion with Branching Token Realization](/202610/08/2610.09311v1-denoising-blocks-not-tokens-efficient-compressed-continuous-diffusion-with-branching-token-realization)  
-   标签：评分：6.0/10、query:diff-accel
-   evidence：面向语言模型的高效压缩连续扩散
+1. [AutoClip-DPZO: Practical Private Clipping Selection for Differentially Private Zeroth-Order LLM Fine-Tuning](/20261106-20261205/2611.30352v1-autoclip-dpzo-practical-private-clipping-selection-for-differentially-private-zeroth-order-llm-fine-tuning)  
+   标签：评分：8.0/10、query:zeroth-order
+   evidence：差分隐私零阶大模型微调及裁剪阈值自动选择
+2. [Efficient LLM Adaptation with Forward-Only Passes](/20261106-20261205/2611.10610v1-efficient-llm-adaptation-with-forward-only-passes)  
+   标签：评分：6.0/10、query:zeroth-order
+   evidence：仅前向传播的LLM适配
 
 
 <div class="dpr-home-promo-card dpr-home-panel">
