@@ -126,7 +126,8 @@ def test_direct_fallback_only_overrides_cursor_for_explicit_dates(tmp_path, monk
     cursor = datetime.now(timezone.utc)
     monkeypatch.setattr(fetcher, 'load_seen_state', lambda: ({'already-seen'}, cursor))
     monkeypatch.setattr(fetcher, 'CATEGORIES_TO_FETCH', ['cs'])
-    monkeypatch.setattr(fetcher.arxiv, 'Client', lambda **kwargs: object())
+    from types import SimpleNamespace
+    monkeypatch.setattr(fetcher, 'arxiv', SimpleNamespace(Client=lambda **kwargs: object()))
     monkeypatch.setattr(fetcher, 'fetch_category_in_windows', lambda **kwargs: captured.append(kwargs))
     monkeypatch.setattr(fetcher, 'save_last_crawl_at', lambda value: None)
     monkeypatch.setattr(fetcher, 'save_seen_state', lambda *args: None)

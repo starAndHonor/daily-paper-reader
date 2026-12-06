@@ -52,18 +52,19 @@ def test_home_notice_contains_latest_update():
         assert content.count('class="dpr-home-notice-entry"') <= 3, path
         assert '<time class="dpr-home-notice-date" datetime="2026-12-01">12.01</time>' in content, path
         assert '<time class="dpr-home-notice-date" datetime="2026-11-30">11.30</time>' in content, path
-        assert '<time class="dpr-home-notice-date" datetime="2026-11-27">11.27</time>' in content, path
+        assert '<time class="dpr-home-notice-date" datetime="2026-12-05">12.05</time>' in content, path
         assert "精读生成容错升级，拦截「假绿」空壳发布" in content, path
         assert "自动回退" in content and "真实降级至速读区" in content, path
         assert "论文页 AI 对话优化：思考过程可折叠、回复不再被遮挡" in content, path
         assert "动态适配底部输入框高度" in content, path
-        assert "侧边栏动效、未读筛选与阅读页/大礼包导读全面升级" in content, path
-        assert "Arxiv/会议年份徽标" in content, path
+        assert "支持自定义起止日期检索" in content, path
+        assert "网页与 GitHub Actions" in content, path
+        assert 'datetime="2026-11-27"' not in content, path
         assert "侧边栏新增后台任务实时进度显示" not in content, path
         assert "90天/365天专题回溯与大礼包重构为标准流水线" not in content, path
         assert "阅读页、侧边栏与后台管理界面视觉升级" not in content, path
         titles = re.findall(r'<strong class="dpr-home-notice-entry-title">([^<]+)</strong>', content)
-        assert titles[0] == "精读生成容错升级，拦截「假绿」空壳发布", path
+        assert titles[0] == "支持自定义起止日期检索", path
         dates = re.findall(r'<time class="dpr-home-notice-date" datetime="([^"]+)">', content)
         assert dates == sorted(dates, reverse=True), path
         assert re.search(
