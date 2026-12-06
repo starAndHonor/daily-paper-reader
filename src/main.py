@@ -576,7 +576,20 @@ def main() -> None:
         action="store_false",
         help="强制执行 Step 1（全量数据拉取），即使 Supabase 已启用。",
     )
+    parser.add_argument("--start-date", default="", help="开始日期 YYYY-MM-DD，包含当天（UTC）")
+    parser.add_argument("--end-date", default="", help="结束日期 YYYY-MM-DD，包含当天（UTC）；填写日期时覆盖 fetch-days")
     args = parser.parse_args()
+    from date_range import resolve_date_range
+    try:
+        explicit_range = resolve_date_range(args.start_date, args.end_date)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if explicit_range:
+        args.fetch_days = explicit_range[2]
+        args.fetch_ignore_seen = True
+        os.environ["DPR_EXPLICIT_DATE_RANGE"] = "1"
+    else:
+        os.environ.pop("DPR_EXPLICIT_DATE_RANGE", None)
     if args.fetch_days is not None and not 1 <= args.fetch_days <= 365:
         parser.error('--fetch-days 必须在 1–365 天之间')
 
@@ -584,6 +597,9 @@ def main() -> None:
 
     sidebar_date_label = resolve_sidebar_date_label(args.fetch_days)
     run_date_token = resolve_run_date_token(args.fetch_days)
+    if explicit_range:
+        start, end, _, run_date_token = explicit_range
+        sidebar_date_label = f"{start.isoformat()} ~ {end.isoformat()}"
     os.environ["DPR_RUN_DATE"] = run_date_token
     print(f"[INFO] DPR_RUN_DATE={run_date_token}", flush=True)
     profile_tag = str(args.profile_tag or os.getenv("DPR_FILTER_PROFILE_TAG") or "").strip()
@@ -670,7 +686,9 @@ def main() -> None:
     from workflow_status import WorkflowStatusReporter
 
     daily_label = "每日论文"
-    if args.fetch_days is not None and args.fetch_days != 10:
+    if explicit_range:
+        daily_label += f"（{args.start_date} ~ {args.end_date}）"
+    elif args.fetch_days is not None and args.fetch_days != 10:
         daily_label += f"（{args.fetch_days}天）"
     if profile_tag:
         daily_label += f" · {profile_tag}"

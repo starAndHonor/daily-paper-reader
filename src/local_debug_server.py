@@ -264,6 +264,9 @@ def build_command(workflow_key: str, workflow_file: str, inputs: dict[str, str])
             cmd.append("--run-enrich")
         if inputs.get("fetch_days"):
             cmd.extend(["--fetch-days", str(inputs["fetch_days"])])
+        for name in ("start_date", "end_date"):
+            if inputs.get(name):
+                cmd.extend(["--" + name.replace("_", "-"), str(inputs[name])])
         if inputs.get("fetch_mode"):
             cmd.extend(["--fetch-mode", str(inputs["fetch_mode"])])
         if inputs.get("profile_tag"):

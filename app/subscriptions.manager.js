@@ -1095,7 +1095,9 @@ window.SubscriptionsManager = (function () {
       return false;
     }
     const fetchMode = normalizeText(runOptions.fetchMode).toLowerCase();
-    const modeText = fetchMode === 'standard'
+    const modeText = runOptions.dispatchInputs && runOptions.dispatchInputs.start_date
+      ? `${runOptions.dispatchInputs.start_date} 至 ${runOptions.dispatchInputs.end_date}`
+      : fetchMode === 'standard'
       ? `${days} 天全标准 / 精读`
       : (Number(days) > 30 ? `${days} 天 arXiv 专题回溯` : (fetchMode === 'skims' ? `${days} 天全速览` : `${days} 天`));
     const options = runOptions && typeof runOptions === 'object' ? cloneDeep(runOptions) : {};
@@ -1110,6 +1112,17 @@ window.SubscriptionsManager = (function () {
     return success;
   };
   const runSelectedQuickFetchByMode = () => {
+    if (quickRunMode === 'custom-range') {
+      try {
+        const start = document.getElementById('dpr-fetch-start-date').value;
+        const end = document.getElementById('dpr-fetch-end-date').value;
+        const request = window.DPRWorkflowRunner.buildDateRangeRequest(start, end);
+        return runSelectedQuickFetch(Number(request.inputs.fetch_days), { dispatchInputs: request.inputs });
+      } catch (error) {
+        setQuickRunMessage(error.message || String(error), '#c00');
+        return false;
+      }
+    }
     if (quickRunMode === '90' || quickRunMode === '365') {
       if (!window.confirm('将对所选词条进行 arXiv 长周期回溯，只检索 arXiv。全部候选需调用 DeepSeek 评审，宽泛专题可能有上万篇，耗时和费用按实际量增长；不下载全量PDF。确认开始？')) return false;
       return runSelectedQuickFetch(Number(quickRunMode), { fetchMode: 'skims' });
@@ -1531,7 +1544,16 @@ window.SubscriptionsManager = (function () {
                     <span class="dpr-task-action-title">立即抓取三十天精读</span>
                     <span class="dpr-task-action-cost">约 ¥0.50</span>
                   </label>
+                  <label class="chat-quick-run-item dpr-task-radio-card">
+                    <input type="radio" name="dpr-quick-run-mode" value="custom-range">
+                    <span class="dpr-task-action-title">自定义起止日期</span>
+                  </label>
                 </div>
+                <div class="dpr-date-range-fields">
+                  <label>开始日期<input id="dpr-fetch-start-date" type="date" max="${new Date().toISOString().slice(0, 10)}" aria-describedby="dpr-date-range-help"></label>
+                  <label>结束日期<input id="dpr-fetch-end-date" type="date" max="${new Date().toISOString().slice(0, 10)}" aria-describedby="dpr-date-range-help"></label>
+                </div>
+                <div id="dpr-date-range-help" class="dpr-task-hint">包含起止当天（UTC），最多365天；超过30天仅检索arXiv，费用按实际用量计算。</div>
                 <button id="arxiv-admin-quick-run-start-btn" class="chat-quick-run-run-btn dpr-task-start-btn" type="button">开始检索</button>
                 <div id="arxiv-admin-quick-run-msg" class="chat-quick-run-msg"></div>
               </div>
@@ -1848,6 +1870,16 @@ window.SubscriptionsManager = (function () {
       });
     }
 
+    ['dpr-fetch-start-date', 'dpr-fetch-end-date'].forEach((id) => {
+      const field = document.getElementById(id);
+      if (!field || field._bound) return;
+      field._bound = true;
+      field.addEventListener('change', () => {
+        quickRunMode = 'custom-range';
+        const radio = document.querySelector('input[name="dpr-quick-run-mode"][value="custom-range"]');
+        if (radio) radio.checked = true;
+      });
+    });
     document
       .querySelectorAll('input[name="dpr-quick-run-mode"]')
       .forEach((input) => {

@@ -120,6 +120,8 @@ def load_last_crawl_at() -> datetime | None:
 
 
 def save_last_crawl_at(at_time: datetime) -> None:
+    if os.getenv("DPR_EXPLICIT_DATE_RANGE") == "1":
+        return
     os.makedirs(os.path.dirname(CRAWL_STATE_FILE), exist_ok=True)
     payload = {"last_crawl_at": at_time.astimezone(timezone.utc).isoformat()}
     with open(CRAWL_STATE_FILE, "w", encoding="utf-8") as f:
@@ -155,6 +157,8 @@ def load_seen_state() -> tuple[set[str], datetime | None]:
 
 
 def save_seen_state(seen_ids: set[str], latest_published_at: datetime | None) -> None:
+    if os.getenv("DPR_EXPLICIT_DATE_RANGE") == "1":
+        return
     os.makedirs(os.path.dirname(SEEN_IDS_FILE), exist_ok=True)
     payload = {
         "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -318,6 +322,10 @@ def fetch_category_in_windows(
         count = 0
         try:
             for r in client.results(search):
+                if os.getenv("DPR_EXPLICIT_DATE_RANGE") == "1":
+                    range_start, range_end, _ = resolve_supabase_time_window(end_date=win_end, days=1)
+                    if not range_start <= r.published < range_end:
+                        continue
                 pid = r.get_short_id()
                 if pid in seen_ids:
                     continue
@@ -495,6 +503,11 @@ def fetch_all_domains_metadata_robust(
 
     # 兜底：无论来源如何，都不早于 (now - days_window)
     start_date = max(start_date, end_date - timedelta(days=days))
+
+    # Explicit interval tokens must also constrain the direct arXiv fallback.
+    if os.getenv("DPR_EXPLICIT_DATE_RANGE") == "1" and RANGE_TOKEN_RE.fullmatch(str(os.getenv("DPR_RUN_DATE") or "").strip()):
+        start_date, end_date, source_desc = resolve_supabase_time_window(end_date=end_date, days=days)
+        seen_ids = set()
 
     # 安全兜底
     if start_date >= end_date:

@@ -1,0 +1,14 @@
+const assert = require('node:assert/strict');
+global.window = {};
+require('../app/workflows.runner.js');
+const build = window.DPRWorkflowRunner.buildDateRangeRequest;
+assert.equal(typeof build, 'function');
+const r = build('2024-02-28', '2024-03-01', { dispatchInputs: { profile_tag: 'ZO', fetch_days: '999', start_date: 'wrong' } });
+assert.equal(r.inputs.start_date, '2024-02-28');
+assert.equal(r.inputs.end_date, '2024-03-01');
+assert.equal(r.inputs.fetch_days, '3');
+assert.equal(r.inputs.profile_tag, 'ZO');
+assert.equal(build('2024-01-01', '2024-01-01').inputs.fetch_days, '1');
+assert.equal(build('2024-01-01', '2024-03-01').inputs.fetch_mode, 'skims');
+for (const [s,e] of [['','2024-01-01'],['2024-01-01',''],['2024-02-30','2024-03-01'],['20240101','2024-01-02'],['2024-01-02','2024-01-01'],['2024-01-01','2025-01-01'],['2999-01-01','2999-01-02']]) assert.throws(() => build(s,e));
+console.log('custom date range tests passed');

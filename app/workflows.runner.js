@@ -719,6 +719,7 @@ window.DPRWorkflowRunner = (function () {
       return `会议论文${target ? ` · ${target}` : ''}${tag ? ` · ${tag}` : ''}`;
     }
     if (key === 'daily-now') {
+      if (inp.start_date && inp.end_date) return `每日论文（${inp.start_date} ~ ${inp.end_date}）${inp.profile_tag ? ` · ${inp.profile_tag}` : ''}`;
       const days = String(inp.fetch_days || '').trim();
       const tag = String(inp.profile_tag || '').trim();
       return `每日论文${days && days !== '10' ? `（${days}天）` : ''}${tag ? ` · ${tag}` : ''}`;
@@ -1176,6 +1177,23 @@ window.DPRWorkflowRunner = (function () {
     if (parsed > 30) mergedInputs.fetch_mode = 'skims';
     return { key: preset.key, inputs: mergedInputs };
   };
+  const buildDateRangeRequest = (startDate, endDate, extra = {}) => {
+    const parse = (value) => {
+      const text = String(value || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) throw new Error('请填写开始和结束日期（YYYY-MM-DD）。');
+      const ms = Date.parse(`${text}T00:00:00Z`);
+      if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 10) !== text) throw new Error('请输入有效的日历日期。');
+      return { text, ms };
+    };
+    const start = parse(startDate), end = parse(endDate);
+    if (end.ms < start.ms) throw new Error('结束日期不能早于开始日期。');
+    if (end.text > new Date().toISOString().slice(0, 10)) throw new Error('结束日期不能晚于今天（UTC）。');
+    const days = (end.ms - start.ms) / 86400000 + 1;
+    const request = buildQuickFetchRequest(days, extra);
+    request.inputs.start_date = start.text;
+    request.inputs.end_date = end.text;
+    return request;
+  };
   const runQuickFetchByDays = async (days, extra) => {
     let request;
     try { request = buildQuickFetchRequest(days, extra); }
@@ -1302,6 +1320,7 @@ window.DPRWorkflowRunner = (function () {
   return {
     __test: { buildQuickFetchRequest, buildTopicResearchRequest, sanitizeResearchProfile, buildWorkflowDisplayLabel },
     buildTopicResearchRequest,
+    buildDateRangeRequest,
     sanitizeResearchProfile,
     isStarterPackSupported: () => !isLocalDebugPage(),
     open,

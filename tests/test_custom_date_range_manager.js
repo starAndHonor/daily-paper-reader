@@ -1,0 +1,28 @@
+const assert = require('node:assert/strict');
+global.window = {};
+global.document = { readyState: 'loading', addEventListener() {}, getElementById(id) { return {value: id.includes('start') ? '2024-02-28' : '2024-03-01'}; } };
+require('../app/workflows.runner.js');
+require('../app/subscriptions.manager.js');
+const manager = window.SubscriptionsManager.__test;
+const calls = [];
+window.DPRWorkflowRunner.runQuickFetchByDays = async (days, options) => { calls.push({days, options}); return true; };
+window.SubscriptionsSmartQuery = {getSelectedProfilesForRun: () => [{tag: 'ZO', paused: false, temporary: false}]};
+const msg = {textContent: '', style: {}};
+manager.__setQuickRunMsgEl(msg);
+manager.__setQuickRunMode('custom-range');
+(async () => {
+  manager.__setUnsavedChanges(false);
+  assert.equal(await manager.runSelectedQuickFetchByMode(), true);
+  assert.equal(calls[0].days, 3);
+  assert.deepEqual(calls[0].options.dispatchInputs, {run_enrich:'false', fetch_days:'3', start_date:'2024-02-28', end_date:'2024-03-01', profile_tag:'ZO'});
+  assert.match(msg.textContent, /2024-02-28 至 2024-03-01/);
+  manager.__setUnsavedChanges(true);
+  assert.equal(await manager.runSelectedQuickFetchByMode(), false);
+  assert.equal(calls.length, 1);
+  manager.__setUnsavedChanges(false);
+  document.getElementById = () => ({value: ''});
+  assert.equal(await manager.runSelectedQuickFetchByMode(), false);
+  assert.equal(calls.length, 1);
+  assert.match(msg.textContent, /日期/);
+  console.log('custom date range manager tests passed');
+})().catch(e => {console.error(e); process.exitCode = 1;});
