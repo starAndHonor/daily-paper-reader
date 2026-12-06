@@ -1,0 +1,1851 @@
+Title: AutoClip-DPZO: Practical Private Clipping Selection for Differentially Private Zeroth-Order LLM Fine-Tuning
+
+URL Source: https://arxiv.org/pdf/2611.30352v1
+
+Published Time: Tue, 24 Nov 2026 04:59:46 GMT
+
+Number of Pages: 22
+
+Markdown Content:
+# AutoClip-DPZO : Practical Private Clipping Selection for Differentially Private Zeroth-Order LLM Fine-Tuning 
+
+Xinghe Chen 1,* , Haichao Sha 1,* , Zihao Wang 1,* , Xiaokui Xiao 2, XiaoFeng Wang 1, and Wei Dong 1,† 
+
+> 1
+
+Nanyang Technological University, Singapore 2National University of Singapore, Singapore 
+
+Abstract —Differentially private zeroth-order optimization (DPZO) is a promising approach for privacy-preserving LLM fine-tuning, offering exceptional memory efficiency. However, its utility is highly sensitive to the clipping threshold C, a key DP-specific hyperparameter that controls the trade-off between noise injection and clipping bias. Existing DPZO methods typically tune C by repeatedly evaluating candidate values and reporting the best result, which is computationally expensive and incurs additional privacy cost that must be accounted for under DP. Designing a practical DP procedure for selecting C
+
+in DPZO is challenging because no fixed choice performs well across settings, straightforward search-based strategies suffer from poor utility and efficiency, and existing clipping-selection methods for DPSGD do not transfer well to DPZO due to its fundamentally different error regime. In this paper, we propose 
+
+AutoClip-DPZO , a practical DP method that automatically and efficiently selects C for DPZO. Our key idea is to avoid fine-tuning-based search by reducing clipping selection to a private quantile estimation problem, where the target quantile depends only on public privacy and training parameters. To derive this selection rule, we develop a novel characterization of DPZO error as a function of C that captures both noise variance and clipping bias while remaining accurate and easy to optimize. Experiments show that AutoClip-DPZO achieves utility comparable to that obtained with the optimal C, while avoiding repeated fine-tuning-based search and incurring neg-ligible additional overhead. Moreover, AutoClip-DPZO does not rely on sensitive hyperparameters. 
+
+## 1. Introduction 
+
+Large language model (LLM) fine-tuning is a key paradigm for adapting general-purpose LLMs to domain-specific applications, equipping them with specialized knowledge and task-solving capabilities beyond generic pre-training. However, it also raises serious privacy concerns, as domain-specific datasets may contain private user informa-tion, proprietary records, or other sensitive content subject to regulations such as GDPR [1], HIPAA [2], and CCPA [3]. Recent studies further show that adversaries can exploit fine-tuned LLMs through membership inference [4], [5], [6] and related data-extraction attacks [7], [8] to determine whether  
+
+> *Equal contribution. †Corresponding author.
+
+specific examples were used in training or even recover portions of the training data. To address these concerns, the de facto privacy standard, 
+
+differential privacy (DP) [9], has been widely incorporated into machine learning to protect sensitive data [10]. Roughly speaking, DP guarantees that any single individual’s contri-bution to the final model is statistically masked, thereby preserving privacy. Early work applied DP to stochastic gradient descent (SGD), yielding DPSGD [11]. By clipping per-example gradients to bound sensitivity and then inject-ing carefully calibrated noise at each update step, DPSGD makes the training process comply with DP. Moreover, adaptive private optimizers such as DP-AdamW [12] have been shown to provide more stable optimization and stronger empirical performance in LLM fine-tuning settings. Despite their effectiveness, however, these methods can be difficult to deploy in many real-world scenarios, where regulatory, contractual, or organizational constraints may restrict or complicate the transfer of sensitive data to remote servers or third-party computing environments [2], [3], [13]. In such settings, fine-tuning may need to be conducted in data-owner-controlled environments with limited computational resources. GPU memory is a particularly severe bottleneck, making the aforementioned fine-tuning methods impractical for LLMs, especially when the models contain billions of parameters. To reduce this cost, recent work has explored 
+
+differentially private zeroth-order optimization (DPZO) for LLM fine-tuning [14], [15], [16], [17], which estimates gra-dients using only K random directions, where K typically ranges from 16 to 256 and is much smaller than the original model size, and injects noise accordingly. This approach avoids explicit backpropagation, thereby significantly reduc-ing GPU memory overhead. Therefore, DPZO is particularly attractive in such settings. Despite its substantially improved memory efficiency, it has been widely observed that the performance of DPZO remains highly sensitive to the clipping threshold C [14], [15], [16], [17], a crucial DP-specific hyperparameter that bounds the contribution of each individual example and must be specified explicitly. Roughly speaking, before noise is injected into the K-dimensional ZO gradients, each per-record ZO gradient is clipped using the threshold C, mean-ing that if its ℓ2-norm exceeds C, it is rescaled to have norm C. This step prevents any individual record from contributing excessively to the model update: after clipping, arXiv:2611.30352v1 [cs.CR] 23 Nov 2026 noise scaled to C is sufficient to mask the contribution of each record. As a result, C induces a trade-off between the amount of injected noise and the information loss, and thus can significantly affect model utility: when using DPZO, model performance can drop by up to 17 .6 points even when changing only C by a factor of 2. Therefore, choosing an appropriate clipping threshold C is crucial for achieving high model utility in DPZO. However, existing DPZO methods do not address this problem in a practical way. Instead, they repeat the entire fine-tuning procedure on the same private dataset for multi-ple candidate values of C, allocate the full privacy budget to each run, and then report the utility of the best-performing model. This approach is problematic for two reasons. First, it incurs substantial computational cost, since the full fine-tuning run must be repeated for each candidate C. Second, DP requires accounting for the privacy loss of all runs that influence the final selection, even if some intermediate fine-tuned models are never released. Thus, C selection itself incurs privacy cost: repeated search either increases the overall privacy loss or, under a fixed privacy budget, leaves less budget for training the final model. This motivates the need for a practical method that can select C efficiently while avoiding repeated privacy-consuming fine-tuning runs on the private dataset. 
+
+Challenges. Selecting an appropriate C for DPZO is highly challenging. Below, we show that heuristic-based and case-specific choices of C, as well as methods developed for DPSGD/DP-AdamW, fail to achieve the desired utility. 
+
+First , no fixed C works well across all cases. The optimal value of C can vary significantly across datasets, models, and hyperparameter settings (see Section 3.1). Sec-ond , selecting C case by case under DP is itself chal-lenging. One straightforward idea is to allocate a portion of the privacy budget to evaluate candidate values of C
+
+and reserve the rest for the final fine-tuning run. However, this introduces a difficult trade-off. Reliable selection of C
+
+requires a non-negligible privacy budget, as otherwise the evaluation signal becomes too noisy to reliably identify a good clipping threshold. At the same time, spending too much budget on selection leaves insufficient privacy budget for the final DPZO fine-tuning, substantially degrading the utility of the released model. Consequently, such a direct budget-splitting approach tends to yield poor end-to-end utility (see Section 3.2). Moreover , another approach is to privately estimate a quantile of the ℓ2 norms of the ZO gradients and use it as C. However, we empirically show that no fixed quantile consistently achieves strong utility. For example, although the 0.75 quantile works well in one setting, it causes a utility drop of up to 6.7 points relative to the optimal choice in another. Meanwhile, existing clipping-threshold selection tech-niques for DPSGD/DP-AdamW do not directly transfer to DPZO because DPZO operates in a much lower-dimensional noise regime. In DPSGD/DP-AdamW, noise is injected into the full d-parameter space, where d can reach billions. Since the total noise magnitude scales with √d, the noise term typically dominates the clipping bias in practice. In contrast, DPZO injects noise only into the low-dimensional space spanned by the K random ZO gradients, where 
+
+K < 10 3 ≪ d. As a result, the noise is substantially reduced, making clipping bias also important when selecting 
+
+C. This difference fundamentally changes the trade-off in clipping threshold selection. Consequently, directly apply-ing methods tailored to DPSGD/DP-AdamW, such as the widely adopted Automatic Clipping [18], can reduce model utility by more than 10 points. See Appendix A for further discussion of related work. 
+
+1.1. Our Results 
+
+In this work, we propose AutoClip-DPZO , a practical method for automatic clipping selection in DPZO fine-tuning. Surprisingly, AutoClip-DPZO achieves model utility comparable to that attained using the non-DP optimal 
+
+C, which is identified through iterative search. In addition, 
+
+AutoClip-DPZO incurs negligible runtime overhead. Our high-level idea is to privately select C using only a small number of sampled gradients, thereby eliminating the need for fine-tuning-based search and requiring only a single DPZO fine-tuning run. Specifically, we reduce clipping selection to a private quantile estimation problem over the ℓ2 norms of the sampled gradients, where the target quantile can be determined from public privacy and training parameters. To derive this selection rule, we analyze the DP-induced error as a function of C, capturing the trade-off be-tween injected noise and clipping bias. The main challenge lies in formulating the bias. Through theoretical analysis and experiments, we show that the standard triangle-inequality-based upper bound on clipping bias [19], [20], [21] is too loose, leading to inaccurate selection of C and reduced model utility. In contrast, we subsequently show that the exact bias formulation is complex and coupled with the data distribution, making the resulting overall error formulation difficult to optimize. To overcome this challenge, we develop a novel bias formulation that balances accuracy and optimizability. We first use zeroth-order approximation and ladderization theory to transform the exact bias formulation into one that is easy to optimize. However, this new formulation depends on a constant term specific to the setting and task. We then eliminate this setting- and task-dependent term through theory-guided global calibration, yielding a formulation that generalizes across settings, as validated by the final end-to-end model utility. The resulting formulation is easy to optimize and provides a more accurate characterization of the bias than standard upper bounds. Using this formulation, 
+
+AutoClip-DPZO can privately determine an appropriate clipping threshold without repeatedly training candidate models, preserving DPZO’s computational advantages while avoiding unnecessary privacy cost. In summary, our contributions are threefold: 
+
+• Practical Clipping Selection: We identify clipping se-lection as a practical bottleneck in DPZO: existing fine-tuning-based search incurs substantial computation and extra privacy loss. We develop AutoClip-DPZO , which pri-vately selects an appropriate C without repeatedly fine-tuning candidate models. 
+
+• Theoretical Analysis: To enable this efficient selection, we provide a novel theoretical formulation of the DP error in DPZO as a function of C. This formulation accurately captures the DP error while remaining easy to optimize. Using this formulation, we reduce C selection to quantile estimation, where the target quantile depends only on pub-lic parameters, such as the privacy parameters (ε, δ ), the number of directions K, and the batch size b.
+
+• Experimental Results: We conduct comprehensive ex-periments to evaluate AutoClip-DPZO . In our utility ex-periments, our method achieves performance comparable to non-DP search for the optimal C, with an average utility drop of only 0.48 points, and even outperforms it in some cases. Compared with DP baselines further strengthened by non-private tuning of their respective hyperparameters, 
+
+AutoClip-DPZO outperforms the best-performing base-line in each setting by up to 1.8 points, with an average error reduction of 3.7% . In terms of efficiency, our method incurs only 3% –27% additional runtime overhead compared with fine-tuning using a predefined C. Compared with search-based methods, it achieves up to a 6.90 × speedup. 
+
+## 2. Background 
+
+2.1. LLM Fine-Tuning 
+
+LLMs are typically pretrained on broad corpora to ac-quire general language understanding and generation capa-bilities. To adapt them to downstream applications, prac-titioners often fine-tune them on task- or domain-specific datasets. Fine-tuning has become standard for applications such as medical question answering, legal and financial anal-ysis, enterprise assistants, code generation, and personalized recommendations [22]. Training on target-domain data can improve domain knowledge, task-following behavior, and alignment with application-specific output formats. However, the domain-specific data that makes fine-tuning useful also introduces privacy risks. In practice, fine-tuning datasets may contain sensitive user informa-tion, proprietary business records, confidential documents, or regulated data. Once such data is used for training, a released fine-tuned model may unintentionally memorize parts of the training set. Prior work has shown that adver-saries can exploit this memorization through membership inference [4], [5], [6] or data extraction attacks [7], [8], potentially revealing whether a record was used in training or exposing sensitive training content. These risks are par-ticularly concerning in high-stakes domains or when fine-tuning involves third-party platforms. Therefore, privacy-preserving LLM fine-tuning aims to retain the benefits of private-data adaptation while limiting what the model reveals about individual training examples. 
+
+Notation. We denote the private fine-tuning dataset by 
+
+D = {x1, . . . , x n} ∈ D , where D contains n samples and 
+
+D denotes the universe of all datasets. Let B ⊆ D denote a batch of size b sampled from D, such that each sample has marginal inclusion probability b/n . Let θ denote the model parameters to be fine-tuned. We write the model loss as 
+
+L(θ, ·), and denote the corresponding gradients with respect to θ on a batch and a sample by ∇θ L(θ, B ) and ∇θ L(θ, x ),respectively. We use ∥ · ∥ 2 to denote the ℓ2 norm of a vector. When t appears as a subscript, (·)t denotes the value of a variable at the t-th iteration. We use c(·), (·), and f(·) to denote an estimator, a clipped version, and a privatized quantity, respectively. We denote by [L, U ] the set of integers from 
+
+L to U .
+
+2.2. Differential Privacy 
+
+Differential privacy formalizes the intuition that the par-ticipation of any single record should have only a limited influence on the output of an algorithm. The standard (ε, δ )-DP model is defined as follows: 
+
+Definition 1 (Standard DP [9]) . For ε, δ > 0, a mechanism 
+
+M is (ε, δ )-DP if, for any pair of neighboring datasets D ∼
+
+D′ that differ by one record and any measurable output event 
+
+S, the following holds: 
+
+Pr[ M(D) ∈ S] ≤ eε · Pr[ M(D′) ∈ S] + δ. 
+
+Roughly speaking, a smaller ε provides stronger privacy, while δ ≪ 1/n bounds the privacy failure probability. A commonly used DP mechanism is the Gaussian mech-anism , which injects Gaussian noise according to the sensi-tivity of the function, defined as follows: 
+
+Lemma 2 (Gaussian Mechanism [9]) . Let f : D →
+
+Rd be a function with ℓ2-sensitivity ∆2(f ) = sup D∼D′
+
+∥f (D) − f (D′)∥2, and consider the Gaussian mechanism 
+
+M(D) = f (D) + N (0 , σ 2Id). Then, for any ε ∈ (0 , 1) 
+
+and δ ∈ (0 , 1) , M satisfies (ε, δ )-DP whenever σ ≥
+
+∆2(f )p2 log(1 .25 /δ )/ε. 
+
+In addition to noise injection, DP can also be achieved via randomized response. It has been shown that the quantile selection problem, which aims to output the value at a speci-fied quantile of a set of values, can be solved under (ε, 0) -DP using the exponential mechanism [23], with strong utility guarantees [24], [25], [26]. For details on the exponential mechanism for quantile selection, see Appendix H.1. DP mechanisms naturally enjoy composition properties. Roughly speaking, sequential composition [9] makes it pos-sible to compose mechanisms, with privacy loss growing linearly in the number of composed mechanisms. Moreover, for iterative mechanisms that use only a subsampled subset of the original dataset D, as is typically the case in model training, the Moments Accountant [11], [27] provides a much tighter composition analysis than sequential composi-tion. For more DP background, see Appendix H. 
+
+2.3. Privacy-Preserving LLM Fine-Tuning 
+
+We next review DP in LLM fine-tuning, where each training update is privatized by clipping per-sample contri-butions and adding noise. Existing approaches broadly fall into first-order methods, which rely on backpropagation, and zeroth-order methods, which use forward-only loss evalua-tions to reduce memory overhead. 
+
+2.3.1. First-Order DP LLM Fine-Tuning and Its Limita-tions. Non-DP LLM fine-tuning adapts a pretrained model to a downstream task through gradient-based updates, such as θt+1 = θt − η∇θ L(θt, B t), where η is the learning rate and Bt is a batch randomly drawn at step t. When the fine-tuning data contain sensitive information, DPSGD [11] pro-tects each sample by clipping its gradient and adding Gaus-sian noise. Adaptive optimizers such as DP-AdamW [12] build on the same principle while improving optimization stability and empirical performance in LLM fine-tuning. For each sample x ∈ Bt, DPSGD computes ∇θt L(θt, x ) and clips it to the ℓ2 bound C > 0:
+
+∇θt L(θt, x ) = ∇θt L(θt, x )
+
+.
+
+max 
+
+
+
+1, ∥∇ θt L(θt, x )∥2
+
+C
+
+
+
+.
+
+It then aggregates the clipped gradients and adds Gaussian noise: 
+
+g∇θt = 1
+
+b
+
+X
+
+> x∈Bt
+
+∇θt L(θt, x ) + N  0, σ 2C2Id
+
+!
+
+,θt+1 = θt − η g∇θt ,
+
+where σ is the noise multiplier and Id is the identity matrix. Here, clipping bounds the sensitivity of the aggregated gra-dient, allowing the Gaussian mechanism to achieve DP by adding noise scaled to C. Then, for the iterative access to the private dataset during model fine-tuning, the Moments Accountant is used to compose the overall privacy loss. Although first-order DP methods provide rigorous (ε, δ )-DP guarantees and can achieve strong utility, they remain expensive for LLM fine-tuning. The main bottleneck is that DP requires per-sample gradient computation before aggre-gation, which is much more memory-intensive than non-DP training. For LLMs with millions or billions of parameters, this overhead can make first-order DP fine-tuning difficult to deploy, especially when private data cannot be transferred to large remote computing platforms and must instead be processed locally. This motivates zeroth-order (ZO) ap-proaches, which replace backpropagation with forward-only loss evaluations and substantially reduce memory overhead. 
+
+2.3.2. Non-DP ZO Optimization for LLM Fine-Tuning. 
+
+ZO optimization addresses this limitation by replacing exact gradients with approximations derived from forward-only loss evaluations, a strategy shown to be effective for LLM fine-tuning [28]. Concretely, for a random direction z ∼N (0 , I d) and a small radius μ > 0, it uses the classical two-point estimator to compute the scalar loss difference. 
+
+∆z (θ, x ) = L(θ + μz, x ) − L(θ − μz, x )2μ ,
+
+which yields the ZO gradient estimate 
+
+b∇z L(θ, x ) = ∆ z (θ, x ) · z, b∇z L(θ, B ) = 1
+
+b
+
+X
+
+> x∈B
+
+b∇z L(θ, x ).
+
+It can be shown that the ZO estimator is unbiased with respect to the random direction and is thus effective [28]. 
+
+2.3.3. DPZO and Aggregation over K Random Direc-tions. ZO gradients have a convenient structure for DP: the random direction z is drawn from public randomness, while the data-dependent quantity is the scalar ∆z (θ, x ), or 
+
+∆z (θ, B ) for a batch. The original DPZO method [16] uses a single direc-tion and clips the per-sample scalar loss difference. The clipped values are averaged over a batch, perturbed with one-dimensional Gaussian noise, and used to update the model along that direction, thereby preserving privacy by Lemma 2. However, using only one direction can lead to high variance. To reduce this variance, multi-direction DPZO [14], [17] samples K i.i.d. directions {zk}Kk=1 and computes, for each sample x,
+
+∆K (θ, x ) = 1
+
+K
+
+ ∆z1 (θ, x ), . . . , ∆zK (θ, x ) ∈ RK .
+
+It then clips this K-dimensional vector with C > 01:
+
+∆K (θ, x ) = ∆ K (θ, x )
+
+.
+
+max 
+
+
+
+1, ∥∆K (θ, x )∥2
+
+C
+
+
+
+.
+
+Next, it adds Gaussian noise in the K-dimensional space: 
+
+e∆K (θ, B ) = 1
+
+b
+
+X
+
+> x∈B
+
+∆K (θ, x ) + N  0, σ 2C2IK
+
+!
+
+.
+
+The corresponding parameter update is 
+
+^∇θt,K =
+
+> K
+
+X
+
+> k=1
+
+ e∆K (θt, B ) 
+
+> k
+
+zk, θt+1 = θt − η ^∇θt,K .
+
+Then, the Moments Accountant can be used to compose the privacy loss over iterative access to the private dataset. The case K = 1 recovers the original DPZO with a single-direction update. Here, a moderate K > 1 reduces the variance caused by the randomness of the directions while requiring DP noise only in a K-dimensional space rather than across all model parameters. As a result, multi-direction DPZO can match or even outperform the state-of-the-art (SOTA) first-order DP-AdamW [12] in some settings while retaining the memory benefits of ZO methods [17]. Notably, recent work shows that the intrinsic random-ness of ZO directions provides no inherent privacy advan-tage [29], except under restrictive assumptions and extreme parameter regimes [30]. Thus, practical DPZO methods still rely on standard gradient clipping and noise injection, motivating our evaluation of this approach.  
+
+> 1. In [14], clipping is performed separately for each dimension. Later work [17] shows that clipping the aggregated K-dimensional ZO gradient strictly reduces clipping error. Here, we follow the formulation in [17] throughout this study.
+
+## 3. Motivation and Challenges 
+
+3.1. Motivation for Private Clipping Selection 
+
+As discussed in Section 2.3, DPZO reduces the memory overhead of private LLM fine-tuning by injecting noise only in the low-dimensional space of K ZO gradients. However, this different noise regime also makes the clipping threshold 
+
+C much more critical. Unlike prior first-order methods such as DPSGD, where 
+
+C is often effective within a relatively small range (e.g., 
+
+[2 −3, 20]) [11], [18], empirical studies on DPZO suggest that the best-performing threshold can lie in a much wider range, roughly [2 −2, 28] [14], [17]. Consistent with this observation, we find that the optimal C can differ by up to 17 .1× across datasets, even when the model and other hyperparameters are fixed. Moreover, even a 2× change in 
+
+C can reduce model utility by up to 17 .6 points. Thus, a globally fixed threshold cannot reliably support DPZO fine-tuning. A natural alternative is to choose C case by case using a predefined quantile of the ℓ2 norms of the ZO gradients. However, no fixed quantile consistently performs well either, leading to utility drops of up to 6.7 points in our experiments. More empirical details on the failures of fixed C and fixed-quantile choices are provided in Table 3. To understand why DPZO is particularly sensitive to C,we examine the DP-induced error. Let ∆K := ∆ K (θ, B )
+
+denote the unclipped batch mean in the K-dimensional ZO-gradient space, let ∆K denote the corresponding clipped batch mean, and let e∆K denote the privatized estimate after Gaussian perturbation. By the triangle inequality, 
+
+e∆K − ∆K 2
+
+≤ e∆K − ∆K 2
+
+| {z }
+
+> Noise error
+
++ ∆K − ∆K 2
+
+| {z }
+
+> Clipping bias
+
+. (1) The first term comes from the Gaussian perturbation. Its expected magnitude increases with both C and the square root of the noise dimension: 
+
+E[Noise (C)] = E
+
+
+
+N
+
+
+
+0, σ2C2IK
+
+b2
+
+
+
+> 2
+
+
+
+≤ σC √Kb , (2) where the bound follows from Jensen’s inequality. The second term is the clipping bias. It depends on how much the per-example ZO gradients are rescaled by clipping: Bias (C) = 1
+
+b
+
+X
+
+> x∈B
+
+∆K (θ, x )max 
+
+n
+
+1, ∥∆K (θ,x )∥2
+
+> C
+
+o − ∆K (θ, x )
+
+!
+
+> 2
+
+.
+
+Although this expression is data-dependent and does not immediately yield a closed-form selection rule, it reveals the key trade-off. Increasing C reduces clipping and there-fore decreases the bias, but it also increases the Gaussian noise calibrated to C. Thus, C directly controls the noise– bias trade-off that determines DPZO utility. This trade-off also exists in first-order DP methods, but DPZO operates in a fundamentally different regime. In DPSGD and DP-AdamW [11], [12], Gaussian noise is injected into the full 
+
+d-dimensional parameter space, where d can reach millions or billions for LLMs. In contrast, DPZO injects noise only into the K-dimensional ZO-gradient space, where typically 
+
+K ∈ [10 1, 10 3] ≪ d. Consequently, the noise term is much larger in first-order DP training and often dominates the effect of clipping bias. In DPZO, however, the low-dimensional noise makes the bias term much more impor-tant. This explains why DPZO prefers a larger C and why its utility is highly sensitive to the choice of C.In existing DPZO workflows [14], [15], [16], [17], C
+
+is usually treated as a hyperparameter and selected by repeating fine-tuning with multiple candidate thresholds. This approach is unsatisfactory in terms of both efficiency and privacy. First, DPZO’s wide candidate range for C
+
+requires many fine-tuning runs. This cost is amplified in multi-direction DPZO, which already trades runtime for memory by computing K ZO gradients per step. Additional threshold search therefore further reduces the practicality of DPZO for resource-constrained data owners. Second, because each candidate evaluation depends on the same private dataset, the privacy loss of all such evaluations must be accounted for, even if only the final selected model is released. This leaves less privacy budget for the final fine-tuning run and can degrade the utility of the released model. These observations motivate a case-dependent and fully private strategy for selecting C without repeatedly fine-tuning on the private dataset. Next, we show that a direct privacy-preserving search over candidate thresholds faces an inherent privacy–utility trade-off. 
+
+3.2. Challenges Revealed by a Strawman Search-and-Release Approach 
+
+The previous section shows that DPZO requires a case-dependent choice of the clipping threshold C. A natural idea is therefore to search over candidate thresholds under DP and release the model trained with the best one. We show that such fine-tuning-based search is problematic because it consumes both computation and privacy budget. Suppose we are given a candidate set {Cm}Mm=1 . The most direct DP-compliant approach is to run a separate DP fine-tuning session for each candidate threshold and select the best-performing model. Under a fixed target privacy budget (ε, δ ), this requires accounting for M fine-tuning runs, effectively increasing the total number of accounted training iterations by a factor of M . Under the Moments Accountant, this substantially increases the required noise level. For example, even with a modest M = 10 candidates covering the range [2 −2, 28], the total number of private training iterations increases tenfold. As a result, the required noise multiplier σ increases by approximately √10 . Since 
+
+σ directly controls the Gaussian perturbation in (2), this additional privacy composition can significantly degrade model utility. As shown in Table 1, increasing the noise multiplier from 3.10 to 9.39 reduces model utility by up to 
+
+10 .32 points. The key drawback of this direct search-and-release ap-proach is that most of the privacy budget is spent on can-TABLE 1. T EST ACCURACY ACROSS PRIVACY BUDGETS .                 
+
+> Model Noise Multiplier SST-2 SST-5 RoBERTa-Large σ= 3 .10 93.58 49.70
+> σ= 9 .39 91.06 40.00
+> OPT-350M σ= 3 .10 89.33 68.67
+> σ= 9 .39 83.60 58.35
+
+didate models that are ultimately discarded. To reduce this waste, we consider a refined two-stage strawman protocol that separates threshold search from final model release. Specifically, the protocol introduces a budget-allocation fac-tor α ∈ (0 , 1) . In the first stage, it uses the search budget 
+
+(αε, αδ ) to evaluate all candidate values of C and select a promising one. In the second stage, it uses the remaining budget ((1 − α)ε, (1 − α)δ) to fine-tune and release the final model with the selected threshold. Within the first stage, the Moments Accountant can be used to compose the privacy loss across candidates. Then, by sequential composition across the two stages, the full protocol satisfies (ε, δ )-DP. The formal algorithm is shown in Algorithm 2. 
+
+Limitations of the strawman approach. Although the two-stage strategy avoids directly releasing one of the search-stage models, it still faces two major limitations. (i) High computational overhead. Even a coarse logarith-mic grid over the DPZO threshold range requires evaluating multiple candidate values of C. Since each candidate eval-uation involves a separate DP fine-tuning run, the search overhead grows linearly with M . This overhead is partic-ularly costly for multi-direction DPZO. As a result, fine-tuning-based threshold search can substantially reduce the practicality of DPZO for resource-constrained data owners. (ii) Sensitive to hyperparameters. The two-stage strategy introduces a new hyperparameter, the budget-allocation fac-tor α. If α is too large, too little privacy budget remains for the final fine-tuning stage, directly harming the utility of the released model. If α is too small, the search stage becomes too noisy to reliably identify a good threshold. Moreover, tuning α based on private-data performance in-curs additional privacy costs under DP, further reducing the available privacy budget. These limitations show that case-dependent clipping-threshold selection in DPZO cannot be handled satisfacto-rily by straightforward fine-tuning-based DP search. This motivates a theory-guided DP mechanism that selects an appropriate C efficiently while preserving the privacy budget for the final model. 
+
+## 4. Technical Roadmap 
+
+Motivated by the above discussion in Section 3 on the importance of and challenges in clipping-threshold selec-tion, we aim to design a DP mechanism for selecting an appropriate C. Below, we provide an intuitive overview of our technical design. Some notation and statements are kept intentionally informal for exposition. A more rigorous and detailed analysis is provided in Section 5 and Appendix C. To select a good clipping threshold under DP, the first task is to characterize the total error as a function of C.An ideal error formulation should satisfy two properties: (1) it should accurately capture the total error arising from noise variance and clipping bias, and (2) it should be easy to optimize so that a clipping threshold can be practically derived under DP. As noted in Section 3.1, the error has two components: clipping bias and Gaussian noise. Compared with the noise, the bias is more challenging to characterize because it depends on an unknown underlying distribution. 
+
+Stage 1: There is a trade-off between accuracy and optimizability. To characterize the bias, we begin by adopt-ing a widely used triangle-inequality-based upper bound on the bias of clipping mechanisms from the DP litera-ture [19], [20], [21]. Roughly speaking, this bound considers the worst-case scenario in which all clipping residuals are perfectly aligned and therefore directly sums their ℓ2 norms, yielding F(C), an upper bound on the bias. Combining 
+
+F(C) with the noise term yields an error formulation 
+
+EF (C), which can be optimized by differentiating with respect to C, thereby reducing the problem to quantile selection under DP. Since quantile estimation has been widely studied in the DP literature [24], [25], [26], the error formulation EF (C) satisfies property (2). However, as shown empirically in Section 7, this formulation is not sufficiently accurate to satisfy property (1) because it relies on a strict perfect-alignment upper bound on the bias, an assumption that is often too strong for real fine-tuning datasets. To better satisfy property (1), we provide a more accurate formulation of the bias, denoted by G(C). However, since G(C) is tightly coupled to the data-dependent exact gradients, combining it with the noise term would yield an error objective, EG (C), that is difficult to optimize. As a result, directly using G(C) in the total error formulation inevitably fails to satisfy property (2). Thus, F(C) is easy to optimize but overly conservative, whereas G(C) is more accurate but difficult to optimize. 
+
+Stage 2: Formulating an error objective to balance accuracy and optimizability. Next, we aim to formulate a bias estimate R(C), yielding the error objective ER(C)
+
+that balances accuracy and optimizability. Our goals. More precisely, the goal is to construct R(C) such that it provides a tighter estimate than F(C) while remaining an upper bound on the actual clipping bias at the minimizer of the corresponding error formulation. At the same time, the resulting error objective ER(C) must be easy to optimize. Intuitively, requiring such a moderate bias estimate would yield C∗G ≤ C∗R ≤ C∗F , where these are the optimal thresh-olds derived from the three error objectives, respectively. 
+
+Step 1: Decompose the exact objective. We approach this problem by first rewriting G(C) in terms of F(C),which shows that the unknown term in EG (C) is precisely 
+
+ρ(C) := G(C)/F(C). Here, ρ(C) is an alignment factor that reflects how much looser F(C) is than G(C). Since 
+
+ρ(C) is tightly coupled with the underlying data distribution, the theory only guarantees that ρ(C) ∈ [0 , 1] . Step 2: Zeroth-order approximation. Therefore, a natural idea is to use a zeroth-order approximation of ρ(C) so that it becomes a constant term r ∈ (0 , 1] . This approximation naturally yields 
+
+R(C) := r·F (C), which always satisfies C∗R ≤ C∗F because 
+
+R(C) is tighter than F(C) for any r ∈ [0 , 1] . Meanwhile, the resulting error objective ER(C) yields a closed-form ex-pression for C∗R, which depends on the value of r. However, a key issue is that if we use an arbitrarily small calibration of r, then C∗G ≤ C∗R is not guaranteed. Thus, r requires careful calibration. Step 3: Calibrate the unknown constant term. To address this issue, we discretize ρ(C) into a finite ladder to construct a candidate set of r values. We then prove that, under mild monotonicity conditions, a self-consistent 
+
+ladder calibration of r guarantees that C∗G ≤ C∗R. Once r is calibrated, C∗R can be obtained under DP. At this point, we have nearly achieved all the goals, but the above calibration is still setting- and task-dependent, which is undesirable. 
+
+Step 4: Eliminate setting dependence. To close this final gap, we first replace the calibration of r with carefully formulated global parameters across settings, thereby eliminating setting dependence. Step 5: Eliminate task dependence. Second, we eliminate task dependence by empirically showing that these global parameters are highly concentrated across tasks. This completes the final steps toward an error objective ER(C)
+
+that balances accuracy and optimizability. 
+
+## 5. Toward Practical Clipping Selection 
+
+5.1. Tension Between Accuracy and Optimizability 
+
+The earlier discussion shows that fine-tuning-based search for C is costly and privacy-inefficient (see Sec-tion 3.2). This motivates a theory-guided selection rule that estimates a good threshold directly from ZO-gradient statistics, without repeatedly fine-tuning candidate models. However, such a rule requires an error objective that is both sufficiently accurate and tractable to optimize under DP. In this section, we show that these two requirements are in tension. Let gx := ∆K (θ, x ) denote the per-sample K-dimensional ZO gradient. A natural first step is to upper-bound this term using the triangle inequality: 
+
+Bias( C) = 1
+
+b
+
+X
+
+> x∈B
+
+(gx(C) − gx)
+
+> 2
+
+≤ 1
+
+b
+
+X
+
+> x∈B
+
+∥gx(C) − gx∥2
+
+= 1
+
+b
+
+X
+
+> x∈B
+
+max(0 , ∥gx∥2 − C) := F(C).
+
+(3) This formulation is conservative: the inequality is tight only in the worst case where all clipping residuals {gx(C) −
+
+gx}x∈B are positively aligned. Combining this upper bound with the Gaussian noise term in (2) gives the following error objective: 
+
+EF (C) := 1
+
+b
+
+X
+
+> x∈B
+
+max(0 , ∥gx∥2 − C) + σC √K
+
+!
+
+. (4) The advantage of EF (C) lies in its tractability. Differenti-ating it with respect to C yields the following closed-form rule. 
+
+Lemma 3 (Optimal Threshold via the Bias Upper Bound) .
+
+Consider a batch of size b and a K-dimensional DPZO estimator. The error objective EF (C) is minimized at 
+
+C∗F = Quantile  {∥ gx∥2}x∈B , [1 − λ][0 ,1] 
+
+ ,
+
+where [·][0 ,1] := min {1, max {0, ·}} and λ := σ√K/b .
+
+All proofs are in Appendix G. 
+
+> Figure 1. Illustration of the difference in clipping-bias residuals under strong and weak alignment.
+
+However, this optimizability comes at the cost of ac-curacy. Empirically, the threshold induced by Lemma 3 is suboptimal in many settings, as shown in Section 7. The reason is that F(C) ignores the spatial alignment of clipping residuals. As illustrated in Figure 1, when residuals are weakly aligned, they can partially cancel each other after aggregation. In this case, the true clipping bias can be much smaller than the triangle-inequality upper bound. As a result, 
+
+EF (C) may overestimate the bias and favor an overly large 
+
+C∗F .To improve accuracy, one could instead preserve the exact alignment information by using the clipping-bias ex-pression directly: 
+
+G(C) := 1
+
+b
+
+X
+
+> x∈B
+
+(gx(C) − gx)
+
+> 2
+
+, EG (C) := G(C) + λC, 
+
+(5) where λ := σ√K/b . Compared with EF (C), this objec-tive provides a more accurate characterization of the bias because it captures cancellation among residuals. However, 
+
+G(C) is tightly coupled to the directions, magnitudes, and distribution of the per-sample ZO gradients. As a result, 
+
+EG (C) does not yield a simple closed-form selection rule and is difficult to optimize under DP without resorting to costly search or task-specific assumptions. These two formulations reveal the central tension. The upper-bound objective EF (C) is easy to optimize but overly conservative. The alignment-aware objective EG (C) is more accurate but difficult to optimize. Since F(C) overestimates the bias, its induced threshold tends to be larger than what an alignment-aware objective would prefer. Intuitively, we expect C∗G ≤
+
+C∗F , where C∗G and C∗F denote the optimal thresholds in-duced by EG (C) and EF (C), respectively. Therefore, our goal is to find an intermediate formulation that is tighter than F(C), does not lead to an overly small threshold, and, crucially, still admits a closed-form optimization rule. 
+
+Problem Statement. We formalize this goal with the follow-ing question: does there exist an error-objective formulation 
+
+ER(C) with an induced optimal threshold C∗R that satisfies all three of the following properties simultaneously? i. ER(C) should provide a tighter estimate than EF (C),so that it avoids the overly conservative threshold. ii. ER(C) should remain an upper bound on the true clipping bias at the minimizing threshold, thereby pre-venting the selection of an excessively small threshold. iii. ER(C) should yield an actionable rule, ideally reducing the problem to DP quantile estimation. 
+
+5.2. Balancing Accuracy and Optimizability 
+
+The previous section identifies the key requirement for private clipping-threshold selection: we need an error ob-jective that is more accurate than the coarse upper bound 
+
+F(C) but still simple enough to optimize without fine-tuning-based search. In this section, we construct such an objective. The main idea is to start from the alignment-aware objective EG (C) and derive a calibrated proxy objective that preserves part of its alignment information while retaining the quantile-based optimizability of EF (C).We proceed in two stages. First, for a fixed fine-tuning setting, we introduce a corrected bias formulation r · F (C),where r ∈ (0 , 1] captures the looseness of the triangle-inequality upper bound. This immediately yields a closed-form quantile rule and avoids the overly conservative thresh-old induced by F(C). However, the correction factor r must be calibrated carefully: if r is too small, the proxy may underestimate the true clipping bias. We address this issue with self-consistent ladder calibration, giving a conserva-tive threshold for a fixed setting (see Appendix C for the extended analysis). Second, we remove setting- and task-specific calibration by defining a one-time offline calibra-tion. This produces the error objective used by our method. 
+
+5.2.1. A Calibrated Proxy Objective for a Fixed Setting. 
+
+Step 1: Decomposing the alignment-aware objective. Recall that F(C) is easy to optimize but overly conservative, whereas G(C) is more accurate but difficult to optimize. To bridge these two objectives, we rewrite EG (C) by factoring out F(C):
+
+EG (C) = G(C) + λC = G(C)
+
+F(C) · F (C) + λC 
+
+= ρ(C)F(C) + λC ∂∂C EG (C) = ρ′(C) · F (C)
+
+| {z }
+
+> unknown
+
++ ρ(C)
+
+| {z } 
+
+> ∈[0 ,1]
+
+F(C)′ + λ
+
+| {z }
+
+> closed form
+
+.
+
+(6) Here, ρ(C) := G(C)/F(C) measures how tight the triangle-inequality upper bound is at threshold C. Whenever clipping occurs, ρ(C) lies between 0 and 1, and both bounds are tight without further assumptions on the data. This decomposition separates the optimizable parts, F′(C) and λ, from the difficult part, ρ′(C)F(C).
+
+Step 2: Zeroth-order approximation of the alignment factor. 
+
+The main obstacle in optimizing EG (C) is the dependence of 
+
+ρ(C) on C. We therefore use a zeroth-order approximation of ρ(C) with a constant correction factor r ∈ (0 , 1] . This gives the proxy bias and the corresponding proxy error objective 
+
+R(C) := r · F (C),
+
+ER(C) = R(C) + λC = r · F (C) + λC, r ∈ (0 , 1] . (7) Intuitively, r corrects the looseness of F(C) by accounting for the average cancellation among clipping residuals. When 
+
+r = 1 , ER(C) reduces to the coarse upper-bound objective 
+
+EF (C). When r < 1, the proxy uses a tighter estimate of the clipping bias. This objective remains easy to optimize, as its optimal threshold is again a quantile of gradient norms (Lemma 4), which can be computed under DP using standard private quantile-selection mechanisms. 
+
+Lemma 4 (Optimal Threshold via the Corrected Bias) .
+
+Consider a batch of size b and a K-dimensional DPZO estimator. For r ∈ (0 , 1] , the error objective ER(C) is minimized at 
+
+C∗R = Quantile 
+
+
+
+{∥ gx∥2}x∈B , [1 − λ/r ][0 ,1] 
+
+
+
+,
+
+where [·][0 ,1] := min {1, max {0, ·}} and λ := σ√K/b .
+
+Moreover, since r ∈ (0 , 1] , the induced quantile level 
+
+[1 − λ/r ][0 ,1] is no larger than [1 − λ][0 ,1] , so C∗R ≤ C∗F .However, choosing r too small may underestimate the true bias and select an overly small threshold. Thus, r must be calibrated to remain conservative while still tightening the upper bound F(C).
+
+Step 3: Self-consistent calibration for a fixed setting. For simplicity, we first consider a fixed fine-tuning setting, 
+
+ϕ ∈ Φ, where Φ denotes the set of practical hyperparameter settings. Specifically, we partition the quantile space into L
+
+ladders and treat ρ(C) as a constant ρℓ within each ladder. The resulting ladderized error objective approximates the original one and takes the form in (7) within each ladder. 2
+
+We then choose a self-consistent ladder whose proposed quantile lies roughly within that ladder. The following in-formal theorem summarizes the guarantee, with the full statement deferred to Appendix C. 
+
+Theorem 5 (Informal) . For a fixed setting ϕ ∈ Φ, let r =
+
+ρsc ,ϕ denote the value selected by the self-consistent (sc) ladder, and consider the error objective 
+
+Eϕ
+
+> R
+
+(C) = ρsc ,ϕ · F (C) + λϕC. 
+
+If ρ(C) is nondecreasing, the induced threshold upper bounds a near-optimal alignment-aware threshold. 
+
+The monotonicity assumption in Theorem 5 is well-motivated in DPZO. As C increases, fewer per-sample ZO gradients are clipped, leaving more structured and consis-tently aligned residuals with less cancellation, thereby in-creasing the alignment factor. Empirical observations across multiple model–dataset combinations supporting the validity of this mild assumption are provided in Appendix E. Recall that, in the exact objective EG (C) in (6), the derivative includes the additional term ρ′(C)F(C). Since 
+
+ρ′(C) ≥ 0 under our assumption, which is supported by empirical observations across a wide range of settings, and 
+
+F(C) > 0 whenever clipping occurs, this term is nonnega-tive and is omitted in our zeroth-order approximation. At an interior critical point of the calibrated proxy, its derivative is zero. Intuitively, adding back the nonnegative term favors an alignment-aware threshold to its left. The preceding theorem formalizes this intuition: using self-consistent ladders, we calibrate the correction factor so that its induced threshold remains conservative relative to the alignment-aware objec-tive. For a fixed setting ϕ, this yields a proxy with a bias estimate tighter than F(C), a conservative threshold relative to G(C), and a quantile-based solution. In the next step, we replace this setting-specific calibration with a one-time offline calibration in the “least noisy” reference setting. 
+
+5.2.2. One-Time Offline Calibration Across Settings and Tasks. Step 4: Removing setting dependence. The setting-specific correction factor ρsc ,ϕ satisfies the desired properties for a fixed setting ϕ. To cover all practical settings, we define the global correction as the largest factor across them: 
+
+Eglob  
+
+> R
+
+(C) := rglob · F (C) + λϕC, rglob := max  
+
+> ϕ∈Φ
+
+ρsc ,ϕ .
+
+By construction, rglob ≥ ρsc ,ϕ for every setting ϕ. Thus, the global objective is at least as conservative as the setting-specific self-consistent objective, while still tight-ening the coarse upper bound because rglob ∈ (0 , 1] . To avoid exhaustive calibration over all hyperparameter settings 
+
+ϕ = ( K, b, ε, δ ), we note that the self-consistent ladder is  
+
+> 2. As the number of ladders increases (larger L), the ladder width shrinks and the approximation error in the objective values vanishes. For simplicity, we omit the term “ladderized” when referring to this objective. See Appendix C for details.
+
+primarily governed by λϕ := 
+
+ σ√Kb
+
+
+
+> ϕ
+
+. Using the Moments Accountant, we have 
+
+λϕ ≍
+
+pK T log(1 /δ )
+
+nε 
+
+!
+
+> ϕ
+
+≍
+
+pK log(1 /δ )
+
+ε
+
+!
+
+> ϕ
+
+,
+
+where the second relation follows from the common practice of setting the number of steps so that √T ∝ n [31], [32], [33]. Thus, up to stable constants in the privacy accountant, 
+
+λϕ depends primarily on (K, ε, δ ).Corollary 8 (see Appendix C) shows that a larger λϕ
+
+leads to a smaller selected correction factor. The underlying intuition is that a larger λ increases the noise cost of increasing C, thereby favoring a smaller clipping threshold. This suggests using the factor from the least noisy setting for conservative global calibration: 
+
+rglob ← ρsc ,ϕ min , ϕmin ∈ arg min  
+
+> ϕ∈Φ
+
+λϕ.
+
+In practice, we instantiate the reference setting with 
+
+(K, ε, δ ) = (16 , 6, 10 −5). This configuration lies in a rel-atively low-λ regime: K = 16 is a moderate number of ZO directions, while (ε, δ ) = (6 , 10 −5) corresponds to a rela-tively loose privacy requirement. We use this configuration as our “least noisy” reference setting in practice. 
+
+Step 5: Removing task dependence. 
+
+> Figure 2. Concentration of the reference alignment factor across dataset– model combinations.
+
+We then evaluate the correction factor across dataset– model combinations and random seeds; experiment details are provided in Appendix E. As shown in Figure 2, the resulting values are highly concentrated within the range 
+
+[0 .213 , 0.345] . This concentration suggests that the correc-tion factor is stable across tasks and does not require per-task calibration. Since the correction factor is a ratio, we aggregate these values using the geometric mean and obtain 
+
+rref = 0 .258 . The final error objective is therefore 
+
+ER(C) = rref · F (C) + λC. 
+
+Roughly speaking, this calibration reflects the empirical observation that, in practice, the coarse upper-bound F(C)
+
+overestimates the bias by a factor of approximately 4×
+
+or more due to spatial cancellation among the clipping residuals. Calibrated once offline, our final objective avoids private search, tightens the coarse upper-bound objective, and reduces to DP quantile estimation. It is designed to be conservative in general, with its practical effectiveness demonstrated through extensive experiments in Section 7. 6. AutoClip-DPZO 
+
+6.1. The Algorithm 
+
+We now present our AutoClip-DPZO algorithm in Algorithm 1. At a high level, it first uses a small portion of the privacy budget to select C∗, then uses the selected threshold for DPZO fine-tuning with the remaining bud-get. More specifically, the target quantile is determined by Lemma 4, where rref is calibrated offline. We then integrate the private quantile mechanism [26] to select a private C∗
+
+from per-sample ZO gradient norms at the initial model. As a theory-guided practical optimization, we instead use a small predefined threshold C = 1 when the full-budget target quantile is zero, skipping quantile estimation and saving its privacy budget for model fine-tuning. 
+
+Algorithm 1: AutoClip-DPZO 
+
+Input: Dataset D, initial model θinit , number of directions K, batch size b, number of steps 
+
+T , privacy budget (ε, δ ), budget allocation 
+
+α ∈ (0 , 1) , upper bound U on C, reference factor rref > 0
+
+Output: Privately fine-tuned model θ∗ 
+
+> 1
+
+σfull ← MomentAccount (ε, δ, b/ |D|, T ) 
+
+> 2
+
+if σfull 
+
+√K ≥ b r ref then // Precheck 
+
+return MDPZO (D, θ init , K, b, T, 1, ε, δ ) 
+
+> 3
+
+εsearch ← αε, εrelease ← (1 − α)ε 
+
+> 4
+
+σ ← MomentAccount (εrelease , δ, b/ |D|, T ) 
+
+> 5
+
+qref ←
+
+h
+
+1 − σ√Kb r ref 
+
+i
+
+> [0 ,1]
+
+// Target quantile  
+
+> 6
+
+DEst ← ∅  
+
+> 7
+
+for j = 1 , . . . , ⌈| D|/b ⌉ do  
+
+> 8
+
+Bj ← D[( j − 1) b + 1 : min( jb, |D|)]  
+
+> 9
+
+DEst ← DEst ∪ ∥∆K (θinit , x )∥2 x∈Bj 
+
+> 10
+
+end 
+
+// Stage 1: Private C selection  
+
+> 11
+
+C∗ ← Quantile (DEst , 1/√K · [1 , U ], ε search , q ref )
+
+// Stage 2: Final DPZO fine-tuning  
+
+> 12
+
+θ∗ ← M DPZO (D, θ init , K, b, T, C ∗, ε release , δ ) 
+
+> 13
+
+return θ∗
+
+Privacy guarantee. The early-return branch remains (ε, δ )-DP since the precheck is public. Otherwise, composing 
+
+εsearch -DP selection with (εrelease , δ )-DP fine-tuning gives 
+
+(ε, δ )-DP because εsearch + εrelease = ε.
+
+6.2. Algorithm Analysis 
+
+We now focus on the branch where quantile estimation is performed and analyze AutoClip-DPZO in terms of ef-ficiency and hyperparameter robustness. For memory usage, it preserves the memory advantage of ZO methods, since it introduces no backpropagation-based component and does not require a larger batch size. 
+
+AutoClip-DPZO is computationally efficient. We nor-malize the runtime of one DPZO fine-tuning run with a predefined C to one unit. Under this normalization, 
+
+AutoClip-DPZO adds only two components: constructing 
+
+DEst and running one private quantile query. The quantile query is negligible, as it does not require GPU computation. Constructing DEst requires |D| ZO-gradient computations, whereas the final fine-tuning stage requires bT such compu-tations. Since fine-tuning typically iterates over the dataset multiple times, we have |D| = o(bT ), so the relative over-head is Θ( |D|/(bT )) = o(1) . For example, when |D| = 10 3,
+
+b = 64 , and T = 1, 000 , constructing DEst adds only about 1.6% overhead. By contrast, a search-based method that evaluates M candidate thresholds requires M search runs plus one final release run, yielding Θ( M + 1) runtime. Thus, AutoClip-DPZO avoids the linear search cost while incurring only negligible overhead over a single DPZO run. 
+
+AutoClip-DPZO is robust to budget allocation. Unlike search-based methods, AutoClip-DPZO does not require tuning a search–release trade-off through repeated private fine-tuning. The allocation factor α only needs to provide enough budget for private quantile estimation, and this requirement can be determined analytically. For example, with domain bound U = 1024 , privacy budget ε = 6,and dataset size |D| = 1024 , the high-utility guarantee of Quantile (see Appendix H.1) shows that any α ≥ 6% 
+
+achieves a 10% relative rank error. Under a stricter budget 
+
+ε = 3 , the same analysis gives α ≥ 12% . Therefore, a broad and predictable range of α values is sufficient, making the method insensitive to this hyperparameter. 
+
+Overall, AutoClip-DPZO selects C automatically and privately, adds negligible overhead to a single DPZO run, and avoids fine-tuning-based hyperparameter search. 
+
+## 7. Experiments 
+
+7.1. Experimental Setup 
+
+Models, datasets, and metrics. We evaluate our method on two families of open-source pretrained models: the masked language model RoBERTa [34] and the autoregressive model OPT [35], following prior work [16], [17], [28]. To provide a broad evaluation, we consider model sizes ranging from 82M to 6.7B across these families. For RoBERTa, we eval-uate six classification tasks: SST-2 and SST-5 for sentiment analysis [36], SNLI [37], MNLI [38], RTE for natural lan-guage inference [39], and TREC for topic classification [40]. For OPT, we evaluate two classification tasks, SST-2 and SST-5, and a generation task, SQuAD [41]. We use the standard evaluation metrics used in prior studies [17], [42]. 
+
+Baselines. We compare AutoClip-DPZO with seven base-lines. For baselines that involve tunable hyperparameters, we report their best-performing configurations selected non-privately. This strengthens the baselines and makes the comparison conservative for our method. 
+
+(i) Zero-Shot. This baseline tests the pretrained model directly and serves as a perfect-privacy lower bound. 
+
+(ii) Non-DP Optimal C. This baseline searches over can-didate clipping thresholds and reports the best-performing model while using the full budget for each candidate. It thus serves as an optimistic baseline that ignores the privacy cost of clipping selection. 
+
+(iii) Random Selection. This baseline randomly selects C
+
+from the same candidate set as the non-DP optimal baseline. We report the mean performance across all candidates. 
+
+(iv) Automatic Clipping [18]. Automatic Clipping is a widely used clipping selection method for DPSGD, in which gradients are normalized to have unit ℓ2 norm. When adapted to DPZO, it still requires tuning a normalization factor γ. Unlike clipping, normalization can enlarge gradi-ents whose norms are smaller than one, and γ controls this effect. We report its best-performing configuration, giving this baseline an advantage. 
+
+(v) Strawman with DPZO ( C). This baseline implements the two-stage search-and-release strategy discussed in Sec-tion 3.2. It first uses part of the privacy budget to select a clipping threshold through DPZO fine-tuning and then uses the remaining budget to train the final model. We tune the budget-allocation factor α and report the best-performing result, giving this baseline a favorable setting. 
+
+(vi) Strawman with DPZO (Quantile). This baseline fur-ther replaces the candidate set of C in baseline (v) with a set of candidate quantiles. Unlike baseline (v), this allows the method to select a data-dependent C outside the predefined grid, thereby potentially improving model utility. Thus, it can be viewed as an improved version of the fixed quantile selection method in Table 3 from [43]. Similarly, we tune 
+
+α and report the best results to strengthen this baseline. 
+
+(vii) Upper-Bound Quantile (Lemma 3). This baseline uses the quantile rule induced by the coarse bias upper bound in Lemma 3. It isolates the effect of our calibrated bias formulation by testing whether the standard triangle-inequality-based upper bound is sufficient for selecting C.We do not include first-order adaptive clipping methods that rely on gradients from previous rounds. Such recursive methods are difficult to apply reliably in the DPZO regime because the initial clipping threshold strongly affects the informativeness of the ZO-gradient signals. In particular, initializing C to a small value can over-clip the ZO gradients and prevent stable adaptive threshold updates. We further discuss these methods in Appendix A. 
+
+Privacy parameters and running settings. We fix δ =10 −5, which is conservative for datasets of size 10 3. We vary 
+
+ε from 0.6 to 6 to evaluate AutoClip-DPZO under differ-ent privacy levels. For baselines that search over C, we use a logarithmic grid with six candidates. Using more candidates would increase both computational cost and privacy loss for search-based methods. Unless otherwise specified, the candidate set is 1/√K ·{ 40, 41, 42, 43, 44, 45}, following the observation that the optimal threshold scales with √K [17]. For AutoClip-DPZO , we use 1/√K ·[1 , 45] as the estima-tion range to conservatively cover possible gradient norms. 
+
+Budget allocation. When the precheck in Algorithm 1 does not skip estimation, we follow Section 6.2 and set α = 6% 
+
+for ε = 6 and α = 12% for ε = 3 , ensuring a 10% relative rank error in private quantile selection. For the strawman baselines (v) and (vi), α must be tuned because their search stages perform actual DP fine-tuning. Therefore, we search over α ∈ { 6% , 12% , 25% , 50% } and report the best result. 
+
+Learning parameters. For a fair comparison, we fix the batch size to 64 and the number of fine-tuning steps to 
+
+1,000 . For the main results in Table 2, we set K = 16 and specify other values of K in the corresponding experiments. For the learning rate, we report the best-performing model selected from the same search grid across all methods. All experiments are conducted on an NVIDIA H200 GPU with 141GB of memory. All experiments reported in our main results (Table 2) are repeated three times with different random seeds, and we report the results in the form of 
+
+mean ± std .Additional setup details are provided in Appendix D, with further results in Appendix B. 
+
+7.2. Main Results 
+
+AutoClip-DPZO provides strong model utility. As shown in Table 2, AutoClip-DPZO consistently outper-forms all baselines, improving over the best baseline for each setting by up to 1.8 points. This is notable because the baselines benefit from additional non-DP hyperparam-eter tuning, as described in Section 7.1. Moreover, across tasks and settings, the baselines exhibit substantially less stable utility. Specifically, Automatic Clipping, the two-stage protocol with C, the two-stage protocol with quantile, and the upper-bound quantile method can suffer performance drops of up to 7.9, 3.9, 3.1, and 5.4 points, respectively. This suggests that these methods do not generalize well. By contrast, AutoClip-DPZO achieves utility comparable to that of the non-DP optimal-C baseline obtained by search, and even outperforms it in two cases. One reason is that our quantile-based rule can select C at a finer granularity, whereas search-based methods are restricted to a predefined grid. At the same time, increasing grid resolution would further increase runtime and, for private search methods, privacy costs. Indeed, the C selected by AutoClip-DPZO 
+
+often lies between search candidates, as shown in Table 11. Moreover, the zero-shot baseline consistently yields low util-ity, confirming the need for private fine-tuning. Random C
+
+selection also performs poorly across settings, highlighting the need for principled selection. 
+
+Fixed clipping strategies generalize poorly. Table 3 shows that no single fixed strategy, whether a fixed quantile in 
+
+{0.25 , 0.5, 0.75 } or a fixed clipping threshold, performs well across tasks and settings. 3 Indeed, each clipping threshold or quantile is optimal in only a few cases and can perform poorly in others. Therefore, using a single fixed approach does not generalize well across settings and is thus highly unreliable. By contrast, across the 12 settings in Table 3, our method achieves an average utility improvement of 
+
+0.22 points over the best fixed strategy in each setting. This observation further highlights the need for a principled   
+
+> 3. The 50% quantile is the median tracked in [43]. However, repeated estimation consumes additional privacy budget without improving utility (Table 9), so we perform quantile estimation only once for all methods.
+
+TABLE 2. AU T O CL I P -DPZO UTILITY VERSUS BASELINES ACROSS TASKS AND PRIVACY BUDGETS . D ARK /LIGHT GRAY DENOTE BEST /SECOND -BEST RESULTS . * DENOTES RESULTS ABOVE NON -DP O PTIMAL C.
+
+Privacy Method RoBERTa-Large SST-2 SST-5 SNLI MNLI RTE TREC 
+
+ε = 6 
+
+Random Selection 93 .2±0.3 48 .5±0.5 76 .7±1.0 72 .8±0.9 74 .7±0.2 87 .3±0.5
+
+Automatic Clipping [18] 93 .2±0.2 44 .1±1.3 79 .2±0.4 74 .8±0.6 74 .1±0.3 88 .6±0.2
+
+Two-Stage with DPZO ( C) 93 .5±0.1 48 .6±0.3 79 .9±0.2 75 .0±0.4 75 .5±0.2 88 .8±0.3
+
+Two-Stage with DPZO (Quantile) 93 .3±0.2 48 .2±0.2 79 .5±0.3 74 .4±0.3 75 .7±0.4 88 .6±0.5
+
+Upper Bound (Lemma 3) 93 .3±0.1 49 .6±0.5 77 .2±0.5 73 .6±1.4 73 .1±0.5 88 .3±0.3
+
+AutoClip-DPZO (Ours) 93 .8±0.2 50 .4±0.4 80 .2±0.4 75 .2±0.5 76 .2±0.3 90 .4∗±0.5
+
+Non-DP Optimal C 94 .1±0.2 51 .0±0.5 80 .9±0.4 75 .7±0.3 77 .1±0.2 90 .1±0.5
+
+ε = 3 
+
+Random Selection 92 .9±0.1 44 .7±0.4 76 .2±0.5 67 .3±5.1 74 .0±0.5 77 .3±0.8
+
+Automatic Clipping [18] 93 .0±0.2 41 .8±0.6 79 .0±0.2 71 .2±0.4 72 .2±1.9 87 .5±0.5
+
+Two-Stage with DPZO ( C) 92 .7±0.3 47 .4±0.3 78 .8±0.3 69 .8±1.6 74 .3±0.5 85 .2±0.5
+
+Two-Stage with DPZO (Quantile) 92 .9±0.1 47 .9±0.3 78 .8±0.2 70 .2±0.9 72 .8±0.6 86 .6±0.3
+
+Upper Bound (Lemma 3) 93 .2±0.1 48 .0±0.3 74 .1±0.9 66 .9±3.0 70 .9±0.2 87 .3±0.2
+
+AutoClip-DPZO (Ours) 93 .3±0.1 48 .6±0.4 79 .5±0.2 71 .9±0.5 75 .9±0.2 88 .7±0.3
+
+Non-DP Optimal C 93 .9±0.3 49 .1±1.1 79 .9±0.2 73 .1±0.5 76 .5±0.8 89 .7±0.4
+
+Perfect Zero-Shot 66 .0±9.1 32 .7±3.9 42 .7±7.1 45 .8±6.6 50 .6±2.8 30 .4±5.4
+
+OPT-350M SST-2 SST-5 SQuAD 
+
+ε = 6 
+
+Random Selection 87 .3±0.2 65 .2±0.5 53 .2±0.7
+
+Automatic Clipping [18] 87 .5±0.1 62 .8±1.4 54 .8±0.2
+
+Two-Stage with DPZO ( C) 87 .8±0.3 66 .7±0.4 53 .5±0.5
+
+Two-Stage with DPZO (Quantile) 87 .2±0.3 67 .3±0.8 53 .7±0.5
+
+Upper Bound (Lemma 3) 88 .1±0.2 68 .2±0.2 54 .6±0.3
+
+AutoClip-DPZO (Ours) 88 .5±0.3 68 .7±0.2 55 .8∗±0.3
+
+Non-DP Optimal C 88 .8±0.1 69 .2±0.4 55 .6±0.5
+
+ε = 3 
+
+Random Selection 86 .6±0.2 63 .1±0.4 51 .7±0.4
+
+Automatic Clipping [18] 86 .2±0.1 59 .9±2.3 50 .2±0.2
+
+Two-Stage with DPZO ( C) 87 .5±0.2 66 .0±0.6 50 .7±0.4
+
+Two-Stage with DPZO (Quantile) 87 .0±0.1 65 .9±0.5 53 .3±0.2
+
+Upper Bound (Lemma 3) 87 .8±0.3 65 .7±0.2 53 .8±0.5
+
+AutoClip-DPZO (Ours) 88 .3±0.2 67 .8±0.5 54 .6±0.2
+
+Non-DP Optimal C 88 .5±0.3 68 .2±0.2 55 .0±0.2
+
+Perfect Zero-Shot 60 .1±4.5 43 .2±5.6 25 .4±8.3
+
+clipping-threshold selection method. Results at K = 64 are provided in Appendix B. 
+
+TABLE 3. F IXED CLIPPING STRATEGIES DO NOT GENERALIZE ACROSS SETTINGS (K = 16 ). 
+
+Privacy Method OPT-350M RoBERTa-Large SST-2 SST-5 SST-2 SST-5 
+
+— K = 16 —
+
+ε = 6 
+
+Fixed Value 
+
+C = 16 88.8 67.5 93.4 49.0 
+
+C = 64 88.4 66.4 91.6 50.2 
+
+C = 128 86.5 65.7 90.7 46.4 
+
+Fixed Quantile 
+
+Q = 0 .25 88.0 69.0 93.1 51.1 
+
+Q = 0 .50 88.1 68.5 92.9 49.0 
+
+Q = 0 .75 88.5 69.0 92.9 50.2 
+
+AutoClip-DPZO 88.5 68.7 93.8 50.4 
+
+ε = 3 
+
+Fixed Value 
+
+C = 16 88.5 68.1 92.7 44.5 
+
+C = 64 86.8 64.9 91.1 48.1 
+
+C = 128 85.8 63.8 90.4 46.1 
+
+Fixed Quantile 
+
+Q = 0 .25 88.7 67.0 92.9 48.3 
+
+Q = 0 .50 88.3 68.7 92.7 48.7 
+
+Q = 0 .75 87.7 66.0 92.7 48.1 
+
+AutoClip-DPZO 88.3 67.8 93.3 48.6 
+
+ε = 1 
+
+Fixed Value 
+
+C = 16 85.1 59.5 88.9 47.0 
+
+C = 64 81.9 56.9 87.6 44.8 
+
+C = 128 73.9 40.7 83.7 40.8 
+
+Fixed Quantile 
+
+Q = 0 .25 85.2 59.9 88.9 47.1 
+
+Q = 0 .50 85.0 60.4 88.2 46.5 
+
+Q = 0 .75 83.6 60.4 87.8 45.5 
+
+AutoClip-DPZO 86.2 59.9 92.1 47.9 
+
+AutoClip-DPZO is highly efficient. The runtime results in Table 4 are consistent with the analysis in Section 6.2. When the runtime of DPZO fine-tuning with a predefined 
+
+C is normalized to one unit, AutoClip-DPZO incurs only 
+
+3% –27% additional overhead. This small overhead arises from constructing the estimation dataset and performing a single private quantile query, without requiring any addi-tional fine-tuning runs. In contrast, the two-stage search baseline incurs a constant-factor overhead of up to 7.87 × be-cause it must fine-tune once for each candidate C before the final release run. As a result, AutoClip-DPZO achieves a speedup of up to 6.90 × over this search-based baseline. In wall-clock time, searching over C can take nearly 10 
+
+days on an NVIDIA H200 when K = 64 for the 6.7B model. Since the cost of DPZO scales roughly linearly with 
+
+K, extending such a search to K = 256 , a setting used to improve performance in prior work [17], would require more than a month. This makes exhaustive or grid-based search impractical for resource-constrained data owners. By avoiding repeated fine-tuning, AutoClip-DPZO preserves the memory efficiency of DPZO while substantially reducing its runtime overhead, making it more practical. 
+
+AutoClip-DPZO generalizes across privacy budgets and numbers of directions. Table 5 and Table 6 evalu-ate AutoClip-DPZO under smaller privacy budgets and larger values of K. In small privacy-budget settings, the precheck in Algorithm 1 allows AutoClip-DPZO to use 
+
+C = 1 directly, avoiding private estimation and saving privacy budget. However, without the correction factor, the upper-bound rule is too loose to trigger this shortcut. For the upper-bound method, we relax the relative rank-error TABLE 4. OPT RUNTIME COMPARISON (K = 64 ).                   
+
+> Dataset Model Size Hardware Time (hours) Two-Stage AutoClip-DPZO
+> SST-2 125M 4.87h ( 7.74 ×)0.72h ( 1.14 ×)
+> 350M 8.97h ( 7.13 ×)1.30h ( 1.03 ×)
+> 1.3B 19.13h ( 7.46 ×)2.80h ( 1.09 ×)
+> 6.7B 75.50h ( 7.28 ×)11.12h ( 1.07 ×)
+> SQuAD 125M 28.15h ( 7.55 ×)4.13h ( 1.11 ×)
+> 350M 39.42h ( 7.41 ×)6.22h ( 1.17 ×)
+> 1.3B 71.07h ( 7.53 ×)11.19h ( 1.19 ×)
+> 6.7B 238.96h ( 7.87 ×)38.63h ( 1.27 ×)
+
+TABLE 5. R OBERT A-L ARGE UTILITY AT SMALL PRIVACY BUDGETS 
+
+(K = 16 ).                  
+
+> Privacy Method SST-2 SNLI
+> ε= 0 .6
+> Upper Bound 90.3 64.6 Automatic Clipping 90.5 65.9
+> AutoClip-DPZO 91.1 67.8
+> ε= 1
+> Upper Bound 91.5 71.9 Automatic Clipping 91.5 73.7
+> AutoClip-DPZO 92.1 74.7
+
+guarantee from 10% to 20% , yielding α = 30% for ε = 0 .6
+
+and α = 18% for ε = 1 , thereby reserving more privacy budget for final fine-tuning. The two-stage protocol is less suitable in this regime because its search stage requires DP fine-tuning and becomes both privacy- and runtime-expensive, especially when K is large. Thus, we primarily compare against the upper-bound baseline and addition-ally consider Automatic Clipping in the low-privacy-budget regime, where our predicted zeroth quantile suggests that this approach may perform well. Across these experiments, AutoClip-DPZO consis-tently outperforms the baselines, improving upon the best-performing one in each setting by up to 2.5 points. This supports our analysis in Section 5.2.2: the calibrated ob-jective ER(C) characterizes the error more accurately than 
+
+EF (C). Surprisingly, in the noisy regime, our method even outperforms Automatic Clipping, demonstrating the effec-tiveness of our practical optimization. Thus, our calibrated quantile rule transfers well across privacy budgets, tasks, and numbers of directions. Additional results on distilled and larger models are provided in Table 13. 
+
+TABLE 6. R OBERT A-L ARGE UTILITY ACROSS K (ε = 6 ). * DENOTES RESULTS ABOVE NON -DP O PTIMAL C.                        
+
+> KMethod SST-2 SST-5
+> 32
+> Upper Bound 93.6 48.3
+> AutoClip-DPZO 93.7 50.8 Non-DP Optimal C93.7 51.1
+> 64
+> Upper Bound 93.5 50.5
+> AutoClip-DPZO 93.9 51.0 Non-DP Optimal C94.2 51.5
+> 128
+> Upper Bound 93.9 51.2
+> AutoClip-DPZO 94.2 52 .3∗
+> Non-DP Optimal C94.4 52.2
+
+7.3. Ablation Study 
+
+Impact of α. Table 7 shows that the theoretically guided choice of α, which guarantees a 10% relative rank er-ror in private quantile selection, is sufficient to achieve competitive utility in our experiments. Thus, α does not require tuning. Notably, the corresponding search budget is only 0.36 , showing our method requires only a small budget for clipping selection. This contrasts with search-based methods, whose search stages perform fine-tuning and can become noisy and thus unreliable under small budgets. 
+
+TABLE 7. R OBERT A-L ARGE UTILITY ACROSS α AND PRIVACY BUDGETS (K = 16 ).                       
+
+> Privacy Dataset εsearch =αε
+> 0.18 0.36 0.72
+> ε= 6 SNLI 80.1 80.2 80.5
+> SST-5 49.6 50.4 50.2
+> ε= 3 SNLI 79.5 79.6 78.4
+> SST-5 48.6 48.6 48.0
+
+Impact of the calibration method for rref . As discussed in Section 5.2.2, rref captures the ratio between the actual clipping bias and its upper bound. The geometric mean across model–dataset combinations therefore provides a nat-ural calibration for this ratio. Table 8 shows that using the minimum or maximum value of rref can improve utility in some cases, but these choices are less stable than the geometric mean, which consistently achieves the best or second-best utility. Even under the two extreme calibrations, 
+
+75% of the cases still outperform or match the best baseline in Table 2. This suggests that AutoClip-DPZO is rela-tively insensitive to the exact calibration choice. Because the calibrated alignment factors are concentrated across models and datasets, we further show in Table 15 that alternative choices, such as the median or arithmetic mean, also achieve better model utility than the baselines. 
+
+TABLE 8. U TILITY ACROSS rref CALIBRATIONS (ε = 6 , K = 16 ). * 
+
+> DENOTES RESULTS ABOVE THE BEST BASELINE IN
+
+TABLE 2.                   
+
+> Model Dataset rref
+> min GM max
+> RoBERTa-Large SST-2 93.2 93 .8∗93 .6∗
+> SST-5 50 .7∗50 .4∗49.5
+> OPT-350M SST-2 88 .5∗88 .5∗88 .9∗
+> SST-5 69 .0∗68 .7∗68 .5∗
+
+## 8. Conclusion 
+
+In this work, we study clipping selection for pri-vate zeroth-order LLM fine-tuning. While DPZO reduces memory overhead by avoiding backpropagation, its util-ity is highly sensitive to the clipping threshold, and ex-isting fine-tuning-based search is computationally expen-sive and privacy-inefficient. To address this, we propose 
+
+AutoClip-DPZO , a practical, fine-tuning-free method for automatically selecting C under DP. By analyzing the noise–bias trade-off in DPZO, we develop a calibrated proxy objective that is tighter than standard worst-case bias bounds and reduces threshold selection to efficient private quantile estimation. Extensive experiments show that 
+
+AutoClip-DPZO achieves utility close to non-DP greedy search, consistently outperforms baselines, and incurs neg-ligible additional overhead. Promising directions for future research include extending our framework to other private ZO optimizers, adaptive noise schedules, and parameter-efficient fine-tuning methods. While AutoClip-DPZO re-duces the cost of threshold selection, DPZO still trades memory efficiency for additional forward passes, motivating methods that jointly improve memory efficiency, runtime, and utility. AutoClip-DPZO should naturally extend to such methods, provided that the required K remains in a similar regime and induces comparable noise levels. 
+
+## References 
+
+[1] C. J. Hoofnagle, B. van der Sloot, and F. Z. Borgesius, “The european union general data protection regulation: what it is and what it means,” Information & Communications Technology Law , vol. 28, no. 1, pp. 65–98, 2019. [Online]. Available: https://doi.org/10.1080/13600834.2019.1573501 [2] U.S. Congress, “Health Insurance Portability and Accountability Act of 1996,” Public Law 104–191, 110 Stat. 1936, 1996. [Online]. Available: https://www.govinfo.gov/app/details/PLAW-104publ191 [3] E. Illman and P. Temple, “California consumer privacy act: What companies need to know,” The Business Lawyer , vol. 75, no. 1, pp. 1637–1646, 2019. [4] W. Fu, H. Wang, C. Gao, G. Liu, Y. Li, and T. Jiang, “Membership inference attacks against fine-tuned large language models via self-prompt calibration,” in Proceedings of the 38th International Confer-ence on Neural Information Processing Systems , ser. NIPS ’24. Red Hook, NY, USA: Curran Associates Inc., 2024. [5] P. Maini, M. Yaghini, and N. Papernot, “Dataset inference: Ownership resolution in machine learning,” in International Conference on Learning Representations , 2021. [Online]. Available: https://openreview.net/forum?id=hvdKKV2yt7T [6] P. Maini, H. Jia, N. Papernot, and A. Dziedzic, “Llm dataset inference: Did you train on my dataset?” Advances in Neural Information Processing Systems , vol. 37, pp. 124 069–124 092, 2024. [7] N. Carlini, F. Tramer, E. Wallace, M. Jagielski, A. Herbert-Voss, K. Lee, A. Roberts, T. Brown, D. Song, U. Erlingsson et al. , “Ex-tracting training data from large language models,” in 30th USENIX security symposium (USENIX Security 21) , 2021, pp. 2633–2650. [8] X. Chen, S. Tang, R. Zhu, S. Yan, L. Jin, Z. Wang, L. Su, Z. Zhang, X. Wang, and H. Tang, “The janus interface: How fine-tuning in large language models amplifies the privacy risks,” in Proceedings of the 2024 on ACM SIGSAC Conference on Computer and Communications Security , 2024, pp. 1285–1299. [9] C. Dwork, F. McSherry, K. Nissim, and A. Smith, “Calibrating noise to sensitivity in private data analysis,” in Theory of cryptography conference . Springer, 2006, pp. 265–284. [10] C. Wei, M. Zhao, Z. Zhang, M. Chen, W. Meng, B. Liu, Y. Fan, and W. Chen, “Dpmlbench: Holistic evaluation of differentially pri-vate machine learning,” in Proceedings of the 2023 ACM SIGSAC Conference on Computer and Communications Security , 2023, pp. 2621–2635. [11] M. Abadi, A. Chu, I. Goodfellow, H. B. McMahan, I. Mironov, K. Talwar, and L. Zhang, “Deep learning with differential privacy,” in Proceedings of the 2016 ACM SIGSAC conference on computer and communications security , 2016, pp. 308–318. [12] X. Li, F. Tramer, P. Liang, and T. Hashimoto, “Large language models can be strong differentially private learners,” in International Conference on Learning Representations , 2022. [13] European Parliament and Council of the European Union, “Regulation (EU) 2016/679 (General Data Protection Regulation),” Official Journal of the European Union, L 119, pp. 1–88, 2016. [Online]. Available: https://idpc.org.mt/wp-content/uploads/2020/07/GDPR.pdf [14] Z. Liu, J. Lou, W. Bao, Y. Hu, W. Wang, Z. Qin, and K. Ren, “Dif-ferentially private zeroth-order methods for scalable large language model fine-tuning,” IEEE Transactions on Information Forensics and Security , vol. 21, pp. 4163–4175, 2026. [15] X. Tang, A. Panda, M. Nasr, S. Mahloujifar, and P. Mittal, “Private fine-tuning of large language models with zeroth-order optimization,” 
+
+Transactions on Machine Learning Research , 2025. [16] L. Zhang, B. Li, K. K. Thekumparampil, S. Oh, and N. He, “Dpzero: private fine-tuning of language models without backpropagation,” in Proceedings of the 41st International Conference on Machine Learning , 2024, pp. 59 210–59 246. [17] E. Bao, Y. Jiang, F. Wei, X. Xiao, Z. Li, Y. Li, and B. Ding, “Unlock-ing the power of differentially private zeroth-order optimization for fine-tuning LLMs,” in 34th USENIX Security Symposium (USENIX Security 25) , 2025, pp. 1569–1588. [18] Z. Bu, Y.-X. Wang, S. Zha, and G. Karypis, “Automatic clipping: Dif-ferentially private deep learning made easier and stronger,” Advances in Neural Information Processing Systems , vol. 36, pp. 41 727–41 764, 2023. [19] Z. Huang, Y. Liang, and K. Yi, “Instance-optimal mean estimation under differential privacy,” in NeurIPS , 2021. [20] W. Dong, D. Sun, and K. Yi, “Better than composition: How to answer multiple relational queries under differential privacy,” Pro-ceedings of the ACM on Management of Data , vol. 1, no. 2, pp. 1–26, 2023. [21] W. Dong, Q. Luo, G. Fanti, E. Shi, and K. Yi, “Almost instance-optimal clipping for summation problems in the shuffle model of differential privacy,” in Proceedings of the 2024 on ACM SIGSAC Conference on Computer and Communications Security , 2024, pp. 1939–1953. [22] X.-K. Wu, M. Chen, W. Li, R. Wang, L. Lu, J. Liu, K. Hwang, Y. Hao, Y. Pan, Q. Meng et al. , “Llm fine-tuning: Concepts, opportunities, and challenges,” Big Data and Cognitive Computing , vol. 9, no. 4, p. 87, 2025. [23] F. McSherry and K. Talwar, “Mechanism design via differential pri-vacy,” in 48th Annual IEEE Symposium on Foundations of Computer Science (FOCS’07) . IEEE, 2007, pp. 94–103. [24] H. Asi and J. C. Duchi, “Instance-optimality in differential privacy via approximate inverse sensitivity mechanisms,” Advances in neural information processing systems , vol. 33, pp. 14 106–14 117, 2020. [25] J. Fang, W. Dong, and K. Yi, “Shifted inverse: A general mechanism for monotonic functions under user differential privacy,” in Proceedings of the 2022 ACM SIGSAC Conference on Computer and Communications Security , ser. CCS ’22. New York, NY, USA: Association for Computing Machinery, 2022, p. 1009–1022. [Online]. Available: https://doi.org/10.1145/3548606.3560567 [26] W. Dong and K. Yi, “Universal private estimators,” in Proceedings of the 42nd ACM SIGMOD-SIGACT-SIGAI Symposium on Principles of Database Systems , 2023, pp. 195–206. [27] Y.-X. Wang, B. Balle, and S. P. Kasiviswanathan, “Subsampled renyi differential privacy and analytical moments accountant,” in 
+
+Proceedings of the Twenty-Second International Conference on Artificial Intelligence and Statistics , ser. Proceedings of Machine Learning Research, K. Chaudhuri and M. Sugiyama, Eds., vol. 89. PMLR, 16–18 Apr 2019, pp. 1226–1235. [Online]. Available: https://proceedings.mlr.press/v89/wang19b.html [28] S. Malladi, T. Gao, E. Nichani, A. Damian, J. D. Lee, D. Chen, and S. Arora, “Fine-tuning language models with just forward passes,” 
+
+Advances in Neural Information Processing Systems , vol. 36, pp. 53 038–53 075, 2023. [29] D. Gupta, M. Razaviyayn, and V. Sharan, “On the inherent privacy of zeroth-order projected gradient descent,” in International Conference on Artificial Intelligence and Statistics . PMLR, 2025, pp. 1522– 1530. [30] E. Chien, W.-N. Chen, and P. Li, “Privacy amplification in dif-ferentially private zeroth-order optimization with hidden states,” in 
+
+International Conference on Machine Learning . PMLR, 2026. [31] T. Xia, S. Shen, S. Yao, X. Fu, K. Xu, X. Xu, and X. Fu, “Dif-ferentially private learning with per-sample adaptive clipping,” in 
+
+Proceedings of the AAAI conference on artificial intelligence , vol. 37, no. 9, 2023, pp. 10 444–10 452. [32] C. Wei, W. Li, C. Gong, and W. Chen, “Dc-sgd: Differentially private sgd with dynamic clipping through gradient norm distribution esti-mation,” IEEE Transactions on Information Forensics and Security ,2025. [33] B. Zhang, V. Doroshenko, P. Kairouz, T. Steinke, A. Thakurta, Z. Ma, E. Cohen, H. Apte, and J. Spacek, “Differentially private stream processing at scale,” Proceedings of the VLDB Endowment ,vol. 17, no. 12, pp. 4145–4158, 2024. [Online]. Available: https://www.vldb.org/pvldb/vol17/p4145-zhang.pdf [34] Y. Liu, M. Ott, N. Goyal, J. Du, M. Joshi, D. Chen, O. Levy, M. Lewis, L. Zettlemoyer, and V. Stoyanov, “Roberta: A robustly op-timized bert pretraining approach,” arXiv preprint arXiv:1907.11692 ,2019. [35] S. Zhang, S. Roller, N. Goyal, M. Artetxe, M. Chen, S. Chen, C. De-wan, M. Diab, X. Li, X. V. Lin et al. , “Opt: Open pre-trained trans-former language models,” arXiv preprint arXiv:2205.01068 , 2022. [36] R. Socher, A. Perelygin, J. Wu, J. Chuang, C. D. Manning, A. Y. Ng, and C. Potts, “Recursive deep models for semantic compositionality over a sentiment treebank,” in Proceedings of the 2013 conference on empirical methods in natural language processing , 2013, pp. 1631– 1642. [37] S. Bowman, G. Angeli, C. Potts, and C. D. Manning, “A large anno-tated corpus for learning natural language inference,” in Proceedings of the 2015 conference on empirical methods in natural language processing , 2015, pp. 632–642. [38] A. Williams, N. Nangia, and S. Bowman, “A broad-coverage chal-lenge corpus for sentence understanding through inference,” in Pro-ceedings of the 2018 Conference of the North American Chapter of the Association for Computational Linguistics: Human Language Technologies, Volume 1 (Long Papers) , 2018, pp. 1112–1122. [39] I. Dagan, O. Glickman, and B. Magnini, “The pascal recognising tex-tual entailment challenge,” in Machine learning challenges workshop .Springer, 2006, pp. 177–190. [40] E. M. Voorhees, “Overview of the trec 2001 question answering track.” in Trec , 2002, pp. 42–51. [41] P. Rajpurkar, J. Zhang, K. Lopyrev, and P. Liang, “Squad: 100,000+ questions for machine comprehension of text,” in Proceedings of the 2016 conference on empirical methods in natural language process-ing , 2016, pp. 2383–2392. [42] X. Zhang, Z. Bu, S. Wu, and M. Hong, “Differentially private sgd without clipping bias: An error-feedback approach,” in The Twelfth International Conference on Learning Representations , 2024. [43] G. Andrew, O. Thakkar, B. McMahan, and S. Ramaswamy, “Differ-entially private learning with adaptive clipping,” Advances in Neural Information Processing Systems , vol. 34, pp. 17 455–17 466, 2021. [44] A. Rehn, L. Zhao, M. A. Heikkil¨ a, and A. Honkela, “On optimal hyperparameters for differentially private deep transfer learning,” in 
+
+International Conference on Learning Representations , 2026. [45] X. Chen, S. Z. Wu, and M. Hong, “Understanding gradient clipping in private SGD: A geometric perspective,” Advances in Neural Infor-mation Processing Systems , vol. 33, pp. 13 773–13 782, 2020. [46] H. Xiao, Z. Xiang, D. Wang, and S. Devadas, “A theory to instruct differentially-private learning via clipping bias reduction,” in 2023 IEEE Symposium on Security and Privacy (SP) . IEEE, 2023, pp. 2170–2189. [47] R. Liu and Z. Bu, “Towards hyperparameter-free optimization with differential privacy,” in The Thirteenth International Conference on Learning Representations , 2025. [48] H. Mehmood, J. Xu, K. Saravanan, R. Van Dalen, and M. Ozay, “DP-LAC: Lightweight adaptive clipping for differentially private federated fine-tuning of language models,” in ICASSP 2026-2026 IEEE International Conference on Acoustics, Speech and Signal Processing (ICASSP) . IEEE, 2026, pp. 2931–2935. [49] A. Gilani, N. Tasnim, L. Sankar, and O. Kosut, “GeoClip: Geometry-aware clipping for differentially private SGD,” Advances in Neural Information Processing Systems , vol. 38, pp. 6233–6257, 2025. [50] E. Amid, A. Ganesh, R. Mathews, S. Ramaswamy, S. Song, T. Steinke, V. M. Suriyakumar, O. Thakkar, and A. Thakurta, “Public data-assisted mirror descent for private model training,” in Interna-tional Conference on Machine Learning . PMLR, 2022, pp. 517–535. [51] J. Park, Y. Choi, and J. Lee, “In-distribution public data synthesis with diffusion models for differentially private image classification,” in Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition , 2024, pp. 12 236–12 246. [52] A. Ganesh, M. Haghifam, M. Nasr, S. Oh, T. Steinke, O. Thakkar, A. G. Thakurta, and L. Wang, “Why is public pretraining necessary for private model training?” in International Conference on Machine Learning . PMLR, 2023, pp. 10 611–10 627. [53] A. Lowy, J. Ullman, and S. J. Wright, “How to make the gradients small privately: Improved rates for differentially private non-convex optimization,” in Proceedings of the 41st International Conference on Machine Learning , ser. Proceedings of Machine Learning Research, vol. 235. PMLR, 2024, pp. 32 904–32 923. [54] M. Nasr, S. Mahloujifar, X. Tang, P. Mittal, and A. Houmansadr, “Ef-fectively using public data in privacy preserving machine learning,” in International Conference on Machine Learning . PMLR, 2023, pp. 25 718–25 732. [55] A. Golatkar, A. Achille, Y.-X. Wang, A. Roth, M. Kearns, and S. Soatto, “Mixed differential privacy in computer vision,” in Pro-ceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition , 2022, pp. 8376–8386. [56] R. Liu, T. Wang, Y. Cao, and L. Xiong, “Precurious: How innocent pre-trained language models turn into privacy traps,” in Proceedings of the 2024 on ACM SIGSAC Conference on Computer and Commu-nications Security , 2024, pp. 3511–3524. [57] M. S. Muthu Selva Annamalai and E. De Cristofaro, “Nearly tight black-box auditing of differentially private machine learning,” 
+
+Advances in Neural Information Processing Systems , vol. 37, pp. 131 482–131 502, 2024. [58] M. Joseph and A. Kulesza, “Privately clipping heavy-tailed data,” 
+
+arXiv preprint arXiv:2610.36281 , 2026. [59] Z. Xiang, T. Wang, C. Wang, and D. Wang, “Revisiting differentially private hyper-parameter tuning,” in Network and Distributed System Security (NDSS) Symposium , 2026. [60] N. Papernot and T. Steinke, “Hyperparameter tuning with Renyi differential privacy,” in International Conference on Learning Rep-resentations , 2022. [61] J. Liu and K. Talwar, “Private selection from private candidates,” in 
+
+Proceedings of the 51st Annual ACM SIGACT Symposium on Theory of Computing , 2019, pp. 298–309. [62] S. Mohapatra, S. Sasy, X. He, G. Kamath, and O. Thakkar, “The role of adaptive optimizers for honest private hyperparameter selection,” in 
+
+Proceedings of the AAAI Conference on Artificial Intelligence , vol. 36, 2022, pp. 7806–7813. [63] I. Mironov, “R´ enyi differential privacy,” in 2017 IEEE 30th computer security foundations symposium (CSF) . IEEE, 2017, pp. 263–275. 
+
+## Appendix A. Related Work 
+
+ZO fine-tuning replaces backpropagation with memory-efficient forward-only evaluations along random direc-tions [28]. DPZO extends this approach to mitigate member-ship inference [4], [5], [6] and data-extraction attacks [7], [8], while injecting noise in a lower-dimensional space [14], [15], [16], [17]. Multi-direction variants reduce the variance of earlier single-direction DPZO [14], [15], [16], [17] and can outperform DP-AdamW [12], [17]. Prior work shows that DPZO requires larger and more variable clipping thresh-olds C than first-order methods, yet typically selects C
+
+through repeated fine-tuning on private data [14], [15], [16], [17]. This makes clipping-threshold selection particularly challenging due to its high computational and privacy costs. We next explain why existing first-order methods for selecting C do not apply to DPZO. a. Fixed C or fixed quantile: first-order methods commonly use a small fixed 
+
+C [44], [45], [46] or a fixed quantile of gradient norms [43], since high-dimensional noise can dominate clipping bias. However, these approaches perform poorly across DPZO settings (Table 3), where clipping bias also becomes im-portant. b. Normalization-based methods: some DPSGD methods normalize gradients to a constant (e.g., C = 1 )and correct the resulting bias with extra terms [18], [31], but these correction terms become sensitive under DPZO’s noise regime and perform poorly in our experiments (Section 7). 
+
+c. Recursive methods: these methods update C using histor-ical gradients [32], [43], [47], [48], [49], but DPZO lacks a reliable small-C initialization across settings, while tuning initialization incurs additional privacy costs. Public-data-based methods. Several methods leverage auxiliary public data [50], [51], [52], [53], [54], [55]. However, suitable public data may be unavailable, and access to similar public data can increase membership-inference risks [56], [57]. More broadly, existing first-order analyses formulate the noise–bias trade-off using either loose upper bounds [32] or exact data-dependent bias [44]. Although prior work has shown that geometric cancellation can favor smaller 
+
+C [44], [45], [58], these formulations agree in the noise-dominated first-order regime, which does not hold in DPZO. In addition, tighter privacy accounting alone remains insuf-ficient for efficient hyperparameter tuning. Existing privacy bounds are essentially tight under (ε, δ )-DP and RDP [59], while searching multiple candidates still incurs a constant-factor increase in privacy costs [60], [61] and computational overhead [60], [62]. In contrast, our method avoids repeated fine-tuning and uses as little as 6% of the total budget for selection. Another thread of research focuses on whether ZO inherently amplifies privacy due to the randomness of the direction. Unfortunately, this randomness alone provides no inherent privacy advantage [29]. Tighter privacy bounds for modified DPZO with orthonormal directions require restrictive parameter regimes and strong assumptions on the loss functions [30], whereas our approach does not rely on such assumptions. To the best of our knowledge, our work is the first to address the challenges posed by DPZO’s distinct noise regime with a principled, efficient, and automatic selection method that requires no additional hyperparameter tuning. 
+
+## Appendix B. Extended Experimental Evaluation 
+
+We present additional experiments covering estimation schedules, different model sizes, algorithm runtime, varying 
+
+K across models, and comparisons under fixed-parameter settings. For details on other parameters, see Appendix D. 
+
+Effect of the estimation schedule. To investigate the effect of different estimation schedules, we compare initializa-tion, uniform, and top-priority strategies. Given a total of 
+
+T = 1000 training iterations, the initialization strategy 
+
+TABLE 9. AU T O CL I P -DPZO UTILITY ACROSS ESTIMATION SCHEDULES ON ROBERT A-L ARGE (ε = 6 , K = 16 ). 
+
+Estimation schedule Estimation count SST-5 MNLI 
+
+Initialization (Ours) 1 50.4 75.2 Uniform 2 50.4 74.8 3 49.6 74.1 Top-Priority 2 50.2 74.8 3 49.2 73.6 TABLE 10. E XTENDED RESULTS FOR TABLE 3: FIXED CLIPPING STRATEGIES DO NOT GENERALIZE ACROSS SETTINGS (K = 64 ).                                            
+
+> Privacy Method RoBERTa-Large MNLI SNLI SST-2 SST-5
+> —K= 64 —
+> ε= 3
+> Fixed Value
+> C= 4 70.1 81.1 92.7 46.9
+> C= 16 68.2 80.2 92.8 48.9
+> C= 32 65.3 78.1 90.4 47.5
+> Fixed Quantile
+> Q= 0 .25 71.8 80.8 93.5 49.1
+> Q= 0 .50 68.7 78.8 93.4 48.0
+> Q= 0 .75 65.6 75.5 93.0 47.5
+> AutoClip-DPZO 72.3 81.6 93.6 49.6
+
+TABLE 11. S ELECTED C IN THE MAIN EXPERIMENTS (SEED = 42 ).                                  
+
+> Model Privacy SST-2 SST-5 SNLI MNLI RTE TREC RoBERTa-Large ε= 6 4.00 44.75 59.75 52.00 44.25 68.50
+> ε= 3 0.25 27.00 13.25 14.25 12.75 49.75
+> SST-2 SST-5 SQuAD OPT-350M ε= 6 19.25 36.25 25.25
+> ε= 3 2.75 27.25 15.00
+
+TABLE 12. R OBERT A RUNTIMES (EXTENDING TABLE 4). S EPARATELY MEASURED RUNTIMES WITH PREDEFINED C ARE NORMALIZED TO 1.                                                                                            
+
+> Task Model Size Hardware Time (hours)
+> K= 16 K= 64
+> Two-Stage AutoClip-DPZO Two-Stage AutoClip-DPZO
+> SST-2 125M 4.20h (7.23 ×)0.63h (1.09 ×)8.63h (7.71 ×)1.32h (1.18 ×)
+> 355M 9.40h (7.68 ×)1.35h (1.13 ×)20.57h (7.76 ×)3.05h (1.15 ×)
+> RTE 125M 7.88h (7.62 ×)1.20h (1.16 ×)20.20h (7.10 ×)3.05h (1.18 ×)
+> 355M 20.07h (7.72 ×)3.10h (1.19 ×)51.10h (7.51 ×)7.20h (1.16 ×)TABLE 13. U TILITY ACROSS MODEL SIZES : D ISTIL ROBERT A-B ASE (D-R OBERT A), OPT-125M, AND OPT-1.3B ( K= 16 ).
+> Privacy constraint Algorithm SST-2 SST-5 D-RoBERTa OPT-125M OPT-1.3B D-RoBERTa OPT-125M OPT-1.3B
+> ε= 3 , δ = 10 −5
+> Automatic Clipping [18] 87.7 82.8 79.6 40.7 57.6 63.4 Two-Stage with DPZO 88.2 81.5 87.2 43.3 63.6 67.0 Upper Bound (Lemma 3) 88.0 83.1 90.8 44.0 64.7 68.1
+> AutoClip-DPZO (Ours) 88.3 83.8 91.2 44.6 64.9 70.9
+> ε= 6 , δ = 10 −5
+> Automatic Clipping [18] 87.8 82.9 87.2 43.0 58.5 67.5 Two-Stage with DPZO 88.4 84.2 91.4 44.8 65.3 71.1 Upper Bound (Lemma 3) 87.7 84.4 91.6 45.0 65.1 71.3
+> AutoClip-DPZO (Ours) 88.5 84.8 92.1 46.4 65.9 73.4
+
+(ours) performs estimation only once, at the first iteration. The uniform strategy evenly distributes the estimation points throughout training: two estimations are conducted at iter-ations 1 and 500 , while three estimations are conducted at iterations 1, 333 , and 666 . In contrast, the top-priority strategy concentrates the estimation points in the early stage of training, with two estimations at iterations 1 and 100 , and three estimations at iterations 1, 100 , and 200 .Here, Table 9 demonstrates that none of the above dynamic estimation strategies for C improves model utility compared with our one-time estimation at initialization. This confirms that such approaches incur additional privacy loss, leaving a smaller privacy budget for the final fine-tuning stage, and that this cost cannot be compensated for by tracking C more frequently. 
+
+Extended fixed-strategy results at K = 64 . Table 10 ex-tends the fixed-strategy comparison in Table 3 to RoBERTa-Large with K = 64 and ε = 3 . AutoClip-DPZO achieves the highest accuracy across all tasks, while fixed strategies generalize poorly. 
+
+Actual selected clipping thresholds. In addition, for dif-ferent datasets and settings, Table 11 reports the selected clipping thresholds used in the experiments in Table 2. Indeed, since quantile estimation can be performed at a much finer granularity, the selected C often lies between the grid values used by search-based methods. Furthermore, we perform an additional experiment on TREC with ε = 3 
+
+using RoBERTa-Large, showing that increasing the clipping threshold from C = 49 .75 to C = 99 .50 reduces the model accuracy from 89 .00% to 71 .40% . This result confirms our argument regarding the sensitivity of C in Section 3.1.                         
+
+> TABLE 14. E XTENDED RESULTS FOR TABLE 6: R OBERT A-B ASE UTILITY ACROSS K(ε= 6 ).
+> Model KAlgorithm SST-2 SST-5 RoBERTa-Base
+> 32 Upper Bound 87.2 35.3
+> AutoClip-DPZO 89.3 41.6
+> 64 Upper Bound 89.5 38.2
+> AutoClip-DPZO 89.7 45.9
+> 128 Upper Bound 89.0 43.6
+> AutoClip-DPZO 89.7 46.5
+
+Extended runtime results. Table 12 extends Table 4by comparing the runtime of different methods for the RoBERTa model family on SST-2 and RTE under K = 16 
+
+and K = 64 . Here, we define the unit time as the run-                            
+
+> TABLE 15. E XTENDED UTILITY RESULTS FOR TABLE 8: rref
+> CALIBRATIONS (K= 16 , ε = 6 ). *DENOTES RESULTS ABOVE THE BEST BASELINE IN TABLE 2.
+> Model Dataset rref
+> median GM mean
+> RoBERTa-Large SST-2 93 .7∗93 .8∗93 .8∗
+> SST-5 50 .3∗50 .4∗50 .1∗
+> OPT-350M SST-2 88 .7∗88 .5∗88 .8∗
+> SST-5 68 .7∗68 .7∗68 .3∗
+
+time required to fine-tune the model with a predefined C
+
+under the corresponding value of K. AutoClip-DPZO 
+
+consistently incurs only a trivial overhead of about 9% –
+
+19% , while the search-based baseline incurs a much larger cost of more than 7× due to repeated fine-tuning. This gives 
+
+AutoClip-DPZO a 7.1× speedup over the search-based approach. 
+
+Extended results across model sizes. Table 13 presents the impact of model size on test performance across DistilRoBERTa-Base, OPT-125M, and OPT-1.3B under dif-ferent privacy budgets. AutoClip-DPZO consistently out-performs all baselines across settings, with utility gains of up to 2.8 points, further supporting its strong generalizability to models unseen during calibration. It is worth noting that the Automatic Clipping baseline performs poorly under these settings, further showing that DPZO operates in a different noise regime from DPSGD. Thus, directly trans-ferring existing methods from DPSGD does not solve the clipping-threshold selection problem in DPZO. As expected, we observe that larger models tend to achieve better utility within each model family. 
+
+Extended results for varying K. Here, we report additional results for varying K under RoBERTa-Base, which differs from the model used in Section 7. As shown in Table 14, our method remains effective for larger values of K compared with the baseline method. 
+
+Extended results on rref calibration. Here, Table 15 further reports results obtained by calibrating rref using the median 
+
+(0 .257) and arithmetic mean (0 .261) , compared with the geometric mean (GM) (0 .258) . As expected, due to the concentration shown in Figure 2, these calibrations yield similar calibrated values and thus similar model utility. All three calibration choices outperform the baselines in Table 2, demonstrating robustness to the choice of calibration. Appendix C. Self-Consistent Ladder Calibration 
+
+We formalize self-consistent calibration and establish its properties to complement Section 5.2. 
+
+C.1. Ladderization and Self-Consistency 
+
+We begin by introducing the ladderization procedure. Recall that the exact form of ρ(C) is unknown. Thus, the key idea is to use ladderization to locally freeze ρ(C)
+
+within small intervals. Let Cq denote the clipping threshold corresponding to the q-quantile of the gradient norms in a batch, where q ∈ [0 , 1] . For L ≥ 2 ladders of equal width 
+
+δq := 1 /L , we define the ℓ-th ladder as the quantile interval or, equivalently, the clipping-threshold interval: 
+
+Qℓ = (( ℓ − 1) δq , ℓδ q ], Iℓ = ( C(ℓ−1) δq , C ℓδ q ]. (8) This yields a finite set of candidate correction factors 
+
+{ρℓ}Lℓ=1 to approximate the original ρ(C). For subsequent analysis, we also define the midpoint quantile level of the 
+
+ℓ-th ladder as qmid  
+
+> ℓ
+
+:= ( ℓ − 12 )δq .The above ladderization procedure yields the ladderized objective Eladder  
+
+> G
+
+(C) by replacing ρ(C) with the fixed value 
+
+ρℓ within each ladder: 
+
+Eladder  
+
+> G
+
+(C) = ρℓF(C) + λC. (9) Intuitively, Eladder  
+
+> G
+
+(C) approximates EG (C), with their dif-ference given by (ρℓ − ρ(C)) F(C) within each ladder. This approximation error can be reduced by increasing the number of ladders. Therefore, our analysis of Eladder  
+
+> G
+
+(C)
+
+also applies to EG (C), up to an additional approximation error. In practice, we use 64 ladders to keep the error small. We now define a self-consistent ladder, whose correction factor is used for our final calibration. We will later show why this choice yields the desired properties. Intuitively, self-consistency requires that, when the calibration factor is set to r = ρℓ within the ℓ-th ladder, the proposed quantile that minimizes ER(C), qprop  
+
+> ℓ
+
+= [1 − λ/ρ ℓ][0 ,1] , also lies within the same quantile interval, i.e., qprop  
+
+> ℓ
+
+∈ Qℓ. We formalize this notion below. 
+
+Definition 6 (Self-consistent ladder) . For 0 < λ < ρ 1(1 −
+
+qmid 1 ), a ladder Iℓ, ℓ ∈ { 1, . . . , L }, is self-consistent if 
+
+ρj (1 − qmid  
+
+> j
+
+) > λ for every j ∈ { 1, . . . , ℓ }, (10) and either ℓ = L or ρℓ+1 (1 − qmid 
+
+> ℓ+1
+
+) ≤ λ.Note that the above formal definition slightly extends self-consistency to allow the selected ladder to be only roughly self-consistent due to discretization. More specifi-cally, consider the case where all ladders on the left propose quantiles to their right, while all ladders on the right propose quantiles to their left. In this case, the definition selects the rightmost ladder among those on the left as the self-consistent ladder. Let ρsc ,ϕ denote the correction factor of the self-consistent ladder under setting ϕ. The resulting calibrated error objective is then given by 
+
+Eϕ
+
+> R
+
+(C) = ρsc ,ϕ · F (C) + λϕC. 
+
+Remark (boundary cases). Intuitively, a large noise weight 
+
+λ makes increasing C more costly, pushing the preferred threshold toward the first ladder. When λ ≥ ρ1(1 − qmid 1 ),even the first ladder proposes a small quantile, so we use its coefficient r = ρ1. With an even larger noise weight, 
+
+λ ≥ ρ1, the target reaches the zero quantile. 
+
+C.2. Conservative Threshold Selection 
+
+We show that self-consistent ladder calibration satisfies the desired properties: it gives a tighter threshold than the upper bound while avoiding an overly small threshold. We first state the monotonicity condition, explain why it naturally holds, and discuss its role in our analysis. 
+
+0 < ρ 1 ≤ · · · ≤ ρL ≤ 1. (11) Note that, for simplicity, we impose a slightly stronger monotonicity condition in Section 5.2, requiring ρ(C) to be nondecreasing, which implies the condition above. This assumption is natural: as C increases, stronger, better-aligned gradients are no longer clipped, improving the over-all alignment and increasing ρ(C). Empirical evidence in Appendix E also supports this assumption. We now explain why this condition is useful. The intuition behind this conservative ordering is that, when the alignment factor is nondecreasing, the zeroth-order ap-proximation omits the nonnegative term ρ′(C)F(C) from the derivative of the alignment-aware objective. At a crit-ical point of the proxy error objective, its derivative is zero. Adding back the omitted term therefore makes the alignment-aware derivative nonnegative, suggesting that its optimum lies at or to the left of the proxy threshold. The following result formalizes this conservative ordering for the ladderized objective. 
+
+Theorem 7 (Conservative self-consistent calibration) . Un-der (11) , let ℓ be the self-consistent ladder defined in Definition 6, and set r = ρℓ and C∗R = Cqprop  
+
+> ℓ
+
+. Then, for the ladderized objective, there exists a threshold C∗G that is optimal up to a vanishing ladderization error in objective value and satisfies 
+
+C∗G ≤ C∗R ≤ C∗F . (12) 
+
+C.3. Dependence on the Noise Weight λ
+
+Finally, we explain why calibration should be performed in the least noisy regime (i.e., with smaller λ). The intuition is that a larger λ favors stronger clipping, leading to a smaller selected ladder and correction factor. Calibrating in the least noisy regime therefore yields a larger correction factor, preventing the final calibrated proxy from selecting an overly small threshold. Corollary 8 formalizes this. Corollary 8 (Monotonicity in the noise weight) . Fix the batch and the coefficients in (11) . For 0 < λ 1 < λ 2 < ρ 1(1 −
+
+qmid 1 ), let i and k be the indices of the self-consistent ladders in Definition 6, respectively. Then k ≤ i and ρk ≤ ρi.
+
+The smallest noise weight λϕmin gives the largest self-consistent correction factor ρsc ,ϕ min . Reusing it at a larger 
+
+λϕ gives a threshold no smaller than recalibrating with ρsc ,ϕ .This supports using ρsc ,ϕ min as the reference correction factor in Section 5.2.2. 
+
+## Appendix D. Additional Experimental Setup 
+
+In this paper, our primary focus is on optimizing the selection of the DP-specific clipping threshold. For other learning hyperparameters, we fix the marginal sampling rate to 0.0625 and use 1, 024 training samples, corresponding to b = 64 . The procedure for constructing the data subset follows prior work [17], and we use identical random seeds for sampling the training and test data. For the learning rate, we specify the search range in Table 16.                                                             
+
+> TABLE 16. AU T O CL I P -DPZO LEARNING -RATE RANGES (STEP
+> = 1 .5×10 −4).
+> Dataset Model Family Range
+> SST-2 RoBERTa
+> [3 .5×10 −4,8×10 −4]
+> SST-5 [3 .5×10 −4,8×10 −4]
+> SNLI [3 .5×10 −4,1.5×10 −3]
+> MNLI [3 .5×10 −4,1.5×10 −3]
+> TREC [8 ×10 −4,1.5×10 −3]
+> RTE [8 ×10 −4,1.5×10 −3]
+> SST-2 OPT
+> [5 ×10 −4,8×10 −4]
+> SST-5 [5 ×10 −4,8×10 −4]
+> SQuAD [3 .5×10 −4,8×10 −4]
+
+For baseline (vi), described in Section 7 and Appendix F, which replaces the fixed C grid with a set of candidate quantiles, we specify for clarity that the quantile grid is {0, 0.25 , 0.5, 0.75 , 1}.
+
+## Appendix E. Additional Empirical Results on the Mono-tonicity Conditions 
+
+Figure 3 shows the ladderized ρℓ values under a single random seed, illustrating the monotonicity required by The-orem 5 and Theorem 7. In contrast, the final calibration of 
+
+rref uses batches sampled with three random seeds. Here, we use 64 ladders and perform the experiment at the initial model checkpoint, averaging over 64 random batches with 
+
+K = 16 and b = 64 . It demonstrates that these functions have similar shapes, which helps explain the concentration of the calibration factor observed in Section 5.2.2. This ex-periment further supports, from an empirical perspective, the intuitive justification developed in the high-level discussion in Section 5.2 and Appendix C. Please note that, because both data points and random directions are drawn i.i.d., these observations remain stable in expectation as long as the batch size and the number of directions are not too small. 
+
+## Appendix F. The Formal Algorithm of the Two-Stage Straw-man Protocol 
+
+Algorithm 2 formalizes the idea in Section 3.2. Here, for simplicity, M denotes the DPZO algorithm, and 
+
+Evaluate( ·) denotes a possibly task-dependent model-utility criterion for comparing candidate models. 
+
+Algorithm 2: Two-Stage Strawman Protocol 
+
+Input: Dataset D, initial model θinit , number of directions K, batch size b, number of 
+
+search steps per candidate T1, number of 
+
+release steps T2, total privacy budget (ε, δ ),allocation factor α ∈ (0 , 1) , candidate set 
+
+{Cm}Mm=1 
+
+Output: Final privately fine-tuned model parameters θ∗
+
+// Stage 1: The search stage  
+
+> 1
+
+εsearch ← αε, δsearch ← αδ  
+
+> 2
+
+ubest ← −∞ , C∗ ← C1 
+
+> 3
+
+σsearch ←
+
+MomentAccount (εsearch , δ search , b 
+
+> |D|
+
+, T 1M ) 
+
+> 4
+
+for m = 1 , . . . , M do  
+
+> 5
+
+θm ← M (D, θ init , K, b, T 1, C m, σ search )
+
+// Model evaluation on the test set  
+
+> 6
+
+um ← Evaluate( θm) 
+
+> 7
+
+if um > u best then  
+
+> 8
+
+ubest ← um, C∗ ← Cm 
+
+> 9
+
+end  
+
+> 10
+
+end 
+
+// Stage 2: The release stage  
+
+> 11
+
+εrelease ← (1 − α)ε, δrelease ← (1 − α)δ 
+
+> 12
+
+σrelease ←
+
+MomentAccount (εrelease , δ release , b/ |D|, T 2) 
+
+> 13
+
+θ∗ ← M (D, θ init , K, b, T 2, C ∗, σ release ) 
+
+> 14
+
+return θ∗
+
+In Section 7, we further discuss baseline (vi), which replaces the candidate set {Cm}Mm=1 in the above algorithm with a set of quantiles {qm}Mm=1 . One may then derive a similar method that first constructs Dest as in Algorithm 1 and then uses private quantile estimation to obtain a data-dependent candidate set {Cm}Mm=1 . This enables a more “data-aware” approach and can be viewed as an improved version of [43], which considers only the median, i.e., the 
+
+50% quantile. However, this approach incurs the additional cost of sequentially composing all private quantile estima-tion procedures. (a) RoBERTa-Large, SST-2 (b) RoBERTa-Large, SST-5 (c) RoBERTa-Large, SNLI     
+
+> (d) RoBERTa-Large, MNLI (e) RoBERTa-Large, RTE (f) RoBERTa-Large, TREC
+> (g) OPT-350M, SST-2 (h) OPT-350M, SST-5 (i) OPT-350M, SQuAD
+> Figure 3. Additional empirical results supporting the monotonicity conditions.
+
+## Appendix G. Proofs of Lemmas, Theorems, and Corollaries 
+
+Here, we present the proofs of the new lemmas, theo-rems, and corollaries introduced in this work. 
+
+G.1. Proof of Lemma 3 
+
+Proof. From (4), it suffices to minimize 
+
+EF (C) = 1
+
+b
+
+X
+
+> x∈B
+
+max(0 , ∥gx∥2 − C) + σC √K
+
+!
+
+.
+
+Away from the sample norms, differentiating with respect to C gives 
+
+∂∂C EF (C) = − 1
+
+b
+
+X
+
+> x∈B
+
+I(∥gx∥2 > C ) + σ√Kb .
+
+Therefore, a positive differentiable minimizer C∗F satisfies 
+
+X
+
+> x∈B
+
+I(∥gx∥2 > C ∗F ) = σ√K. 
+
+Equivalently, the fraction of samples whose norm is at most 
+
+C∗F is 1 − σ√Kb . Hence, 
+
+C∗F = Quantile 
+
+{∥ gx∥2}x∈B ,
+
+"
+
+1 − σ√Kb
+
+#
+
+> [0 ,1]
+
+ .
+
+Remark. It is straightforward to see that when σ√K is not an integer, the derivative cannot be zero. Nevertheless, the target error is minimized by selecting the smallest positive threshold such that at least the target fraction of sample norms lie at or below it. Thus, the quantile rule still applies. Furthermore, we exclude C = 0 , as it would eliminate the gradient signal entirely. 
+
+G.2. Proof of Lemma 4 
+
+Proof. From (7), since r > 0, it suffices to minimize 
+
+ER(C)
+
+r = 1
+
+b
+
+X
+
+> x∈B
+
+max(0 , ∥gx∥2 − C) + λr C. 
+
+This has the same form as the upper-bound objective, with 
+
+λ replaced by λ/r . Hence, by Lemma 3, 
+
+C∗R = Quantile {∥ gx∥2}x∈B ,
+
+
+
+1 − λr
+
+
+
+> [0 ,1]
+
+!
+
+. (13) Since 0 < r ≤ 1, the induced quantile level is no larger than [1 − λ][0 ,1] , so C∗R ≤ C∗F . Note that the remark on the non-integer case in Appendix G.1 also applies here. 
+
+G.3. Proof of Theorem 7 
+
+Proof. Although the following proofs are somewhat tech-nical, we first provide the intuition behind them. Since C∗R ≤ C∗F follows directly for r ∈ (0 , 1] , we focus on proving the first inequality, i.e., C∗G ≤ C∗R. Under the extended definition of self-consistency, the selected ladder may propose a quantile in the next ladder, so we first locate the corresponding threshold C∗R explicitly. We then show that any improvement to the right of C∗R is bounded by a ladderization error that vanishes as the number of ladders in-creases. Therefore, there exists a threshold C∗G ≤ C∗R whose objective value is optimal up to the vanishing ladderization error, showing the desired ordering. 
+
+Step 1: locate C∗R. Let Iℓ be the ladder selected for calibration, and let Ij be the ladder containing C∗R.1) If ℓ < L , we show that C∗R ≥ C(ℓ−1) δq and j ≤ ℓ + 1 .2) If ℓ = L, we show that C∗R ≥ C(L−1) δq and j ≤ L.
+
+First, suppose the calibrated ladder has index ℓ < L .
+
+By Definition 6, ρℓ(1 − qmid  
+
+> ℓ
+
+) > λ . Dividing by ρℓ > 0
+
+and rearranging gives qmid  
+
+> ℓ
+
+< 1 − λ/ρ ℓ = qprop  
+
+> ℓ
+
+. The same argument applies to ladder ℓ + 1 . Here the definition gives 
+
+ρℓ+1 (1 − qmid 
+
+> ℓ+1
+
+) ≤ λ, so 1 − λ/ρ ℓ+1 ≤ qmid 
+
+> ℓ+1
+
+. Combining the two midpoint bounds with the coefficient monotonicity condition ρℓ ≤ ρℓ+1 from (11) gives 
+
+qmid  
+
+> ℓ
+
+< q prop  
+
+> ℓ
+
+= 1 − λρℓ
+
+≤ 1 − λρℓ+1 
+
+≤ qmid 
+
+> ℓ+1
+
+.
+
+(14) The two midpoints in (14) lie between the lower edge (ℓ −
+
+1) δq of ladder ℓ and the upper edge (ℓ+1) δq of ladder ℓ+1 .The proposed quantile thus lies between these edges as well. Since the clipping threshold is nondecreasing in q, we have 
+
+C(ℓ−1) δq ≤ C∗R ≤ C(ℓ+1) δq . Because the right-hand side 
+
+C(ℓ+1) δq is the upper boundary of ladder ℓ + 1 , the ladder containing C∗R has index j ≤ ℓ + 1 . This shows the results in case (1). 
+
+Second, suppose the calibrated ladder has index ℓ = L.
+
+Applying the same midpoint calculation to ladder L gives 
+
+qprop  
+
+> L
+
+> q mid  
+
+> L
+
+> (L − 1) δq , hence C∗R ≥ C(L−1) δq . Since L
+
+is the last ladder, j ≤ L. This shows the results in case (2). In either case, we have proved that C∗R ≥ C(ℓ−1) δq .Since C(ℓ−1) δq is the lower boundary of Iℓ, every earlier ladder ends at or below C∗R. Intuitively, this result suggests that calibration keeps the proposed quantile within the se-lected ladder or the next one. 
+
+Step 2: compare larger thresholds. We now show that selecting a clipping threshold larger than C∗R cannot further reduce the error objective, up to a ladderization error. Consider any C > C ∗R. If C lies in ladder Ik, Step 1 gives k ≥ ℓ, so ρk ≥ ρℓ by (11). The ladderized objective 
+
+Eladder  
+
+> G
+
+(C) and the proxy ER(C) share the noise term λC ,while their bias terms are ρkF(C) and ρℓF(C), respectively. Since F(C) ≥ 0, the ladderized objective is no smaller than the proxy. Above C1, no clipping occurs, so F(C) = 0 and the objectives coincide. Finally, the proxy is minimized at 
+
+C∗R, so 
+
+Eladder  
+
+> G
+
+(C) ≥ E R(C) ≥ E R(C∗R)= Eladder  
+
+> G
+
+(C∗R) + ( ρℓ − ρj )F(C∗R). (15) As shown in the first step, j ≤ ℓ + 1 . If j ≤ ℓ, then ρj ≤ ρℓ
+
+by monotonicity, and (15) shows that no larger threshold improves the objective. It therefore remains to bound the possible improvement when j = ℓ + 1 , which is at most 
+
+(ρℓ+1 − ρℓ)F(C∗R).
+
+Step 3: bound the ladderization error. When j = ℓ + 1 ,we have qprop  
+
+> ℓ
+
+> ℓδ q , so the proposed quantile is within half a ladder width of the next midpoint. The midpoint condition and λ = ρℓ(1 − qprop  
+
+> ℓ
+
+) give 
+
+(ρℓ+1 − ρℓ)(1 − qprop  
+
+> ℓ
+
+) ≤ ρℓ+1 (qmid  
+
+> ℓ+1
+
+− qprop  
+
+> ℓ
+
+)
+
+≤ δq /2. (16) Furthermore, at most a fraction 1 − qprop  
+
+> ℓ
+
+of sample norms exceed C∗R, each by at most C1. Hence, F(C∗R) ≤ C1(1 −
+
+qprop  
+
+> ℓ
+
+), and the possible improvement in the objective is bounded by C1δq /2 = C1/(2 L). Clearly, this error can be made arbitrarily small by increasing L.More formally, let C∗G minimize the objective over 
+
+[0 , C ∗R]. The preceding bound suggests 
+
+Eladder  
+
+> G
+
+(C∗G ) ≤ min  
+
+> C≥0
+
+Eladder  
+
+> G
+
+(C) + C1
+
+2L . (17) Here, the possible gap arises precisely from the case dis-cussed in the intuition at the beginning of this proof, where the proposed threshold falls in the next ladder. This gap vanishes as L increases. Additionally, if qprop  
+
+> ℓ
+
+∈ Qℓ, then 
+
+C∗G is a global minimizer, as follows from (15). 
+
+G.4. Proof of Corollary 8 
+
+Proof. The conditions in Definition 6 equivalently give 
+
+ℓ = min 
+
+j ∈ { 1, . . . , L } :
+
+ρj (1 − qmid  
+
+> j
+
+) ≤ λ ∪ { L + 1 }
+
+
+
+− 1.
+
+Every index j satisfying ρj (1 − qmid  
+
+> j
+
+) ≤ λ1 also satisfies the same inequality with λ2. Including the common element 
+
+L + 1 , the minimum for λ2 is no larger. Subtract one, then use coefficient monotonicity. 
+
+## Appendix H. Additional DP Background 
+
+DP satisfies sequential composition as follows: 
+
+Lemma 9 (Sequential Composition of Standard DP [9]) .
+
+Let {M 1, . . . , Mk} be a series of (εi, δ i)-DP mechanisms. Then M[k], defined as 
+
+M[k](D) := ( M1(D), M2(D), . . . , Mk(D)) ,
+
+satisfies (ε′, δ ′)-DP, where ε′ = Pki=1 εi and δ′ = Pki=1 δi.
+
+For model training, where the Gaussian mechanism is applied iteratively to Poisson-sampled subsets of the data, the Moments Accountant can provide a much tighter com-position guarantee than sequential composition. Theorem 10 (Composed Subsampled Gaussian Mechanism via the Moments Accountant [11], [27]) . There exist con-stants c1 and c2 such that, given the marginal sampling probability p = b/n and the number of steps T , for any 
+
+ε < c 1p2T , the composition of the subsampled Gaussian mechanism over T steps satisfies (ε, δ )-DP for any δ > 0 if 
+
+σ ≥ c2
+
+bpT log(1 /δ )
+
+nε .
+
+This composition guarantee shows that the noise multi-plier in the Gaussian mechanism scales smoothly with the number of training steps. It was first introduced in the pio-neering work on DPSGD [11] under Poisson sampling. Later work adopted R´ enyi differential privacy (RDP) [27], [63], a widely used privacy model for iterative algorithms based on R´ enyi divergence , to provide a more general form of privacy accounting for subsampled mechanisms beyond the Gaussian mechanism and for sampling without replacement, with a similar form. We do not cover those extensions in this study. 
+
+Remark: Throughout this work, we use sequential compo-sition between the C-selection stage and the final DPZO fine-tuning stage, while consistently applying the standard moments accountant across fine-tuning iterations to achieve a tight privacy accounting bound. 
+
+H.1. Private Quantile Estimation 
+
+A widely used (ε, 0) -DP mechanism is the exponential mechanism [23], which selects an output from a finite do-main by sampling according to a data-dependent probabil-ity distribution. Let Y be a discrete output range and let 
+
+ϕ : D × Y → R be a score function with sensitivity 
+
+∆( ϕ) := max  
+
+> D∼D′
+
+max  
+
+> y∈Y
+
+∥ϕ(D, y ) − ϕ(D′, y )∥1 .
+
+The exponential mechanism outputs y ∈ Y with probability proportional to exp 
+
+ ε·ϕ(D,y )2∆( ϕ)
+
+
+
+. Intuitively, the exponential mechanism privatizes the output using a problem-tailored randomized response rather than noise injection, and thus enjoys the following strong utility guarantees. 
+
+Lemma 11 (Utility of the exponential mechanism [23]) . For any dataset D, any ε > 0, and any failure probability β ∈
+
+(0 , 1) , let ˆy ∈ arg max y∈Y ϕ(D, y ). Then, with probability at least 1 − β, the exponential mechanism outputs some 
+
+y ∈ Y satisfying 
+
+ϕ(D, y ) ≥ ϕ(D, ˆy) − 2∆( ϕ)
+
+ε ln 
+
+ |Y| 
+
+β
+
+
+
+.
+
+It has been shown that the exponential mechanism is particularly effective for selecting the τ -rank quantile under DP [26], while also enjoying the utility guarantee in Lemma 11. Informally, [26] achieves a rank error of 
+
+O(1 /ε · log( |Y| /β )) , where β denotes the failure probability of the error bound and is typically set to 10% . We denote this mechanism by Quantile (D, Y, ε, τ ). The full procedure is given in Algorithm 3. 
+
+Algorithm 3: FINITE DOMAIN QUANTILE [26] 
+
+Input: D, Y, ε, q, β = 10% 
+
+Output: ˜y ∈ Y  
+
+> 1
+
+τ = q · | D| 
+
+> 2
+
+τ ′ =min 
+
+n
+
+max 
+
+n
+
+τ, 2 
+
+> ε
+
+log 
+
+ |Y| 
+
+> β
+
+o 
+
+, |D| − 2 
+
+> ε
+
+log 
+
+ |Y| 
+
+> β
+
+o  
+
+> 3
+
+foreach y ∈ Y do  
+
+> 4
+
+w(y) ← exp 
+
+
+
+− ε|τ ′−rank( y)|
+
+> 2
+
+
+
+// calculate weights  
+
+> 5
+
+end  
+
+> 6
+
+p(y) ← w(y)P  
+
+> y′∈Y w(y′)
+
+, ∀y ∈ Y // normalize  
+
+> 7
+
+Sample ˜y ∼ p(·) 
+
+> 8
+
+return ˜y

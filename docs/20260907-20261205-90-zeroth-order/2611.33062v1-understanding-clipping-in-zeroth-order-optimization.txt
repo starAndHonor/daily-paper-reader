@@ -1,0 +1,1618 @@
+UNDERSTANDING CLIPPING IN
+ZEROTH-ORDER OPTIMIZATION
+Saket Gollapudi1
+Elisa Bertino2
+Sewoong Oh1
+1University of Washington, Seattle
+2Purdue University
+ABSTRACT
+Zeroth-order optimization has emerged as a resource-efficient alternative to
+Stochastic Gradient Descent (SGD) when fine-tuning LLMs, thanks to the inher-
+ent low dimensionality of the loss landscape. It relies on a two-point estimate of
+the gradient that only accesses the function value and not the gradient, bypass-
+ing the resource-heavy backpropagation. Recently, it was accidentally discovered
+that per-sample clipping can improve the performance of the trained model, while
+running a differentially private version of zeroth-order optimization (Zhang et al.,
+2024a) with a very large privacy parameter ϵ (corresponding to very little pri-
+vacy). In this paper, we systematically investigate this phenomenon and demon-
+strate that (i) the optimal choice of learning rate η is inversely proportional to the
+clipping threshold c, satisfying ηc = constant; (ii) clipping drives the zeroth-order
+optimization to a different solution with higher test accuracy; and (iii) this phe-
+nomenon is only observed with per-sample clipped zeroth-order optimization and
+not other zeroth-order alternatives that also provide robust estimates of the gra-
+dient. Further analyses with artificially injected label noise reveals that clipping
+leads to more robust predictions, which stems from the implicit down weighting
+of hard-to-fit training examples. Our code is available here 1
+1
+INTRODUCTION
+Zeroth-Order (ZO) optimization methods allow one to minimize an objective function without ac-
+cess to its gradients. This is necessary (i) when the learner has access to the function evaluation
+only, as in finding adversarial examples for a black-box model with API access (Chen et al., 2017;
+Tu et al., 2019; Liu et al., 2020), or (ii) when computing the gradient is prohibitively expensive, as in
+back-propagation on a model with tens of billions of parameters (Malladi et al., 2023; Zhang et al.,
+2024a). Compared to First-Order (FO) methods that use gradient information to iteratively update
+the model, a major bottleneck in adopting ZO optimization in practice is the dimension-dependent
+convergence rate. ZO methods typically search over all dimensions, wasting a lot of iterations on
+unnecessary directions with small improvements, resulting in a factor of d slower convergence com-
+pared to FO counterparts for d-dimensional optimization problems (Duchi et al., 2015).
+The first practical breakthrough, therefore, of ZO methods came in a relatively lower dimensional
+problem of adversarial attacks, where the optimization is over the input pixels of, say, the Inception-
+v3 network (Szegedy et al., 2016): d = 299 × 299 × 3 = 268, 203 (Chen et al., 2017). Empirically,
+ZO methods proved to be successful in finding adversarial examples for a black-box model where we
+only have API access to the function output (Ye et al., 2018). The next breakthrough in applying ZO
+methods came in LLM fine-tuning (Malladi et al., 2023; Zhang et al., 2024a). Malladi et al. (2023)
+theoretically showed that the convergence of ZO methods only scales as the effective rank of the
+Hessian matrix instead of the number of parameters to be optimized. Empirical evidence suggests
+that in LLM fine-tuning, the effective rank is significantly smaller than the number of parameters.
+Since ZO methods do not require back-propagation, which is memory heavy, this makes ZO fine-
+tuning a memory-efficient alternative for LLM fine-tuning.
+Problem formulation.
+Consider fine-tuning model weights w
+∈
+Rd given n samples,
+minw∈Rd(1/n) Pn
+i=1 fi(w), where fi is the loss on the i-th fine-tuning example. Given access
+saket312@cs.washington.edu, bertino@purdue.edu, sewoong@cs.washington.edu
+1https://github.com/SewoongLab/ClipZero.
+1
+arXiv:2611.33062v1  [cs.LG]  24 Nov 2026
+
+
+to a FO oracle, Stochastic Gradient Descent (SGD) updates the model as per mini-batch gradient
+g(wt) = (1/|Bt|) P
+i∈Bt ∇fi(wt) with learning rate η: wt+1 ←wt −η g(wt). Zeroth-Order SGD
+(ZO-SGD) only accesses the ZO oracle that can only evaluate the function value, and commonly
+uses a two-point estimate of the mini-batch gradient:
+gλ(wt) =
+1
+|Bt|
+X
+i∈Bt
+fi(wt + λut) −fi(wt −λut)
+2λ
+ut ,
+(1)
+where λ > 0 is the smoothing parameter and ut ∈Rd is a random vector with i.i.d. standard Gaus-
+sian entries. This approach can also be applied to SVRG and momentum methods (Liu et al., 2018;
+Chen et al., 2019). While empirically measuring the performance of ZO-SGD under differential
+privacy, (Zhang et al., 2024a) first reported that adding per-sample clipping to ZO-SGD, which we
+call clipped ZO-SGD, can improve performance of LLM fine-tuning. The clipped estimate is:
+gλ,c(wt) =
+1
+|Bt|
+X
+i∈Bt
+Clipc
+fi(wt + λut) −fi(wt −λut)
+2λ
+
+ut ,
+(2)
+where Clipc : R →R is defined as Clipc(a) = a if |a| ≤c and Clipc(a) = sign(a) · c otherwise.
+Contributions. We systematically investigate the gain of clipping in ZO-SGD in four fine-tuning
+tasks of SNLI (Bowman et al., 2015), MNLI (Williams et al., 2018), SST-2 (Socher et al., 2013),
+and Trec (Li & Roth, 2002) on two pretrained base models of RoBERTa (Liu et al., 2019) and OPT
+(Zhang et al., 2022a).
+In all these settings, we identify a clipping trade-off: optimal choice of the learning rate inversely
+scales with the clipping threshold c (Section 3.1) for a wide range of c that we refer to as the clipping-
+dominated regime. More importantly, we demonstrate that the models trained in this regime of clip-
+ping converge to a different solution compared to those trained with no clipping (Section 3.2). This
+new type of solution achieves higher accuracy but suffers from higher loss in both train and test data,
+indicating that clipping introduces implicit bias for higher accuracy predictions (Section 3.3). We
+show that this is unique to per-sample clipping, and other robust estimates of the gradient estimate,
+including batch clipping and Winsorized mean, do not exhibit this phenomenon (Section 3.4). We
+also show that this trade-off phenomenon is unique to zeroth-order optimization (Section 3.5).
+To investigate the origin of higher accuracy, we analyze the calibration of resulting predictions and
+demonstrate that clipping leads to overconfident and miscalibrated predictions (Section 4.1). Further
+analysis with artificially injected label noise reveals that clipping effectively down weights samples
+that are harder to fit. This in turn makes the model robust to training examples that are mislabeled
+or ambiguous, leading to higher accuracy (Section 4.2). This hypothesis is further supported by
+our results showing that clipped ZO-SGD performs similarly with data pruned ZO-SGD, where we
+select a subset of data with smallest loss to retrain a model from scratch with unclipped ZO-SGD
+(Section 4.3).
+2
+PRELIMINARY
+The two-point estimate in Eq. (1) converges to an unbiased estimate of the gradient as λ →0,
+i.e., limλ→0 Eut[gλ(wt)] = (1/|Bt|) P
+i∈Bt ∇fi(wt) (Duchi et al., 2015). This acts as a surrogate
+for the mini-batch gradient and justifies the use of ZO methods. With per-sample clipping, the gra-
+dient estimate is no longer unbiased, and the clipped ZO-SGD is optimizing for a different objective
+function. It is challenging to interpret what that objective function is, but one can reason about the
+gradient estimate as a weighted average of the individual gradients, with the weight depending only
+on the gradient norm, ∥∇fi(w)∥, of the individual gradient. A proof is in Appendix C.
+Proposition 2.1. For the per-sample clipped gradient estimate defined in Eq. (2),
+lim
+λ→0 Eu
+
+gλ,c(w)
+
+=
+1
+|Bt|
+X
+i∈Bt
+hc(∥∇fi(w)∥) ∇fi(w) ,
+(3)
+where hc(∥∇fi(w)∥) = 2Φ(c/∥∇fi(w)∥) −1, and Φ(·) is the standard normal CDF.
+When the clipping threshold c is large enough such that no clipping happens, then this recov-
+ers the (asymptotically) unbiased gradient estimate of Eq. (1). We refer to this as an unclipped
+2
+
+
+regime. When c is small enough that clipping always happens, the weight function converges to
+p
+2/π(c/∥∇fi(w)∥) and the gradient estimate simplifies to a voting algorithm where each sample
+contributes equally regardless of its gradient magnitude. The resulting model update in this case is
+Eut
+
+wt+1|wt
+
+←wt +
+r
+2
+π c η
+1
+|Bt|
+X
+i∈Bt
+∇fi(wt)
+∥∇fi(wt)∥.
+(4)
+We refer to this as a clipping-dominated regime. The clipped ZO-SGD can be interpreted as a
+smooth interpolation between these two extremes. We investigate which regime dominates for real
+data, depending on the choice of the clipping threshold c, and what the consequences are for the
+fine-tuned LLMs.
+3
+THE TRADE-OFF BETWEEN CLIPPING THRESHOLD AND LEARNING RATE
+In the clipping-dominated regime, Eq. (4) suggests that the clipping threshold c and the learning
+rate η can be seamlessly exchanged as long as we keep cη fixed. To test this idea, we perform a
+geometric grid search over (c, η) and track the resulting model performance. We demonstrate that
+(i) clipped ZO-SGD typically operates as if it is either in the clipping-dominated regime or the
+unclipped regime; (ii) the model converges to different solutions depending on the regime; (iii) in
+the clipping-dominated regime, the model suffers higher loss but achieves better accuracy (both test
+and train); (iv) this phenomenon is unique to per-sample clipping; and (v) also unique to ZO-SGD.
+A survey of related work is provided in App. A and a detailed experimental set-up in App. D.
+3.1
+THE clipping trade-off AT η c = CONSTANT
+To understand how the optimal learning rate η scales with the clipping threshold c, we sweep through
+a range of parameters and measure the test accuracy averaged over four fine-tuned models trained on
+four separate tasks (Figure 1, left). We make two important observations: (i) the optimal learning
+rate η∗(c) for each clipping threshold c lies on the line satisfying ηc = 0.0005 highlighted by orange
+outline in the diagonal except for c = ∞; and (ii) the best average test accuracy of 0.8640 is achieved
+with clipping, specifically with c = 5. This phenomenon, which we call the clipping trade-off, is
+quite robust. The same behavior is demonstrated on each individual fine-tuning task (Figures 13-20
+in the appendix) and across two model families (OPT family in Figure 21 in the appendix) in LM
+fine-tuning.
+One explanation of this inverse relation might be that the clipping in Eq. (2) is effectively scaling
+down the gradient estimate gλ in Eq. (1) and the learning rates need to compensate for that in order
+to reach the similar optimal point. This would mean that models trained with the same effective
+speed of η c = 5 × 10−4 should be similar. In Figure 1 (middle), we track the Euclidean distance
+from the initial pre-trained checkpoint: ∥wt −w0∥. This reveals two distinct paths, possibly towards
+two distinct basins, indicating that clipping is not just rescaling the gradient estimates but rather
+driving the model towards potentially a better minima, one that can only be reached with clipping.
+This dichotomy suggests that when c ≤100, the dynamics of clipped ZO-SGD is driven by the
+clipping-dominated regime, and when c > 100, it is driven by the unclipped regime. In the clipping-
+dominated regime, significantly more samples are clipped as shown in Figure 1 (right), and hence
+the optimal learning rate is inversely proportional to the clipping threshold c as suggested by Eq. (4).
+This phenomenon of convergence to two distinct solutions is also consistent with the fact that the
+dynamics of Eq. (4) in the clipping-dominated regime is distinct from the gradient descent (ZO or
+FO), due to each sample being weighted differently. We provide detailed analyses of the two types
+of solutions in Section 3.2 and the statistics of clipped gradients in Appendix G.2.
+3.2
+TWO TYPES OF SOLUTIONS ALONG THE CLIPPING TRADE-OFF LINE
+Previous experiments suggest that hyperparameter choices along the clipping trade-off line (i.e.,
+ηc = 5 × 10−4) converge to two different types of solutions depending on whether clipping is
+significant enough (c ≤100). To visualize the geometry of these solutions, similar to (Li et al., 2018;
+Garipov et al., 2018), we project the high-dimensional train loss and train accuracy landscapes onto
+3
+
+
+test accuracy
+clipping threshold c
+learning rate η
+fine-tuning iterations t
+distance ∥wt −w0∥
+avg. # of clipped gradients
+Figure 1: (left) Sweeping through the learning rate η and the clipping threshold c, we observe that
+the optimal learning rate for each clipping threshold lies on the curve η × c = 5 × 10−4. Each cell
+shows the test accuracy averaged over four models fine-tuned from RoBERTa (Liu et al., 2019) on
+SNLI (Bowman et al., 2015), MNLI (Williams et al., 2018), SST-2 (Socher et al., 2013) and Trec
+(Li & Roth, 2002), respectively. c = ∞is the no clipping baseline. (middle) For those orange
+cells, tracking how fast SNLI fine-tuned weights wt move away from the pre-trained checkpoint of
+RoBERTa w0, we observe two distinct behaviors depending on the clipping threshold: c ≤100 and
+c ≥500. (right) For the same orange cells, the average number of clipped examples per iteration
+(batch size = 64) exhibits similar two distinct regimes. Note that the clip count in Figure 1 (right) is
+averaged over all 10,000 steps. As shown in Appendix F.2 (Figure 24, left), during the first ∼4,000
+steps the vast majority of gradients exceed c and are clipped, driving the sharp separation in weight
+trajectories. As the model adapts, fewer gradients exceed the threshold, pulling the 10,000-step
+average down even when c is reduced to 0.1 (Figures 22–24).
+x
+y
+x
+y
+Figure 2: Pretrained RoBERTa fine-tuned on SNLI. (left) Train loss landscape projected down to
+(x, y)-plane evaluated at w2 + (w1 −w2)x + (w3 −w2)y for three model checkpoints w1, w2, w3.
+(right) Train Accuracy landscape projected down to (x, y)-plane evaluated at w2 + (w1 −w2)x +
+(w3 −w2)y for three model checkpoints w1, w2, w3. This suggests that per-sample clipping intro-
+duces an implicit bias towards higher accuracy solutions.
+the 2D plane spanned by three model checkpoints along this clipping trade-off line: w1 (η = 5e−5,
+c = 10), w2 (η = 1e−5, c = 50), and w3 (η = 1e−6, c = ∞).
+We plot the training surface in Figure 2 to directly inspect the objective landscape accessed by
+the optimizer. The train loss landscape (Figure 2, left) clearly shows that unclipped ZO-SGD, w3,
+converged close to a local minima of the train loss, whereas clipped ZO-SGD, w1 and w2, converged
+to solutions with higher train loss. On the other hand, the train accuracy landscape (Figure 2, right)
+illustrates that w1 and w2 converged to a solution with higher train accuracy compared to w3. This
+suggests that per-sample clipping introduces an implicit bias in the training that favors higher train
+accuracy at the cost of higher train loss. These checkpoints generalize well and the same trend holds
+for test loss and test accuracy, illustrated in Figure 25 in the appendix.
+Another way to measure how two model weights are related is to visualize the ensemble model
+performances (Ainsworth et al., 2023; Nasery et al., 2025; Wortsman et al., 2022). Averaging the
+logit output of two models and using the softmax to predict, known as an ensemble model, has
+been observed to give better performance than the two original models when the two model weights
+4
+
+
+α
+test accuracy
+α
+α
+test loss
+Figure 3: For models w1, w2, and w3 from Figure 2, ensemble model of SoftMax((1−α) h(x; w2)+
+α h(x; w3)), where h is the logit output, achieves better SNLI test accuracy than the two original
+models (left) but two clipped models, w2 and w1, lack diversity and do not show ensemble gain
+(middle). Two clipped models can still get ensemble gain, if they use two different random seeds
+(right).
+are distinct, typically due to different random seeds or different pre-trained base models. Figure 3
+(middle) demonstrates how the ensemble of two clipped models w1 and w2 provides no gain as
+expected, since we use the same random seeds and initialization of RoBERTa; they only differ in the
+hyper parameter (c, η). On the other hand, the ensemble of a clipped model w1 and an unclipped
+model w3 enjoys the ensemble performance gain in both test loss and accuracy (Figure 3, left).
+This suggests that ensemble model is exploiting the diversity between the two models found in the
+clipping-dominated and unclipped regimes. Figure 3 (right) shows as a sanity check that such a
+diversity can also be exploited by training two clipped models with different random seeds.
+Together, these observations rule out the alternative explanation that c ≤100 and c ≥500 merely
+reflect different optimization speeds along the same trajectory. First, if unclipped ZO-SGD (w3)
+were simply progressing more slowly toward the same minimum as clipped ZO-SGD (w1, w2), w3
+would exhibit a higher training loss than w1 and w2; instead, w3 converges to a strictly lower train-
+ing and test loss (0.45 vs. 0.70 at c = 10, Figure 4 and Figure 13 right) while achieving lower
+test accuracy. Second, varying (η, c) from w1 to w2 yields zero ensemble gain (Figure 3, middle),
+whereas ensembling clipped and unclipped checkpoints w2 and w3 improves both test accuracy
+and test loss (Figure 3, left). This empirical separation matches Proposition 2.1: at any station-
+ary point w∗of the unclipped objective satisfying Pn
+i=1 ∇fi(w∗) = 0, the expected clipped up-
+date 1
+n
+Pn
+i=1 hc(∥∇fi(w∗)∥)∇fi(w∗) remains non-zero whenever per-sample gradient norms vary
+across examples, driving clipped ZO-SGD to a distinct stationary point.
+3.3
+IMPLICIT BIAS TOWARDS HIGHER ACCURACY
+We first ask if clipped ZO-SGD is implicitly regularized and the resulting prediction generalizes
+better than unclipped ZO-SGD. Comparing the accuracy and loss between train data and test data
+(Figure 1 left and Figure 4), all the models in the orange trade-off line generalize well; there is
+no difference in generalization between the two regimes. Next, we ask if clipped ZO-SGD has
+implicit bias towards certain types of solutions. The prominent distinction for the models trained
+in the clipping-dominated regime (c ≤100) is that their train and test accuracy and loss are both
+higher than the unclipped counterparts (c ≥500). Comparing the train loss on the orange cells in
+the c ≤100 regime, more clipping leads to more bias, resulting in significantly larger train loss
+for c = 5 compared to c = 100. However, despite achieving significantly different train losses,
+all those models trained with clipping achieve similar train and test accuracy that is significantly
+better than the models trained without clipping. The gain of clipping is quite robust to the choice of
+hyperparameters, as long as we are on the clipping trade-off line, i.e. ηc = constant. We provide
+the training loss and accuracy over the training iterations in Figures 13-20 in the appendix for each
+task: SNLI, MNLI, SST-2, and Trec.
+5
+
+
+clipping threshold c
+train accuracy
+learning rate η
+clipping threshold c
+train loss
+clipping threshold c
+test loss
+Figure 4: The same setting as Figure 1 but showing the average train accuracy, train loss, and test
+loss. Both clipped and unclipped ZO-SGD generalizes well, but the clipped ZO-SGD has an implicit
+bias towards higher accuracy (and higher loss) models.
+3.4
+CONNECTIONS TO ROBUST GRADIENT ESTIMATION
+One natural conjecture on why the clipped method converges to a solution with higher accuracy
+is that it provides a robust estimate of the gradient, in which case other robust gradient estimators
+might achieve a similar gain. We test this hypothesis on the following two robust estimators.
+ZO optimization with batch-clipping applies clipping to the average gradient:
+gλ,¯c(wt) = Clip¯c
+ 1
+|Bt|
+X
+i∈Bt
+fi(wt + λut) −fi(wt −λut)
+2λ
+
+ut .
+(5)
+When applied to the standard first-order SGD, batch-clipping has been empirically shown to achieve
+better generalization by converging to a wider and flatter basin for FashionMNIST, SVHN, and CI-
+FAR10, when the noise in the gradient is heavy-tailed (Wang et al., 2022; Wang & Rhee, 2025).
+Their theoretical analysis shows that batch-clipping makes SGD with heavy-tailed noise exponen-
+tially slower to escape wider basins. Further, (Zhang et al., 2020) showed that this batch-clipped
+SGD can achieve faster convergence under (L0, L1)- smoothness, where smoothness is proportional
+to the gradient norm: ∥∇2L(w)∥≤L0 + L1∥∇L(w)∥. It was further empirically demonstrated
+that the training loss of LSTM on Penn Treebank and ResNet20 on CIFAR 10 exhibit (L0, L1)-
+smoothness. In our case of ZO optimization, however, Figure 5 (middle) shows that batch-clipping
+cannot drive the optimization to the better solution, and hence cannot achieve SNLI test accuracy
+above 82%.
+per-sample clipping
+clipping threshold c
+learning rate η
+batch clipping
+clipping threshold c
+Winsorized mean
+tail t
+Figure 5: SNLI test accuracy (mean ± standard error across 5 random seeds) for per-sample clipped
+ZO-SGD (left), batch clipping gλ,¯c in Eq. (5) (middle), and Winsorized mean gλ,k in Eq. (6) (right).
+The ηc = 5 × 10−4 clipping trade-off and test accuracy gains (82.62%–82.96% along c ∈[5, 100]
+vs. 80.92% ± 0.37% unclipped) occur exclusively under per-sample clipping; neither batch clipping
+(peaking at 81.08%±0.24%) nor Winsorized mean (peaking at 81.10%±0.49%) exhibits an inverse
+scaling relationship with η or comparable test accuracy gains.
+Winsorized mean is a 1D robust mean estimator which adaptively clips the data according to k-th
+order statistics (see Appendix B for details). We apply this to zeroth-order optimization:
+gλ,k(wt) =
+1
+|Bt|
+X
+i∈Bt
+Clip[Lt,Ut]
+fi(wt + λut) −fi(wt −λut)
+2λ
+
+ut ,
+(6)
+6
+
+
+where Lt and Ut are the (k + 1)-th and (|Bt| −k)-th order statistics of the mini-batch scalar fi-
+nite differences, and Clip[Lt,Ut](a) = max(Lt, min(a, Ut)). Similar to clipping outside the mean,
+Figure 5 (right) shows that Winsorized mean cannot achieve the test accuracy of clipped ZO-SGD.
+3.5
+CONNECTIONS TO FIRST-ORDER CLIPPING METHODS
+To isolate what is specific to zeroth-order (ZO) per-sample clipping versus standard first-order
+(FO) gradient clipping, we evaluate first-order SGD on SNLI under two distinct clipping regimes:
+FO per-sample clipping (clipping each individual gradient norm ∥∇fi(wt)∥to threshold c
+prior to aggregation) and FO batch clipping (clipping the averaged mini-batch gradient norm
+∥(1/|Bt|) P
+i∈Bt ∇fi(wt)∥to c).
+ZO per-sample clipping
+clipping threshold c
+learning rate η
+FO per-sample clipping
+clipping threshold c
+FO batch clipping
+clipping threshold c
+Figure 6: SNLI test accuracy (single seed) across learning rates η and clipping thresholds c for
+(left) Zeroth-Order per-sample clipping, (middle) First-Order per-sample clipping, and (right) First-
+Order batch clipping. Unlike FO methods, which exhibit a wide band of high test accuracy (86%–
+88%) across multiple orders of magnitude of η and c, ZO per-sample clipping concentrates peak
+performance along a strict diagonal ridge (ηc = 5 × 10−4) and yields a much larger relative gain
+over its unclipped baseline (c = ∞).
+Comparing the three regimes in Figure 6 shows that the clipping trade-off is specific to per-
+sample clipped ZO-SGD. In both FO per-sample clipping (middle) and FO batch clipping (right),
+a wide range of (η, c) pairs achieves high test accuracy (86.0%–88.6%) without following a strict
+ηc = constant line; for example, at c = 100, FO per-sample clipping stays above 85.0% test accu-
+racy across η ∈[5 × 10−6, 10−3], and at η = 10−5, varying c ∈[50, ∞] changes test accuracy very
+little (86.3%–87.5%). In contrast, ZO per-sample clipping (left) only achieves its best test accuracy
+(82.7%–83.2%) along the diagonal ηc = 5 × 10−4, while larger η values diverge to random guess-
+ing (∼31%–36%) and smaller η values converge too slowly. Furthermore, FO per-sample clipping
+(88.2%) and FO batch clipping (88.6%) give almost the same peak test accuracy and only a small
+gain over unclipped FO-SGD (87.8%), whereas in ZO-SGD, batch clipping fails to improve test
+accuracy (capped at 81.9%, Figure 5 middle) while per-sample clipping improves SNLI test accu-
+racy from 80.7% to 83.2% (+2.5%). Finally, along the stability boundary where clipping prevents
+divergence, FO per-sample clipping peaks near ηc ≈5 × 10−2 (e.g., η = 5 × 10−3, c = 10), which
+is 100× larger than ηc = 5 × 10−4 in ZO-SGD. Because ZO-SGD multiplies the clipped scalar
+finite difference by a random Gaussian vector ut ∼N(0, Id) of norm ≈
+√
+d, per-sample clipping
+in ZO both reweights individual gradients by 2Φ(c/∥∇fi∥) −1 (Proposition 2.1) and caps the vari-
+ance from the random direction ut, allowing much larger learning rates than unclipped ZO-SGD. In
+particular, at c = 1 where FO per-sample clipping reduces to normalized per-example FO gradients,
+test accuracy reaches at most 87.4% (compared to 87.0% unclipped at η = 10−5), confirming that
+per-example normalization alone does not explain the large accuracy gain in ZO-SGD.
+4
+EMPIRICAL ANALYSIS OF CLIPPED ZO-SGD
+To investigate the cause of accuracy gain and loss degradation of clipping (in both train and test
+data), we analyze the reliability diagram for calibration (Section 4.1), inject artificial label noise
+(Section 4.2), and retrain after pruning the frequently clipped examples (Section 4.3).
+7
+
+
+4.1
+CLIPPING LEADS TO MISCALIBRATION
+To better understand the structural properties of these solutions, we analyze the models’ relia-
+bility diagrams on SNLI and SST-2 in Figure 7. Following standard evaluation practices (Min-
+derer et al., 2021), we define model confidence for an input x as the maximum predicted prob-
+ability among all classes, p∗(x) = maxy pw(y|x) where pw(y|x) is the probability assigned
+to label y on input x for model w.
+A model achieves perfect top-label calibration when this
+confidence score accurately reflects the true likelihood of the prediction being correct, meaning
+P(x,y)∼TestSet(y ∈arg max pw(·|x) | |p∗(x) −p| ≤1/(2m)) = p. To construct these reliability
+diagrams and calculate the Expected Calibration Error (ECE), the dataset of n samples is partitioned
+into m = 15 bins based on their predicted confidence scores. Within each bin Bi, we compute both
+the average confidence and the empirical accuracy (the fraction of correct predictions). The overall
+ECE is then quantified as the expected absolute difference between these two measures across all
+bins, weighted by the proportion of samples in each (Minderer et al., 2021):
+ECE =
+m
+X
+i=1
+|Bi|
+n
+accuracy(Bi) −confidence(Bi)
+ .
+fine-tuned on SNLI
+fine-tuned on SST-2
+Figure 7: Model calibration after fine-tuning on SNLI (left) and SST-2 (right). Reliability diagrams
+(DeGroot & Fienberg, 1983) comparing clipped models (w1, w2) to an unclipped baseline (w3). The
+clipped models consistently display miscalibration (blue bars away from the red box) and higher
+Expected Calibration Error (ECE).
+The results in Figure 7 suggest that clipping drives the model to a minima that is miscalibrated with
+higher loss but better accuracy. This is similar to other highly accurate or strongly regularized mod-
+ern networks that tend toward systematic overconfidence (Minderer et al., 2021). When comparing
+configurations along the ηc boundary, the predictive behaviors diverge sharply. The unclipped base-
+line (w3) remains well-calibrated (SNLI ECE: 0.0211), distributing its confidence mass more evenly
+across intermediate bins, accurately reflecting the model’s true performance. Conversely, models
+trained with strict clipping (w1, w2) exhibit much higher ECE scores (0.1374 and 0.1067). Tight
+clipping concentrates the vast majority of predictions into the top confidence bin (> 0.9). While
+standard ZO-SGD finds minima with calibrated confidence, clipping drives the optimization into a
+fundamentally different solution.
+Figure 7 shows that clipping results in many more confident predictions. We hypothesize that with-
+out clipping, there is a significant penalty in being confident on wrong predictions, optimization
+weighs those examples heavily, and the model learns to be more conservative. With clipping, over-
+confident wrong predictions do not get fixed as fast and the model can be more aggressive in increas-
+ing the confidence of easy examples. This results in the overconfidence of both correct predictions
+on easy examples and wrong predictions on hard examples. To test this idea, we intentionally plant
+hard-to-fit examples that have wrong labels in the next section.
+4.2
+INJECTED LABEL NOISE
+To further investigate which samples get clipped in clipped ZO-SGD, we introduce artificial label
+noise by randomly mislabeling subsets of the training data at varying corruption levels, ranging from
+0% to 90% as shown in Figure 8. When label noise is injected, the clipped model (η = 1×10−5, c =
+50.0) is more robust, maintaining higher test accuracy than the unclipped baseline. For example, at
+a 30% corruption rate, the clipped model achieves a 73.7% test accuracy compared to the unclipped
+8
+
+
+model’s 68.1%. Generally, this robustness gap between clipped and unclipped ZO-SGD increases as
+we inject more noisy labels until it reaches 50%. Beyond 50%, clipped ZO-SGD loses its robustness
+due to the uncorrupted examples being clipped (Figure 9, right). On the other hand, training loss is
+consistently higher for clipped training, due to the systematic bias that pushes away from minimizing
+the training loss.
+injected noise
+test accuracy
+injected noise
+train loss
+Figure 8: Test accuracy and training loss achieved by models trained with clipped ZO-SGD and
+unclipped ZO-SGD for various fractions of training data with injected noise. Clipping makes the
+training more robust to label noise until the injected noise corrupts 50% of the training data.
+Figure 8 shows that, in the regime where injected noise fraction is between 0% and 40%, clipped
+ZO-SGD achieves higher test accuracy. We hypothesize that this is due to robustness of clipping;
+it down weights hard-to-fit samples, which includes examples with artificially injected label noise,
+examples with noisy human labels, and examples that are inherently ambiguous what the correct
+label is (see Figure 10 for examples). Since we can track the samples with injected noise, we can
+quantify how many times those examples are clipped as shown in Figure 9. This confirms that
+noise injected examples are clipped significantly more frequently, due to the gradient estimate being
+larger. This confirms our hypothesis on the origin of robustness when clipping and the resulting
+accuracy gain. When the injected noise reaches 50% of the training data, the ground-truth labels
+become ambiguous and both noise-injected and clean examples behave similarly. The accuracy gain
+from robustness is also eliminated at this point as we see in Figure 8.
+4.3
+CLIPPING AS IMPLICIT DATA PRUNING
+The injected label noise experiments in Section 4.2 lead to a hypothesis that the accuracy gain with
+clipping in Figure 1 (left) originates from down-weighting the noisy examples in the original training
+datasets. To test this idea, we design the following data-pruning experiment on the SNLI and SST-2
+datasets. In the first phase, we train a model with unclipped ZO-SGD with the entire training dataset,
+and rank the training examples according to their loss. In the second phase, we again train another
+model from random initialization using unclipped ZO-SGD, but with a subset of a% of the training
+data containing the lowest-loss examples for 10 ≤a ≤100. As shown in Figure 11, as we decrease
+a from 100%, perhaps surprisingly, the accuracy increases initially. It reaches its peak when trained
+with 90% of data, and then keeps degrading afterwards. We believe that there is a certain fraction
+of ambiguous or mislabeled examples in the original data, which achieve relatively higher loss in
+the first phase of training. Discarding such examples produces a better performing model. We can
+interpret clipped ZO-SGD as adaptively detecting and down-weighting such examples, without the
+need for tuning the hyperparameter a or the need for training twice. This is supported by the fact that
+in Figure 11, the clipped accuracy in dashed red improves upon the peak performance with pruning.
+9
+
+
+average gradient
+estimate magnitude
+total times clipped
+Figure 9: For each of SNLI training example, the average magnitude of the gradient estimates is
+positively correlated with the number of times the gradient estimate is clipped under clipped ZO-
+SGD with learning rate η = 1e −5 and clipping threshold c = 50. Examples with injected label
+noise are clearly clipped more frequently due to larger gradient estimates, when noise injection rate
+is 10% and 30% (left and middle). When 70% of training data is noisy, it becomes ambiguous what
+the groundtruth labels are and clean and noisy examples behave similarly (right).
+Mislabeled example, ID: 1093
+Premise: A blue excavator digging a large hold in cement.
+Hypothesis: a child was there
+Original SNLI label: Entailment, Model predicted: Contradiction
+Clipping stats: 389 clips, Avg magnitude of gradient estimate: 671.54
+Ambiguous example, ID: 1312
+Premise: Asian city scene of people in street with bright lights and glass buildings behind.
+Hypothesis: There are people in front of buildings that are brightly lit.
+Original SNLI label: Entailment, Model predicted: Contradiction
+Clipping stats: 386 clips, Avg magnitude of gradient estimate: 622.05
+Figure 10: SNLI training examples that are frequently clipped are mislabeled or ambiguous. Label
+is for the relation between the premise and the hypothesis. The clipping and magnitude stats are
+from the 10% corrupted scenario of Figure 9, left panel. More examples in Appendix J.
+Taken together, Sections 4.1–4.3 explain how down-weighting mislabeled examples versus ambigu-
+ous boundary examples contributes to the test accuracy improvement and calibration shift. As shown
+by the uncorrupted high-clip examples in Figure 9 (left, blue points) and Figure 10, frequently
+clipped samples consist of both mislabeled outliers (e.g., ID 1093) and genuinely ambiguous bound-
+ary examples (e.g., ID 1312). Down-weighting mislabeled examples prevents the model from mem-
+orizing wrong targets, driving the robustness and test accuracy gains in Figure 8. Simultaneously,
+down-weighting ambiguous boundary examples, or explicitly pruning the 10% highest-loss exam-
+ples in Figure 11, prevents hard boundary cases from skewing the classifier and improves the test
+accuracy on the original dataset. However, because boundary examples normally penalize overcon-
+fident predictions, capping their gradients allows the model to push the remaining clean examples
+into the > 0.9 confidence bin, producing the overconfidence observed in Figure 7. We explicitly
+verify this separation in Appendix H and Appendix H.3 by partitioning the training data into mis-
+labeled (A), high-clip ambiguous (B), and low-clip clean (C) subsets (Table 1 and Figures 29–32),
+confirming that removing A and B each independently improves test accuracy while removing B
+causes even unclipped ZO-SGD to become overconfident.
+5
+CONCLUSION
+Zeroth-order optimization is emerging as an important resource-efficient tool for fine-tuning LLMs,
+due to the fact that they do not require backpropagation and hence require less memory. Given
+10
+
+
+percentage of training data used
+test accuracy
+percentage of training data used
+test accuracy
+Figure 11: (left) SNLI and (right) SST-2 test accuracy across subsets of the a% lowest-loss training
+examples. The test accuracy of unclipped ZO-SGD peaks at 90% in both cases, corresponding to
+removing the 10% highest-loss examples. This improves over training on 100% of data with ZO-
+SGD (green dashed line). Clipped ZO-SGD on 100% of the training data (red dashed line) performs
+slightly better, but more robustly over the hyperparameter choices and with only one training.
+its increasing relevance, we systematically investigate a recently observed phenomenon where clip-
+ping each gradient estimate in ZO-SGD provides a better accuracy in both train and test data. We
+first show that this phenomenon is robustly observed in four fine-tuning tasks and two families of
+pretrained LLMs. We demonstrate that, as predicted by the asymptotic model update in the clipping-
+dominated regime, the optimal choice of step size η is inversely proportional to the clipping threshold
+c, and as long as we keep ηc fixed, the clipping gain persists for a wide range of these hyperparam-
+eters. In this regime, the model converges to a solution different from the unclipped ZO-SGD, and
+achieves higher accuracy.
+We further show that this phenomenon is unique to per-sample clipped ZO-SGD, by comparing it
+to other robust gradient aggregation methods applied to ZO-SGD. Our experiments with artificially
+injected label noise and retraining with pruned training data suggest that the gain is coming from
+the inherent down weighting of hard-to-fit examples in clipped ZO-SGD. An interesting avenue for
+future work is to further investigate the optimization dynamics of zeroth-order fine-tuning through
+the lens of Edge of Stability (EoS) phenomena and sharpness of the found model weight (Song et al.,
+2026; Zhang et al., 2025). As a preliminary exploration, we examine the Hessian trace dynamics
+in Appendix I. Because EoS typically dictates the optimization dynamics of randomly initialized
+networks, our evaluations suggest that pretrained language models already reside in relatively flat
+basins and do not reach the typical EoS threshold during fine-tuning. Analyzing this distinct behav-
+ior under zeroth-order optimization remains an open direction for future research.
+ACKNOWLEDGMENT
+This work is supported by NSF awards 2112471, 2229876, 2505865, and 2502281.
+AI USAGE
+In this work, we used generative AI tools to correct grammar and spelling errors, improve readabil-
+ity, and assist in developing the experimental codebase (specifically for debugging and adapting to
+resource limitations), and identify relevant literature. We have not used generative AI tools to gen-
+erate synthetic datasets, develop theoretical models or conceptual frameworks, propose hypotheses,
+design experiments, clean datasets, or interpret results, and the remaining required disclosure tasks
+(such as translation and qualitative data analysis) are not applicable to this work.
+We have carefully reviewed all AI-assisted work. Any code written or modified by LLMs was man-
+ually verified, tested, and executed by the authors to guarantee correctness. We also independently
+read and verified the accuracy and relevance of all AI-suggested literature before citing it in this
+paper. We take responsibility for the final content of this work, including text, claims, or artifacts
+produced with the aid of generative AI.
+11
+
+
+REPRODUCIBILITY STATEMENT
+To ensure the full reproducibility of our findings, we have detailed our theoretical and experimen-
+tal frameworks throughout the paper and its appendices. Additionally we will make the complete
+codebase publicly available at the release of the camera ready version. The complete mathemat-
+ical proof for the asymptotic behavior of the clipped gradient estimator (Proposition 2.1) is pro-
+vided in Appendix C . Full details of our experimental setup, including dataset processing for SNLI,
+MNLI, SST-2, and TREC, model specifications for RoBERTa and OPT, and exact hyperparameter
+sweep ranges for the learning rate and clipping threshold, are explicitly documented in Appendix D.
+The step-by-step formulation for the Winsorized mean baseline is detailed in Appendix B. Exhaus-
+tive learning curves, loss landscapes, and hyperparameter configurations for all specific tasks are
+available in Appendices E, F, and G. Finally, the source code required to execute all Zeroth-Order
+fine-tuning and label noise experiments will be provided in the supplementary materials. Our imple-
+mentation builds directly upon the original DPZero and ZO codebases, from (Zhang et al., 2024a)
+and (Song et al., 2026), and includes all custom add-ons to that existing framework necessary to
+reproduce the specific experiments presented in this paper.
+REFERENCES
+Martin Abadi, Andy Chu, Ian Goodfellow, H Brendan McMahan, Ilya Mironov, Kunal Talwar, and
+Li Zhang. Deep learning with differential privacy. In Proceedings of the 2016 ACM SIGSAC
+conference on computer and communications security, pp. 308–318, 2016.
+Kwangjun Ahn, Jingzhao Zhang, and Suvrit Sra. Understanding the unstable convergence of gradi-
+ent descent. In International Conference on Machine Learning, 2022.
+Samuel Ainsworth, Jonathan Hayase, and Siddhartha Srinivasa. Git re-basin: Merging models mod-
+ulo permutation symmetries. In The Eleventh International Conference on Learning Representa-
+tions, 2023.
+S Arora, Z Li, and A Panigrahi. Understanding gradient descent on the edge of stability in deep
+learning. In International Conference on Machine Learning, 2022.
+Samuel R Bowman, Gabor Angeli, Christopher Potts, and Christopher D Manning. A large anno-
+tated corpus for learning natural language inference. In Proceedings of the 2015 Conference on
+Empirical Methods in Natural Language Processing, pp. 632–642, 2015.
+Aochuan Chen, Yimeng Zhang, Jinghan Jia, James Diffenderfer, Konstantinos Parasyris, Jiancheng
+Liu, Yihua Zhang, Zheng Zhang, Bhavya Kailkhura, and Sijia Liu. Deepzero: Scaling up zeroth-
+order optimization for deep model training. In International Conference on Learning Represen-
+tations, volume 2024, pp. 50185–50206, 2024.
+Jiahe Chen and Ziye Ma. Accelerating zeroth-order spectral optimization with partial orthogonal-
+ization from power iteration. arXiv preprint arXiv:2605.09034, 2026.
+Pin-Yu Chen, Huan Zhang, Yash Sharma, Jinfeng Yi, and Cho-Jui Hsieh. Zoo: Zeroth order opti-
+mization based black-box attacks to deep neural networks without training substitute models. In
+Proceedings of the 10th ACM workshop on artificial intelligence and security, pp. 15–26, 2017.
+Xiangyi Chen, Sijia Liu, Kaidi Xu, Xingguo Li, Xue Lin, Mingyi Hong, and David Cox. Zo-adamm:
+Zeroth-order adaptive momentum method for black-box optimization. Advances in neural infor-
+mation processing systems, 32, 2019.
+Xiangyi Chen, Steven Z Wu, and Mingyi Hong. Understanding gradient clipping in private SGD:
+A geometric perspective. In Advances in Neural Information Processing Systems, volume 33, pp.
+13773–13782, 2020.
+Jeremy M Cohen, Simran Kaur, Yuanzhi Li, J Zico Kolter, and Ameet Talwalkar. Gradient de-
+scent on neural networks typically occurs at the edge of stability. In International Conference on
+Learning Representations, 2021.
+12
+
+
+A Damian, E Nichani, and JD Lee. Self-stabilization: The implicit bias of gradient descent at the
+edge of stability. In International Conference on Learning Representations, 2023.
+Morris H DeGroot and Stephen E Fienberg. The comparison and evaluation of forecasters. Journal
+of the Royal Statistical Society: Series D (The Statistician), 32(1-2):12–22, 1983.
+John C Duchi, Michael I Jordan, Martin J Wainwright, and Andre Wibisono. Optimal rates for
+zero-order convex optimization: The power of two function evaluations. IEEE Transactions on
+Information Theory, 61(5):2788–2806, 2015.
+Huang Fang, Xiaoyun Li, Chenglin Fan, and Ping Li. Improved convergence of differential private
+SGD with gradient clipping. In International Conference on Learning Representations, 2023.
+Timur Garipov, Pavel Izmailov, Dmitrii Podoprikhin, Dmitry P Vetrov, and Andrew G Wilson. Loss
+surfaces, mode connectivity, and fast ensembling of dnns. In Advances in neural information
+processing systems, volume 31, 2018.
+Saeed Ghadimi and Guanghui Lan. Stochastic first-and zeroth-order methods for nonconvex stochas-
+tic programming. SIAM Journal on Optimization, 23(4):2341–2368, 2013.
+Andrew Ilyas, Logan Engstrom, Anish Athalye, and Jessy Lin. Black-box adversarial attacks with
+limited queries and information. In International conference on machine learning, pp. 2137–
+2146. PMLR, 2018.
+Anastasia Koloskova, Hadrien Hendrikx, and Sebastian U Stich.
+Revisiting gradient clipping:
+Stochastic bias and tight convergence guarantees. In International Conference on Machine Learn-
+ing, 2023.
+Yicheng Lang, Changsheng Wang, Yihua Zhang, Mingyi Hong, Zheng Zhang, Wotao Yin, and Sijia
+Liu. Powering up zeroth-order training via subspace gradient orthogonalization. arXiv preprint
+arXiv:2602.17155, 2026.
+Hao Li, Zheng Xu, Gavin Taylor, Christoph Studer, and Tom Goldstein. Visualizing the loss land-
+scape of neural nets. In Advances in neural information processing systems, volume 31, 2018.
+Xin Li and Dan Roth. Learning question classifiers. In COLING 2002: The 19th International
+Conference on Computational Linguistics, 2002.
+Tianyi Lin, Zeyu Zheng, and Michael Jordan. Gradient-free methods for deterministic and stochastic
+nonsmooth nonconvex optimization. Advances in Neural Information Processing Systems, 35:
+26160–26175, 2022.
+Sijia Liu, Bhavya Kailkhura, Pin-Yu Chen, Paishun Ting, Shiyu Chang, and Lisa Amini. Zeroth-
+order stochastic variance reduction for nonconvex optimization. Advances in neural information
+processing systems, 31, 2018.
+Sijia Liu, Pin-Yu Chen, Bhavya Kailkhura, Gaoyuan Zhang, Alfred O Hero III, and Pramod K
+Varshney. A primer on zeroth-order optimization in signal processing and machine learning.
+IEEE Signal Processing Magazine, 37(5):43–54, 2020.
+Sijia Liu, Yicheng Lang, Soumyadeep Pal, Changsheng Wang, Yancheng Huang, Chongyu Fan,
+James Diffenderfer, Bhavya Kailkhura, and Yihua Zhang. Position: Zeroth-order optimization in
+deep learning is underexplored, not underpowered. arXiv preprint arXiv:2605.15622, 2026.
+Yinhan Liu, Myle Ott, Naman Goyal, Jingfei Du, Mandar Joshi, Danqi Chen, Omer Levy, Mike
+Lewis, Luke Zettlemoyer, and Veselin Stoyanov. Roberta: A robustly optimized bert pretraining
+approach. arXiv preprint arXiv:1907.11692, 2019.
+Sadhika Malladi, Tianyu Gao, Eshaan Nichani, Alex Damian, Jason D Lee, Danqi Chen, and Sanjeev
+Arora. Fine-tuning language models with just forward passes. In Advances in Neural Information
+Processing Systems, volume 36, pp. 53038–53075, 2023.
+13
+
+
+Matthias Minderer, Josip Djolonga, Rob Romijnders, Frances Ann Hubis, Xiaohua Zhai, Neil
+Houlsby, Dustin Tran, and Mario Luˇci´c. Revisiting the calibration of modern neural networks.
+In Advances in Neural Information Processing Systems, volume 34, pp. 15682–15694. Curran
+Associates, Inc., 2021.
+Anshul Nasery, Jonathan Hayase, Pang Wei Koh, and Sewoong Oh. Pleas—merging models with
+permutations and least squares. In 2025 IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pp. 30493–30502. IEEE, 2025.
+Yurii Nesterov and Vladimir Spokoiny. Random gradient-free minimization of convex functions.
+Foundations of Computational Mathematics, 17(2):527–566, 2017.
+Behnam Neyshabur, Hanie Sedghi, and Chiyuan Zhang. What is being transferred in transfer learn-
+ing?, 2021. URL https://arxiv.org/abs/2008.11687.
+Tilman Rehn et al. On optimal hyperparameters for differentially private deep transfer learning.
+arXiv preprint arXiv:2510.20616, 2026.
+Ohad Shamir. An optimal algorithm for bandit and zero-order convex optimization with two-point
+feedback. Journal of Machine Learning Research, 18(1):1703–1713, 2017.
+Richard Socher, Alex Perelygina, Jean Wu, Jason Chuang, Christopher D Manning, Andrew Y Ng,
+and Christopher Potts. Recursive deep models for semantic compositionality over a sentiment
+treebank. In Proceedings of the 2013 conference on empirical methods in natural language pro-
+cessing, pp. 1631–1642, 2013.
+Minhak Song, Liang Zhang, Bingcong Li, Niao He, Michael Muehlebach, and Sewoong Oh. Zeroth-
+order optimization at the edge of stability. arXiv preprint arXiv:2604.14669, 2026.
+Tianxiang Sun, Yunfan Shao, Hong Qian, Xuanjing Huang, and Xipeng Qiu. Black-box tuning
+for language-model-as-a-service. In International Conference on Machine Learning, pp. 20841–
+20855. PMLR, 2022.
+Christian Szegedy, Vincent Vanhoucke, Sergey Ioffe, Jon Shlens, and Zbigniew Wojna. Rethink-
+ing the inception architecture for computer vision. In Proceedings of the IEEE conference on
+computer vision and pattern recognition, pp. 2818–2826, 2016.
+Liyan Tan, Yequan Zhao, Yifan Yang, Ruijie Zhang, Xinling Yu, and Zheng Zhang.
+Grzo:
+Group-relative zeroth-order optimization for large language model fine-tuning. arXiv preprint
+arXiv:2606.02857, 2026.
+Chun-Chen Tu, Paishun Ting, Pin-Yu Chen, Sijia Liu, Huan Zhang, Jinfeng Yi, Cho-Jui Hsieh, and
+Shin-Ming Cheng. Autozoom: Autoencoder-based zeroth order optimization method for attack-
+ing black-box neural networks. In Proceedings of the AAAI conference on artificial intelligence,
+volume 33, pp. 742–749, 2019.
+Xingyu Wang and Chang-Han Rhee. Global dynamics of heavy-tailed sgds in nonconvex loss land-
+scape: Characterization and control. arXiv preprint arXiv:2510.20905, 2025.
+Xingyu Wang, Sewoong Oh, and Chang-Han Rhee. Eliminating sharp minima from sgd with trun-
+cated heavy-tailed noise. In International Conference on Learning Representations, 2022.
+Adina Williams, Nikita Nangia, and Samuel Bowman. A broad-coverage challenge corpus for sen-
+tence understanding through inference. In Proceedings of the 2018 Conference of the North Amer-
+ican Chapter of the Association for Computational Linguistics: Human Language Technologies,
+Volume 1 (Long Papers), pp. 1112–1122, 2018.
+Mitchell Wortsman, Gabriel Ilharco, Samir Ya Gadre, Rebecca Roelofs, Raphael Gontijo-Lopes,
+Ari S Morcos, Hongseok Namkoong, Ali Farhadi, Yair Carmon, Simon Kornblith, and Ludwig
+Schmidt.
+Model soups: averaging weights of multiple fine-tuned models improves accuracy
+without increasing inference time. In International conference on machine learning, pp. 23965–
+23998. PMLR, 2022.
+14
+
+
+Haishan Ye, Zhichao Huang, Cong Fang, Chris Junchi Li, and Tong Zhang. Hessian-aware zeroth-
+order optimization for black-box adversarial attack. arXiv preprint arXiv:1812.11377, 2018.
+Jingzhao Zhang, Tianxing He, Suvrit Sra, and Ali Jadbabaie. Why gradient clipping accelerates
+training: A theoretical justification for adaptivity. In International Conference on Learning Rep-
+resentations, 2020.
+Liang Zhang, Bingcong Li, Kiran Koshy Thekumparampil, Sewoong Oh, and Niao He. DPZero:
+Private fine-tuning of language models without backpropagation. In International Conference on
+Machine Learning (ICML), 2024a.
+Liang Zhang, Bingcong Li, Kiran Koshy Thekumparampil, Sewoong Oh, Michael Muehlebach, and
+Niao He. Zeroth-order optimization finds flat minima, 2025. URL https://arxiv.org/
+abs/2506.05454.
+Susan Zhang, Stephen Roller, Naman Goyal, Mikel Artetxe, Moya Chen, Shuohui Chen, Christo-
+pher Dewan, Mona Diab, Xian Li, Xi Victoria Lin, et al. Opt: Open pre-trained transformer
+language models. arXiv preprint arXiv:2205.01068, 2022a.
+Y Zhang, P Li, J Hong, J Li, Y Zhang, W Zheng, P-Y Chen, JD Lee, W Yin, M Hong, et al.
+Revisiting zeroth-order optimization for memory-efficient LLM fine-tuning: A benchmark. In
+International Conference on Machine Learning, 2024b.
+Yimeng Zhang, Yuguang Yao, Jinghan Jia, Jinfeng Yi, Mingyi Hong, Shiyu Chang, and Sijia Liu.
+How to robustify black-box ml models? a zeroth-order optimization perspective. arXiv preprint
+arXiv:2203.14195, 2022b.
+15
+
+
+A
+RELATED WORK
+A.1
+ZEROTH-ORDER OPTIMIZATION
+Zeroth-order (ZO) optimization has become increasingly relevant for scenarios where computing
+exact gradients is either computationally prohibitive or strictly impossible (see (Liu et al., 2026)
+for a survey of latest advances). Classical applications heavily focused on black-box optimization
+(Nesterov & Spokoiny, 2017; Ghadimi & Lan, 2013; Shamir, 2017; Lin et al., 2022), where access
+to the objective function is limited to forward evaluations. Significant algorithmic advances have
+resulted from this productive line of research, including (Zhang et al., 2022b; Chen et al., 2024;
+Ilyas et al., 2018; Sun et al., 2022; Tan et al., 2026; Chen & Ma, 2026; Lang et al., 2026). Recently,
+however, there has been a significant push to adapt ZO techniques for memory-efficient training of
+large neural networks. Because backpropagation requires caching intermediate activations, scaling
+standard first-order methods to billions of parameters often exceeds available hardware memory.
+Recent approaches like MeZO (Malladi et al., 2023; Zhang et al., 2024b;a) address this by utilizing
+a standard two-point ZO estimator, demonstrating that models can be effectively fine-tuned using
+only forward passes. This dramatically reduces the memory footprint, making ZO an attractive
+alternative for aligning and adapting modern language models under strict hardware constraints.
+A.2
+GRADIENT CLIPPING AND PRIVATE FINE-TUNING
+Beyond standard memory constraints, ZO methods are actively being adapted to solve challenges
+in differentially private (DP) machine learning. A fundamental mechanism in deep DP learning is
+gradient clipping, which tightly bounds the sensitivity of model updates to ensure no single training
+example disproportionately influences the weights (Abadi et al., 2016; Chen et al., 2020; Fang et al.,
+2023; Koloskova et al., 2023).
+In traditional DP-SGD, clipping requires the explicit computation and materialization of per-
+example gradients, which exacerbates the memory bottleneck of backpropagation. To circumvent
+this, recent work integrates clipping directly into the zeroth-order estimation process. By clipping
+the scalar loss differences or the forward-pass directional derivatives, algorithms like DPZero (Zhang
+et al., 2024a) can bound the sensitivity of the update step without ever performing backpropagation.
+This use of clipping seamlessly bridges the memory benefits of ZO optimization with the rigorous
+privacy guarantees of DP, allowing for the private fine-tuning of massive autoregressive architectures
+that would otherwise be impossible to train with standard first-order clipping techniques.
+Recently, Rehn et al. (2026) empirically studied hyperparameter tuning in first-order DP-SGD and
+observed that small clipping thresholds under Gaussian privacy noise suppress hard examples. Our
+work complements Rehn et al. (2026) by analyzing noise-free zeroth-order optimization (σ = 0),
+where clipping acts on scalar random-direction finite differences rather than full first-order gradient
+norms, inducing the smooth reweighting of Proposition 2.1, a strict ηc = constant trade-off that does
+not arise in noise-free first-order clipping (Section 3.5), and a distinct trade-off between accuracy,
+loss, and calibration.
+A.3
+THE EDGE OF STABILITY
+The optimization dynamics of deep neural networks frequently exhibit a non-equilibrium behav-
+ior known as the Edge of Stability (EoS). Originally documented in first-order full-batch gradient
+descent (Cohen et al., 2021; Ahn et al., 2022; Arora et al., 2022; Damian et al., 2023), the EoS
+phenomenon occurs when a network’s training trajectory naturally gravitates toward and oscillates
+around regions where the maximum eigenvalue of the Hessian (often referred to as the ”sharpness”)
+hovers just above 2/η, where η is the learning rate.
+While first-order stability is dictated almost entirely by this maximum eigenvalue, the dynamics
+shift significantly under zeroth-order methods. Because ZO methods rely on stochastic gradient
+estimates, their mean-square linear stability is governed not just by the sharpness, but by the entire
+Hessian spectrum (Song et al., 2026). Specifically, theoretical bounds show that ZO methods operate
+at a distinct edge of stability characterized by a dependence on both the maximum eigenvalue and the
+Hessian trace. When trained with large step sizes, ZO optimization induces an implicit regularization
+16
+
+
+effect that suppresses the growth of the Hessian trace, forcing the model to converge along a modified
+stability boundary uniquely dictated by the variance of the zeroth-order estimator.
+B
+DETAILED FORMULATION OF THE WINSORIZED MEAN CALCULATIONS
+To isolate the specific dynamics induced by static gradient clipping, we benchmark our approach
+against alternative statistical robustification techniques, most notably the Winsorized mean. Unlike
+standard clipping, which applies a fixed, data-independent threshold c, Winsorization dynamically
+bounds the finite differences based on the empirical distribution of the current batch.
+For a given batch Bt at iteration t, we first compute the scalar finite difference for each sample
+i ∈Bt along the random perturbation direction ut:
+vi = fi(xt + λut) −fi(xt −λut)
+2λ
+.
+(7)
+To apply Winsorization, we sort these scalars to obtain the order statistics:
+v(1) ≤v(2) ≤· · · ≤v(|Bt|) .
+(8)
+For a chosen trimming parameter k (where 0 < k < |Bt|/2), we define the dynamic lower and
+upper bounds as the (k + 1)-th and the (|Bt| −k)-th order statistics, respectively:
+Lt = v(k+1)
+and
+Ut = v(|Bt|−k) .
+(9)
+The k-Winsorized method replaces the k lowest values with Lt and the k highest values with Ut.
+The zeroth-order gradient estimator is then computed as the mean of these bounded values:
+gλ(xt) =
+ 
+1
+|Bt|
+X
+i∈Bt
+Clip[Lt,Ut](vi)
+!
+ut ,
+(10)
+where the bounding function is defined as:
+Clip[Lt,Ut](a) =
+
+
+
+Lt
+if a < Lt
+a
+if Lt ≤a ≤Ut
+Ut
+if a > Ut
+.
+(11)
+This formulation ensures that the gradient estimate remains robust to extreme outlier perturbations
+without completely discarding the mass of those samples, offering a data-dependent alternative to
+standard threshold clipping.
+C
+PROOF OF PROPOSITION 2.1
+We first prove that for any g ∈Rd and c > 0,
+Eu∼N(0,Id×d)
+
+Clipc(⟨u, g⟩)u
+
+= Eu∼N (0,Id×d)
+
+∇uClipc(⟨u, g⟩)
+
+= Eu∼N (0,Id×d)
+
+g 1|⟨u,g⟩|<c
+
+=
+ 2Φ(c/∥g∥) −1
+
+g ,
+where Φ(·) is the standard normal CDF. The first line follows from Stein’s identity for a 1-Lipschitz
+function Clipc(·). Together with the fact (Duchi et al., 2015) that
+lim
+λ→0 gλ,c(w) = ⟨u, (1/|Bt|)
+X
+i∈Bt
+∇fi(w)⟩u ,
+this proves the desired claim by replacing g with ∇fi(w) for each term.
+17
+
+
+D
+EXPERIMENTAL SETUP
+The primary goal of our evaluation is to understand how per-sample gradient clipping affects the
+convergence behavior of Zeroth-Order (ZO) optimization. Our study is motivated by an observation
+from the original DPZero framework by Zhang et al. (Zhang et al., 2024a). Although their work
+focused on differential privacy, they noted that clipping also improved optimization in the non-
+private setting:
+“...the non-private baseline MeZO also appears to benefit from clipping. For in-
+stance, without clipping, the original MeZO encounters non-convergence issues at
+a stepsize of 5×10−6. Conversely, incorporating clipping permits the use of larger
+stepsizes and yields better results. A thorough investigation of this phenomenon
+is reserved for future research.”
+This paper investigates that phenomenon directly. We adapt the DPZero framework for large lan-
+guage model fine-tuning while removing all privacy-related components by disabling Gaussian noise
+injection (σ = 0). This isolates the clipping threshold (c) and learning rate (η) as the only variables
+under study.
+The original DPZero work evaluated both RoBERTa and OPT models using a few-shot learning
+setup with at most 512 training samples per class. We follow the same setup and evaluate perfor-
+mance across tasks of varying complexity: sentiment analysis on SST-2 (Socher et al., 2013), natural
+language inference on SNLI (Bowman et al., 2015) and MNLI (Williams et al., 2018), and question
+classification on TREC (Li & Roth, 2002).
+For each model–dataset pair, we perform a grid search over learning rates (η ∈[5×10−7, 1×10−4])
+and clipping thresholds (c ∈[1.0, 500.0]), including an unclipped baseline (c = ∞).
+We then evaluate several aspects of clipped ZO optimization. First, we study the trade-off between
+clipping and learning rate by measuring final validation accuracy and convergence speed, allowing
+us to characterize the observed “diagonal trend” between η and c. Second, we identify failure modes
+by tracking training loss to determine when models either diverge due to high variance or fail to learn
+because clipping is too restrictive. Finally, we analyze how clipping shapes the loss landscape by
+measuring distance from initialization (∥wt−w0∥) and evaluating linear mode connectivity between
+checkpoints. Together, these experiments map how different (η, c) settings influence convergence
+behavior and solution geometry.
+E
+ADDITIONAL EXPERIMENTAL RESULTS FOR CLIPPED ZEROTH-ORDER
+OPTIMIZATION: ROBERTA
+We provide the train accuracy and loss when sweeping through learning rate η and clipping
+threshold c in the figure below.
+Clipping threshold c
+Train accuracy
+Learning rate η
+Clipping threshold c
+Train loss
+Learning rate η
+Clipping threshold c
+Test loss
+Learning rate η
+Figure 12: Each cell shows the train accuracy (left), train loss (middle), and test loss (right) averaged
+over four models fine-tuned from RoBERTa (Liu et al., 2019) on SNLI (Bowman et al., 2015), MNLI
+(Williams et al., 2018), SST-2 (Socher et al., 2013) and Trec (Li & Roth, 2002), respectively. c = ∞
+is the no clipping baseline.
+18
+
+
+We provide extended empirical results for the fine-tuning of RoBERTa (355M) using the clipped
+zeroth-order (ZO) estimator. We evaluate the performance across four standard downstream clas-
+sification tasks: SST-2, MNLI, SNLI, and TREC. Across all datasets, we observe a consistent,
+structural interplay between the learning rate (η) and the clipping threshold (c).
+Clipping threshold c
+Learning rate η
+Steps
+Accuracy
+Steps
+Loss
+Figure 13: Left: Test accuracy grid for SNLI on RoBERTA after sweeping through the learning rate
+η and the clipping threshold c, we observe that the optimal learning rate for each clipping threshold
+lies on the curve η × c = 5 × 10−4. Middle:
+Learning curves for η and c pairs along the ηc
+line depicting the various rates of convergence. Right: SNLI train loss of the configurations along
+the line η c = constant line. The higher loss and higher accuracy achieved along the diagonal
+(ηc = 5 × 10−4) with clipping (c ≤100) compared to the no-clipping best loss implies that the gain
+of clipping is from better generalization and not better optimization.
+Clipping threshold c
+Accuracy
+Steps
+Loss
+Figure 14: SNLI Learning curves (left) and loss curves (right) comparing configurations that deviate
+from the ηc diagonal (η = 10−4, c = 500 and η = 10−6, c = 5) against the configuration η =
+10−5, c = 50. Off-diagonal configurations show two failure modes: high η with large c leads to
+unstable training and random-guess accuracy (about 33%), while low η with small c yields stable
+but overly slow convergence, plateauing at 49–57% accuracy within 10,000 steps.
+E.1
+OBSERVED TRENDS: SNLI
+The Stanford Natural Language Inference (SNLI) dataset (Bowman et al., 2015) is a widely adopted
+benchmark formatted as a 3-class problem to predict entailment, contradiction, or neutral relation-
+ships between sentence pairs. Training with the clipped zeroth-order estimator reveals a strict, in-
+versely proportional trend between the learning rate (η) and the clipping threshold (c). The test
+accuracy heatmaps demonstrate that as the learning rate increases, the clipping threshold must be
+correspondingly decreased to maintain stability. The peak performance zone, yielding the highest
+test accuracies (∼83%), lie along this optimal diagonal band (e.g., η = 5×10−5 paired with c = 10,
+and η = 1 × 10−5 paired with c = 50) satisfying the clipping trade-off at η c = constant.
+Configurations deviating from this diagonal exhibit two distinct failure modes. In the upper-right
+region of the hyperparameter grid (high η, large c), the models fail to learn entirely. The test loss
+trajectories exhibit extreme, volatile spikes, and accuracy flatlines at the random guessing baseline
+of approximately 33%. Conversely, configurations in the lower-left region (low η, small c) produce
+19
+
+
+Clipping threshold c
+Learning rate η
+Steps
+Accuracy
+Steps
+Loss
+Figure 15: Left: MNLI test accuracy for RoBERTa across learning rates η and clipping thresholds
+c. The best learning rate at each threshold follows ηc = 5 × 10−4. Middle: Learning curves for
+(η, c) pairs along this line, showing different convergence rates. Right: MNLI training loss for
+configurations satisfying ηc = constant. As with SNLI (Appendix E.1), clipped runs (c ≤100)
+achieve higher loss but better accuracy than the best unclipped run, suggesting clipping improves
+generalization rather than optimization.
+Clipping threshold c
+Accuracy
+Steps
+Loss
+Figure 16: MNLI learning curves (left) and loss curves (right) comparing configurations that deviate
+from the ηc diagonal (η = 10−4, c = 500 and η = 10−6, c = 5) against the configuration η =
+10−5, c = 50. Similar to SNLI, the off-diagonal settings perform worse: high η with loose c causes
+unstable training and random-guess accuracy, while low η with strict c converges slowly and plateaus
+below the baseline.
+stable and smooth loss curves. However, their convergence is excessively slow; these models fail to
+reach peak accuracy within the allocated 10,000-step limit, stalling between 49% and 57% accuracy
+(Figure 14).
+Further examination of the continuous learning trajectories reveals that hyperparameter configura-
+tions split into distinct behavioral groups. Aggressive pairings—characterized by larger learning
+rates and smaller clipping thresholds (e.g., η = 10−4, c = 5 and η = 5 × 10−5, c = 10)—exhibit
+rapid initial convergence, quickly reaching near-peak accuracy within the first 2,000 to 4,000 it-
+erations.
+However, this speed is accompanied by a highly variant and elevated training loss
+profile. Instead, conservative configurations with lower learning rates and larger clipping (e.g.,
+η = 10−6, c = 500 or c = ∞) display a much shallower ascent in accuracy, but descend cleanly
+to lower, smoother training loss plateaus. The magnitude of the clipping threshold dictates the opti-
+mization trajectory, steering the models to converge into distinctly different solutions.
+E.2
+OBSERVED TRENDS: MNLI
+Like SNLI, the Multi-Genre Natural Language Inference (MNLI) corpus (Williams et al., 2018)
+is a widespread 3-class sentence understanding benchmark requiring models to predict entailment,
+contradiction, or neutral relationships across diverse text genres.
+Empirical results on the MNLI dataset perfectly mirror the structural dynamics observed in SNLI,
+confirming that the clipping trade-off is a robust and consistent phenomenon across different
+20
+
+
+Clipping threshold c
+Learning rate η
+Steps
+Accuracy
+Steps
+Loss
+Figure 17: The clipping trade-off trend is less prominent for Roberta fine-tuned on SST-2.
+Clipping threshold c
+Accuracy
+Steps
+Loss
+Figure 18: SST-2 learning (left) and loss (right) curves comparing off-diagonal configurations (η =
+10−4, c = 500 and η = 10−6, c = 5) with η = 10−5, c = 50. Similar to SNLI and MNLI, the
+off-diagonal settings perform worse: high η with loose c leads to unstable training and chance-level
+accuracy, while low η with strict c converges slowly and plateaus below the baseline.
+datasets. The test accuracy heatmap reveals that the highest performance (approximately 76%) also
+lies strictly along the established diagonal cells, maintaining an inversely proportional relationship
+between the learning rate (η) and the clipping threshold (c).
+Deviating from this optimal band yields two distinct failure modes. In the high η and large c regime,
+failing to sufficiently clip the large learning rates results in the accuracy remaining trapped at the
+33% random-guessing baseline. On the opposite end of the spectrum, employing a low η with a
+small c produces smooth, linear accuracy climbs. However, the step sizes are too small, preventing
+the model from traversing the loss landscape quickly enough to reach a similar performance of the
+configurations along the diagonal band within the 10,000-step computational limit.
+E.3
+OBSERVED TRENDS: SST-2
+The Stanford Sentiment Treebank (SST-2) (Socher et al., 2013) is a standard binary classification
+task designed to predict the sentiment of movie reviews. Training with the clipped zeroth-order es-
+timator also shows the trade-off. The optimal performance is concentrated along the diagonal band,
+maintaining the inversely proportional relationship between the learning rate (η) and the clipping
+threshold (c). Configurations parameterized along this optimal band (e.g., η = 1×10−5 paired with
+c = 50) achieve the highest convergence, consistently exceeding 93% test accuracy. Outside this
+optimal diagonal exposes severe optimization bottlenecks similar to SNLI and MNLI.
+E.4
+OBSERVED TRENDS: TREC
+The TREC dataset (Li & Roth, 2002) is a question classification benchmark requiring models to
+categorize open-domain, fact-based questions into one of six distinct semantic categories. Training
+with the clipped zeroth-order estimator on this 6-class problem confirms the clipping trade-off. Con-
+figurations parameterized away from this stability boundary exhibit severe performance degradation
+20.
+21
+
+
+Clipping threshold c
+Learning rate η
+Steps
+Accuracy
+Steps
+Loss
+Figure 19: Clipping trade-off trends for RoBERTa fine-tuned on TREC, showing the same clipping
+trade-off behavior observed in E.1, E.2, and E.3.
+Clipping threshold c
+Accuracy
+Steps
+Loss
+Figure 20: TREC learning curves (left) and loss curves (right) comparing configurations that deviate
+from the ηc diagonal (η = 10−4, c = 500 and η = 10−6, c = 5) against the configuration η =
+10−5, c = 50. Similar to SNLI, SST-2, and MNLI, the off-diagonal settings perform worse: high η
+with loose c causes unstable training and random-guess accuracy, while low η with strict c converges
+slowly and plateaus below the baseline.
+22
+
+
+F
+ADDITIONAL EXPERIMENTS: OPT
+Clipping threshold c
+Learning rate η
+Steps
+Accuracy
+Steps
+Loss
+Figure 21: Experiments on private fine-tuning OPT (1.3B) for SST-2 with 2. Left: Test accuracy
+% when varying the stepsize and clipping threshold together. Middle: Accuracy plots depicting
+the convergence of the diagonal band configurations. Right: (Smoothed) training loss curves of the
+diagonal band configurations. Consistent with previous experiments, we observe a similar behavior
+with clipping and zeroth order methods converging with different behaviors when changing models
+from Roberta to OPT.
+F.1
+OBSERVED TRENDS: SST-2
+To verify that the clipping trade-off generalizes to beyond Roberta for more advanced architectures,
+we extend our evaluation to the OPT (Zhang et al., 2022a) model fine-tuned on the SST-2 binary
+classification benchmark (Socher et al., 2013). The test accuracy heatmap demonstrates that the
+OPT architecture strongly preserves the diagonal scaling trend previously observed in encoder-only
+models. Peak performance forms a distinct structural band where higher learning rates (η) strictly
+require tighter clipping thresholds (c). Accuracies exceeding 90%, and reaching up to 92.8%, are
+clustered entirely along this optimal diagonal (e.g., η = 2 × 10−5 paired with c = 5.0, and η =
+1×10−6 paired with c = 100.0). Deviating from this boundary yields familiar failure modes. In the
+upper-right regime (e.g., η = 1 × 10−4 with c ≥10.0), the unconstrained variance causes complete
+model failure, with accuracy catastrophically collapsing to the binary random-guessing baseline of
+approximately 49% to 54%. In the overly constrained lower-left region (e.g., η ≤1 × 10−6 with
+c ≤1.0), the model avoids this collapse but stagnates, plateauing at a sub-optimal 57% to 58%
+accuracy within the given training budget.
+An analysis of the continuous learning trajectories reveals unified convergence for configurations
+situated on the optimal diagonal. Despite utilizing drastically different hyperparameter pairings, all
+sampled configurations successfully navigate to a similar peak accuracy of 91% to 93%. However,
+the speed of this traversal varies significantly. Configurations parameterized with a higher base
+learning rate (e.g., η = 2 × 10−5, c = 5.0) rapidly optimize the objective, achieving 90% accuracy
+in fewer than 50 epochs. Conversely, conservative setups utilizing lower learning rates and looser
+clipping thresholds (e.g., η = 1 × 10−6, c = 100.0) exhibit a much shallower ascent, requiring 150
+to 200 epochs to cross the same performance threshold.
+Examining the corresponding training loss profiles exposes a direct correlation between the learn-
+ing rate and the zeroth-order estimator’s variance. High-η configurations inherently display highly
+volatile, thick loss bands throughout the training run, reflecting the larger stochastic perturbations.
+In contrast, configurations with low learning rates (e.g., η = 2 × 10−7, c = 500.0) produce tightly
+clustered, smooth loss curves.
+F.2
+EXPANDED CLIPPING WINDOW: ROBERTA-SNLI
+To examine optimization dynamics under smaller clipping thresholds (c ≤1), we expand the SNLI
+hyperparameter sweep to include c ∈{0.1, 0.5, 1.0} and correspondingly larger learning rates η ∈
+{5 × 10−4, 10−3, 5 × 10−3} along the ηc = 5 × 10−4 diagonal (Figures 22–24). Across all small-
+c configurations on the diagonal, the ηc = 5 × 10−4 scaling relationship and test accuracy gains
+(82.7%–83.7% vs. 80.2% at c = ∞) continue to hold (Figure 22, left), while smaller c values
+plateau at higher training loss (Figure 22, right). The Euclidean distance trajectories ∥wt −w0∥
+23
+
+
+(Figure 23, left) and test accuracy curves (Figure 23, right) likewise follow the same behavior as
+c ∈[5, 100]. Finally, tracking the number of clipped gradients per iteration over training (Figure 24,
+left) shows why the 10,000-step average clip count is below 64: for c ≤5, nearly all 64 per-sample
+gradient estimates in each batch are clipped at the beginning of training (60–64 out of 64), and as the
+model adapts over the first ∼4,000 steps, fewer gradients exceed c, pulling the 10,000-step average
+down to 31.75–33.89 for c ∈[0.1, 1] (Figure 24, right).
+Test Accuracy
+clipping threshold c
+Learning Rate η
+Training Loss
+fine-tuning iterations t
+Training Loss
+Figure 22: Extended SNLI evaluation including smaller clipping thresholds c ∈{0.1, 0.5, 1} along
+the ηc = 5×10−4 trade-off line (highlighted in orange). (left) Test accuracy heatmap across learning
+rates η ∈[5 × 10−7, 5 × 10−3] and clipping thresholds c ∈[0.1, 500] ∪{∞}, showing that both
+the ηc = 5 × 10−4 scaling and high test accuracy (82.7%–83.8% vs. 80.2% at c = ∞) persist
+down to c = 0.1. (right) Training loss trajectories over 10,000 steps for the nine orange-highlighted
+diagonal configurations, showing that tighter clipping (c ∈{0.1, 0.5, 1}) systematically plateaus at
+higher training loss while maintaining high test accuracy.
+fine-tuning iterations t
+Distance ∥wt −w0∥
+fine-tuning iterations t
+Accuracy
+Figure 23: Optimization trajectories on SNLI for the extended ηc = 5 × 10−4 trade-off config-
+urations (c ∈{0.1, 0.5, 1, 5, 10, 50, 100, 500, ∞}). (left) Euclidean distance ∥wt −w0∥from the
+pretrained initialization over 10,000 fine-tuning iterations, showing that all tightly clipped config-
+urations down to c = 0.1 follow the same high-distance trajectory (∥wt −w0∥∈[85, 105]), well
+separated from c ≥500 (∥wt −w0∥∈[52, 58]). (right) Corresponding SNLI test accuracy trajec-
+tories over training, where all configurations with c ∈[0.1, 100] rapidly converge to the higher test
+accuracy plateau (∼82%–83%) compared to c ≥500 (∼79%).
+24
+
+
+fine-tuning iterations t
+# Clipped Grads per Iterations
+avg. # of clipped gradients
+Figure 24: Per-sample gradient clipping counts on SNLI across the extended ηc = 5 × 10−4 con-
+figurations (batch size = 64). (left) Number of clipped per-sample gradients per iteration across the
+10,000 training steps, starting near the full batch size (60–64 out of 64 for c ≤5) at initialization
+and decreasing over the first ∼4,000 steps as the model adapts. (right) Average number of clipped
+gradients per iteration across all 10,000 steps.
+G
+ADDITIONAL EXPERIMENTS FROM SECTION 3
+G.1
+LOSS LANDSCAPE
+As discussed in Section 3.2, previous experiments suggest that hyperparameter choices along the
+clipping trade-off line (i.e., ηc = 5 × 10−4) converge to two different types of solutions depending
+on whether clipping is significant enough (c ≤100). To visualize the geometry of these solutions,
+similar to (Li et al., 2018; Garipov et al., 2018), we project the high-dimensional test loss and test
+accuracy landscapes onto the 2D plane spanned by three model checkpoints along this clipping
+trade-off line: w1 (η = 5e−5, c = 10), w2 (η = 1e−5, c = 50), and w3 (η = 1e−6, c = ∞). Pro-
+jecting these test metrics onto the exact same 2D plane defined by checkpoints w1, w2, and w3, we
+observe that the test landscapes perfectly mirror the training dynamics in 2. The test loss landscape
+(Figure 25, left) shows that the unclipped baseline (w3) resides in a local minima characterized by
+lower overall test loss. However, the test accuracy landscape (Figure 25, right) demonstrates that
+the clipped models (w1 and w2) navigate to a fundamentally distinct basin that achieves superior
+generalization accuracy, despite residing in a region of higher test loss. This confirms that the im-
+plicit bias introduced by per-sample clipping, trading higher loss for improved accuracy, is not an
+artifact of training set memorization, but a robust structural property that translates directly to test
+performance.
+x
+y
+x
+y
+Figure 25: Pretrained RoBERTa fine-tuned on SNLI. (left) Test loss landscape projected down to
+(x, y)-plane evaluated at w2 + (w1 −w2)x + (w3 −w2)y for three model checkpoints w1, w2, w3.
+(right) Test Accuracy landscape projected down to (x, y)-plane evaluated at w2 + (w1 −w2)x +
+(w3 −w2)y for three model checkpoints w1, w2, w3.
+25
+
+
+G.2
+GRADIENT ESTIMATOR SPREAD
+Density (Log Scale)
+Magnitude
+Figure 26: Histogram depicting the spread of the gradient estimator before and after clipping
+Estimator Magintude
+Count
+Figure 27: Histogram depicting raw counts of gradient estimator before and after clipping
+To physically observe how the clipping threshold controls the optimization step, we visualize the
+empirical distribution of the per-sample zeroth-order gradient estimators before and after clipping.
+Figure 26 and Figure 27 display these distributions across six parameterizations sampled from the
+optimal diagonal, utilizing both raw counts to show the central mass and log-scaled density to high-
+light the tail behavior.
+Examining the linear-scale count distributions highlights a distinct shift in the central mass of the
+estimator. While unclipped ZO estimation (c = ∞) naturally produces a smoothly decaying, wide-
+shouldered distribution around zero, the introduction of clipping severely distorts this geometry.
+Specifically, strict clipping constraints visually stretch the limits of the effective distribution while
+simultaneously inducing significantly thinner, sharper central peaks. This geometric transformation
+occurs because the clipping function forcibly redistributes the probability mass from the continuous
+heavy tails, pushing the values inward to aggregate exactly at the structural limits (±c). Conse-
+quently, the gradient estimator transitions from a broad, continuous spread into a highly concen-
+26
+
+
+trated, truncated structure where the update signal is strictly confined to the immediate center and
+the absolute clipping boundaries.
+H
+ADDITIONAL EXPERIMENTS FROM SECTION 4
+H.1
+INJECTED LABEL NOISE
+Accuracy
+SNLI Test Accuracy/Loss
+Comparison Mismatched Data
+SNLI Train Accuracy/Loss
+Comparison Mismatched Data
+Data Mismatch Rate
+Loss
+Data Mismatch Rate
+Figure 28: Comparison of test and training accuracy, as well as cross-entropy loss, between clipped
+(η = 1 × 10−5, c = 50.0) and unclipped (η = 1 × 10−6) ZO-SGD models across varying rates
+of injected label mismatch of SNLI training data set. The clipped model demonstrates increased
+robustness to label noise up to a 50% corruption threshold, maintaining higher test accuracy despite
+systematically higher training losses.
+To further investigate the robustness of clipping, we introduce artificial label noise by randomly
+mislabeling subsets of the training data at varying corruption levels, ranging from 0% to 90% of the
+SNLI training set. Figure 28 demonstrates that in the regime where the injected noise fraction is
+between 0% and 40%, the clipped model (η = 1 × 10−5, c = 50.0) is considerably more robust
+and maintains a higher test accuracy than the unclipped baseline. For example, at a 30% corruption
+rate, the clipped model achieves a 73.7% test accuracy compared to the unclipped model’s 68.1%.
+Generally, this robustness gap between clipped and unclipped ZO-SGD progressively widens as we
+inject more noisy labels, up until the corruption rate reaches 50%. Once the injected noise reaches
+50% of the training data, the ground-truth labels become fundamentally ambiguous, causing both
+noise-injected and clean examples to behave similarly during optimization. Conversely, the training
+loss is consistently higher for clipped training across all corruption levels. This inflated loss may
+be occurring because the clipping mechanism essentially waters down the effect of poorly fitted
+samples. By explicitly capping the influence of mislabeled or inherently ambiguous examples, the
+mechanism seems introduces a systematic bias that prevents the model from minimizing the training
+loss through the memorization of bad data.
+H.2
+CLIPPING LEADS TO MISCALIBRATION
+To provide a deeper empirical understanding of the predictive uncertainty discussed in Section 4.2,
+Figures 29, 30, and 31 detail the segmented calibration behaviors of the clipped and unclipped
+models under injected label noise. By partitioning the reliability diagrams into clean and poisoned
+subsets, we can isolate exactly how the clipping mechanism affects confidence and accuracy.
+At a 10% data mismatch rate, the clipped model maintains a low Expected Calibration Error (ECE)
+of 0.0941 on the clean data, but exhibits a massive ECE spike of 0.7351 specifically on the poisoned
+27
+
+
+SNLI Calibration Analysis 10%
+Data Mismatch LR:1e-5, Clip:50
+SNLI Calibration Analysis 10%
+Data Mismatch LR:1e-6, Clip:0
+Figure 29: Model Calibration for SNLI fine-tuning under 10%, injected label noise. The plots
+compare the Expected Calibration Error (ECE) and confidence distributions for the clipped model
+(η = 1 × 10−5, c = 50.0) (left) versus the unclipped baseline (η = 1 × 10−6, c = ∞) (right) across
+all data, clean data, and poisoned data subsets.
+SNLI Calibration Analysis 30%
+Data Mismatch LR:1e-5, Clip:50
+SNLI Calibration Analysis 30%
+Data Mismatch LR:1e-6, Clip:0
+Figure 30: Model Calibration for SNLI fine-tuning under 30%, injected label noise. The plots
+compare the Expected Calibration Error (ECE) and confidence distributions for the clipped model
+(η = 1 × 10−5, c = 50.0) (left) versus the unclipped baseline (η = 1 × 10−6, c = ∞) (right) across
+all data, clean data, and poisoned data subsets.
+data. This divergence is even more pronounced at the 30% mismatch rate, where the clipped model
+achieves a highly calibrated ECE of 0.0491 on clean data, while the poisoned ECE remains heavily
+inflated at 0.6157. Furthermore, the histograms reveal the clipped model concentrates the vast ma-
+jority of its prediction mass in the highest confidence bin (> 0.9) across both clean and poisoned
+samples, creating a severe right-skewed distribution. Because the model correctly resists memo-
+rizing the poisoned labels, its empirical accuracy relative to those incorrect labels is exceptionally
+low. This combination of maximum confidence and minimal empirical accuracy pulls the reliability
+bars far below the perfect calibration diagonal, forming a stark horizontal flatline near zero accuracy
+in the reliability diagram. This mathematically explains the massive ECE spikes on the rejected
+poisoned subset.
+Conversely, the unclipped baseline exhibits seemingly better calibration on the poisoned data at the
+30% mismatch rate, achieving an ECE of 0.3443 compared to the clipped model’s 0.6157. Visually,
+the unclipped model’s sample fraction histogram is much broader and flatter, distributing predic-
+tion mass across intermediate confidence bins rather than strictly at the extremes. However, this
+lower ECE is a symptom of optimization failure rather than generalization success, as the unclipped
+model achieves better calibration here because it actively memorizes the noisy labels. Its reliability
+bars form a gradual, upward-sloping staircase that tracks closer to the diagonal, bringing its pre-
+dictions into closer alignment with the incorrect poisoned targets. Once the data corruption rate
+reaches the 50% threshold, the ground-truth signals become fundamentally ambiguous, and the ro-
+bust decision boundary of the clipped model breaks down. At this stage, the clipped model loses
+its high-confidence predictive structure across all subsets, with its sample fraction mass shifting
+abruptly away from the right edge and dispersing toward the center, heavily resembling the flatter
+shape of the unclipped baseline. As a result, the poisoned ECE of the clipped model drops to 0.1482,
+converging toward the unclipped model’s ECE of 0.1204. At this point, the reliability diagrams for
+both models exhibit similarly flattened and dispersed prediction distributions.
+28
+
+
+SNLI Calibration Analysis 50%
+Data Mismatch LR:1e-5, Clip:50
+SNLI Calibration Analysis 50%
+Data Mismatch LR:1e-6, Clip:0
+Figure 31: Model Calibration for SNLI fine-tuning under 50%, injected label noise. The plots
+compare the Expected Calibration Error (ECE) and confidence distributions for the clipped model
+(η = 1 × 10−5, c = 50.0) (left) versus the unclipped baseline (η = 1 × 10−6, c = ∞) (right) across
+all data, clean data, and poisoned data subsets.
+H.3
+SEPARATING MISLABELED EXAMPLES VS. DIFFICULT CLEAN EXAMPLES ON
+ACCURACY AND CALIBRATION.
+To isolate whether the accuracy gains of clipped ZO-SGD stem from suppressing mislabeled outliers
+or from downweighting correctly labeled but difficult boundary examples, we partition the 10%-
+corrupted SNLI training set (N = 1,536) into three disjoint subsets based on per-sample clipping
+frequencies recorded during clipped ZO-SGD training (η = 10−5, c = 50):
+1. Subset A - Synthetic Mislabeled Data, ∼10%: Training examples with intentionally
+flipped labels.
+2. Subset B - Natural Difficult / High-Clip Data, ∼15%: Uncorrupted examples whose
+per-sample directional derivative exceeded the clipping threshold c = 50 more than τ =
+375 times across 10,000 steps.
+3. Subset C Clean Low-Clip Data, ∼
+75%:
+The remaining uncorrupted examples
+(clip count ≤375).
+We train both unclipped ZO-SGD (η = 10−6) and clipped ZO-SGD (η = 10−5, c = 50) from
+scratch on four subsets, C, C + B, C + A, and C + B + A, for 10,000 steps (Table 1). We
+focus on these four configurations rather than degenerate combinations such as A, B, or A + B,
+which exclude the core clean distribution C required for learning the task and contain only small
+fractions of mislabeled or ambiguous examples. Evaluating the two parallel nested progressions,
+C ⊂C + B ⊂C + B + A and C ⊂C + A ⊂C + B + A, allows us to independently measure the
+impact of each data type.
+Table 1: Test accuracy (%) of unclipped and clipped ZO-SGD across nested SNLI data subsets
+C, C + B, C + A, and C + B + A. The results demonstrate that unclipped ZO-SGD performs
+worse as natural difficult examples (B) and synthetic mislabeled examples (A) are added, whereas
+clipped ZO-SGD remains completely invariant to natural difficult data (81.1% →81.3%) and highly
+resilient to synthetic label noise (79.4%). Crucially, when both A and B are manually pruned (Subset
+C), unclipped ZO-SGD (81.5%) fully recovers and matches clipped ZO-SGD (81.1%), confirming
+that clipping improves generalization by acting as an automatic outlier filter against both natural and
+synthetic high-loss gradients.
+Method
+Subset C
+Subset C + B
+Subset C + A
+Subset C + B + A
+Unclipped ZO-SGD (η = 10−6)
+81.5%
+80.4%
+78.3%
+77.6%
+Clipped ZO-SGD (η = 10−5, c = 50)
+81.1%
+81.3%
+79.1%
+79.4%
+The results in Table 1 separate the sources of accuracy improvement across the two optimization
+regimes by isolating the impact of natural difficult examples and synthetic mislabeled examples.
+First, comparing subset C against C + B reveals that adding naturally difficult, high-clip examples
+(B) to the clean subset (C) reduces unclipped ZO-SGD test accuracy by 1.1% (81.5% →80.4%).
+In contrast, clipped ZO-SGD is unaffected by the inclusion of B, maintaining its accuracy (81.1%
+29
+
+
+on C vs. 81.3% on C + B). This indicates that naturally ambiguous or noisy examples in the orig-
+inal dataset destabilize unclipped zeroth-order updates, whereas per-sample clipping bounds their
+influence so they do not degrade the learned decision boundary. Second, introducing the 10% syn-
+thetically corrupted subset A on top of the uncorrupted data (C+B →C+B+A) causes a sharp ac-
+curacy drop from 80.4% →77.6% in unclipped ZO-SGD as the model memorizes poisoned labels.
+Under clipped ZO-SGD, accuracy drops from 81.3% →79.4%, outperforming unclipped ZO-SGD
+on the full corrupted dataset by almost 2%. To verify this effect independently, the C +A subset acts
+as a control configuration to measure the injection of synthetic noise without the confounding pres-
+ence of natural boundary examples. Adding A directly to the clean subset (C →C + A) confirms
+this robustness, triggering a 3.2% drop in unclipped ZO-SGD (81.5% →78.3%) while clipped ZO-
+SGD remains highly resilient with only a 2.0% drop (81.1% →79.1%). Moreover, when both syn-
+thetic mislabeled examples (A) and natural difficult examples (B) are removed, unclipped ZO-SGD
+(81.5%) completely closes the performance gap and matches clipped ZO-SGD (81.1%). Together,
+the +2.8% gain from removing A and the +1.1% gain from removing B in unclipped ZO-SGD
+demonstrate that per-sample clipping improves accuracy by simultaneously suppressing gradient
+spikes from both mislabeled outliers and naturally difficult examples without requiring offline data
+pruning.
+Figure 32 compares the calibration diagrams across C, C+B, and C+B+A to investigate how mis-
+labeled examples (A) versus difficult clean examples (B) affect calibration. First, comparing C +B
+to C +B +A shows that mislabeled examples (A) pull unclipped ZO-SGD toward underconfidence.
+When unclipped ZO-SGD is trained on C +B +A (Figure 32), memorizing the contradictory labels
+in A flattens the output logits across classes, leaving the model systematically underconfident (blue
+accuracy bars exceed red confidence bars across intermediate bins, ECE = 0.0700) and reducing test
+accuracy to 77.6%. Removing A (C +B) eliminates this label contradiction and restores calibration
+(ECE = 0.0320). Under clipped ZO-SGD, per-sample clipping caps the opposing gradient spikes
+from A, preventing them from flattening the model’s confidence (ECE remains stable at 0.1139 vs.
+0.1197).
+Second, comparing C + B to C reveals that suppressing difficult clean boundary examples (B)
+seems to drive overconfidence. On C +B, the high-loss boundary examples in B exert a strong gra-
+dient penalty against overconfident misclassifications, keeping unclipped ZO-SGD well-calibrated
+(ECE = 0.0320, with only ∼23% of predictions in the top > 0.93 confidence bin). When B is
+pruned (C + B →C), even unclipped ZO-SGD becomes systematically overconfident: the fraction
+of predictions in the highest confidence bin (> 0.93) more than doubles to > 53%, red confidence
+bars rise above blue accuracy bars across bins 0.55–0.95, and ECE nearly doubles from 0.0320 to
+0.0573.
+Clipped ZO-SGD (LR=1e-5, c=50)
+Unclipped ZO-SGD (LR=1e-6, c=∞)
+Figure 32: Reliability diagrams and confidence histograms on SNLI across nested subsets C,
+C + B, and C + B + A for Clipped ZO-SGD (η = 10−5, c = 50) and Unclipped ZO-SGD
+(η = 10−6, c = ∞). Left: Clipped ZO-SGD is consistently overconfident (red confidence bars
+exceed blue accuracy bars), with top-bin (> 0.93) concentration and ECE increasing monotonically
+as A and B are removed (0.1139 →0.1197 →0.1487).Right: Unclipped ZO-SGD transitions from
+underconfident on C +B +A (ECE = 0.0700, blue accuracy bars exceed red confidence bars due to
+memorizing corrupted labels in A), to well-calibrated on C + B (ECE = 0.0320), to overconfident
+on clean low-clip data C (ECE = 0.0573, with > 53% of predictions concentrating in the high-
+est confidence bin), demonstrating that removing difficult boundary examples (B) directly inflates
+model confidence.
+30
+
+
+Finally, comparing unclipped and clipped ZO-SGD on Subset C (0.0573 vs. 0.1487) shows that per-
+sample clipping further increases this confidence concentration through the continuous reweight-
+ing of Proposition 2.1.
+Because Subset C retains examples clipped up to 375 times, clipped
+ZO-SGD (c = 50) continues to downweight moderate-gradient boundary examples within C by
+hc(∥∇fi(w)∥) = 2Φ(c/∥∇fi(w)∥) −1 while updating along the majority vote of clean examples
+Eq. (4), pushing ∼86% of predictions into the > 0.93 confidence bin.
+I
+CONNECTIONS TO EDGE-OF-STABILITY (EOS)
+When full batch gradient descent (GD) is applied to training deep neural networks, (Cohen et al.,
+2021) discovered that the largest eigenvalue, λ1(H), of the Hessian hovers around the threshold of
+linear stability, i.e., 2/η, where η is the step size. This is known as Edge-of-Stability (EoS). In full
+batch zeroth-order gradient descent, EoS happens around Trace(H) ≤2/η ≤Trace(H)+2λ1(H),
+as empirically shown by Song et al. (2026). We first reproduce this EoS result by training a CNN on
+CIFAR-10 from random initialization (Figure 33, left), where the 2/η line is sandwiched between
+the predicted upper and lower bounds. With per-sample clipping, the curvature bounds become
+noisier and exhibit larger oscillations before eventually converging to the EoS threshold (Figure 33,
+middle). However, the emergence of EoS appears to depend on the initialization regime. When
+the same model is initialized with ImageNet-pretrained weights, it does not reach the EoS threshold
+(Figure 33, right). Hence, we should not expect EoS in our setting of fine-tuning LLMs, which is
+discussed in our experiments below.
+Hessian trace
+iterations t
+Figure 33: (left) We reproduce the training from random initialization on a subset of CIFAR-10 to
+demonstrate the EoS phenomenon reported in (Song et al., 2026). (middle) We repeat the experi-
+ment shown in the left panel with per-sample clipping. (right) We reproduce the EoS phenomenon
+reported in the leftmost panel using ImageNet-pretrained ResNet weights.
+I.1
+THE IMPACT OF CLIPPING
+We measure the Hessian trace Tr(Ht) and its upper bound Tr(Ht)+2λmax(Ht) to compare random
+and pretrained initializations, both with and without gradient clipping.
+Without Clipping.
+Without clipping, the randomly initialized CIFAR-10 model exhibits classical
+EoS: the trace rises and plateaus exactly at the 2/η = 4000 threshold (34, middle). Conversely, the
+pretrained ResNet does not converge to its 2/η = 5000 threshold; its trace starts near 17,500 and
+smoothly decays to roughly 7,500 (34, left). The DPZero-RoBERTa model also shows no EoS; the
+trace briefly increases to 30,000 before flattening to 0 (34, right).
+With Clipping.
+With clipping, the divergence between random and pretrained initializations re-
+mains. For the randomly initialized CIFAR-10 model, clipping preserves the EoS phenomenon (35,
+middle). The trace rises to the 2/η = 2000 threshold and oscillates along it, widening the gap
+between Tr(Ht) and its upper bound before eventually converging at the EOS threshold. However,
+this convergence takes 1,000,000 steps in our experimental setup, compared with 250,000 steps in
+the setup without clipping. For the pretrained ResNet, clipping does not induce EoS (35, right);
+the trace starts above 16,000 and decays toward 6,000. For DPZero-RoBERTa, clipping increases
+training volatility (35, left). The trace misses the 2/η = 40000 threshold, exhibiting erratic spikes
+up to 1.5 × 106 and negative values before converging to 0.
+31
+
+
+Hessian Trace
+Iterations t
+Figure 34: (left) We measure standard spectral features of the Hessian matrix over training iterations
+in fine-tuning RoBERTa model on SST-2 dataset. Notice that there is no EoS phenomenon. (middle)
+We reproduce the training from random initialization on a subset of CIFAR-10 to demonstrate EoS
+phenomenon as reported in (Song et al., 2026). (right) We replicate EoS phenomenon as reported in
+(Song et al., 2026) but with ImageNet pretrained ResNet weights.
+Hessian Trace
+Iterations t
+Figure 35: We repeat the experiments in 34 however we add per sample clipping. (left) We measure
+standard spectral features of the Hessian matrix over training iterations in fine-tuning RoBERTa
+model on SST-2 dataset. Notice that there is no EoS phenomenon. (middle) We reproduce the
+training from random initialization on a subset of CIFAR-10 to demonstrate EoS phenomenon as
+reported in (Song et al., 2026). (right) We replicate EoS phenomenon as reported in (Song et al.,
+2026) but with pretrained ResNet Weights.
+I.2
+LACK OF EOS IN PRETRAINED MODELS
+Standard EoS features curvature that rises, fluctuates near the stability threshold, and converges
+along 2/η. In contrast, neither pretrained model converges to this threshold during fine-tuning (34
+and 35). We suspect this occurs because pretrained models are already situated in basins that are flat
+relative to the fine-tuning objective, allowing optimization to proceed without escaping the initial
+basin (Neyshabur et al., 2021).
+I.3
+EXPERIMENTAL LIMITATIONS OF EOS IN LLM FINE-TUNING
+Finally, we note that the RoBERTa EOS evaluations exhibit greater variability than the other set-
+tings. Due to compute limits and other practical constraints, the fine-tuning trajectory was relatively
+volatile, making it difficult to establish a clear EoS trend. The resulting spiking behavior and ab-
+sence of a clear EoS are nevertheless informative, suggesting that LLM fine-tuning with ZO-Roberta
+captures substantially different dynamics in this setting and motivating further investigation under
+more stable fine-tuning conditions.
+J
+ADDITIONAL MISMATCHED/AMBIGUOUS EXAMPLES FROM SNLI
+TRAINING DATA
+Additional Mismatched/Ambiguous Examples from SNLI training data that are overcome due to the
+robustness of clipping.
+32
+
+
+Mislabeled example, ID: 174
+Premise: Bicyclists waiting at an intersection.
+Hypothesis: Bikers stop and wait for traffic at the intersection.
+Original SNLI label: Entailment
+Model predicted: Contradiction
+Clipping stats: 388 clips, Avg magnitude of gradient estimate: 563.87
+Mislabeled example, ID: 433
+Premise: A bearded man in a black t-shirt sits in front of a desk holding a computer.
+Hypothesis: A man waiting with his computer.
+Original SNLI label: Entailment
+Model predicted: Contradiction
+Clipping stats: 394 clips, Avg magnitude of gradient estimate: 482.56
+Mislabeled example, ID: 1147
+Premise: A boy in a blue, yellow, and orange shirt holding his arms out from his sides.
+Hypothesis: The shirt is blue.
+Original SNLI label: Contradiction
+Model predicted: Neutral
+Clipping stats: 384 clips, Avg magnitude of gradient estimate: 432.83
+Mislabeled example, ID: 17
+Premise: A few people in a restaurant setting, one of them is drinking orange juice.
+Hypothesis: The diners are at a restaurant.
+Original SNLI Label: Entailment
+Model Predicted: Neutral
+Clipping Stats: 404 clips, Avg magnitude of gradient estimate: 816.07
+Ambiguous example, ID: 1427
+Premise: Two women, each embracing a little girl, catch up at a small family gathering.
+Hypothesis: The women left their children behind.
+Original SNLI Label: Contradiction
+Model Predicted: Entailment
+Clipping Stats: 399 clips, Avg magnitude of gradient estimate: 684.28
+Ambiguous example, ID: 189
+Premise: People waiting at a light on bikes.
+Hypothesis: The people are riding their bikes to the gym.
+Original SNLI Label: Neutral
+Model Predicted: Entailment
+Clipping Stats: 392 clips, Avg magnitude of gradient estimate: 759.27
+33
+
+
+Ambiguous example, ID: 1385
+Premise: Two people standing in front of a large statue of a woman, other statues and busts visible in
+the background.
+Hypothesis: Two people standing standing near a large statue, with other states nearby.
+Original SNLI label: Entailment
+Model predicted: Contradiction
+Clipping stats: 389 clips, Avg magnitude of gradient estimate: 544.60
+Ambiguous example, ID: 1266
+Premise: Girl is blowing to a butterfly.
+Hypothesis: The girl blows a butterfly.
+Original SNLI label: Entailment
+Model predicted: Contradiction
+Clipping stats: 366 clips, Avg magnitude of gradient estimate: 524.82
+34
