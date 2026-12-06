@@ -104,8 +104,22 @@ def test_actions_window_validation(tmp_path, start, end, rolling, expected):
         assert expected in output.read_text().splitlines()
 
 
-def test_historical_fetch_preserves_ingestion_state(tmp_path, monkeypatch):
-    from maintain.fetchers import fetch_arxiv
+@pytest.fixture
+def range_fetcher(monkeypatch):
+    # Other maintenance tests add src/maintain to sys.path, shadowing PyPI arxiv.
+    # Isolate this fetcher's network dependency, including eager Python 3.11 annotations.
+    import importlib.util
+    from types import SimpleNamespace
+    monkeypatch.setitem(sys.modules, 'arxiv', SimpleNamespace(Client=object))
+    path = Path(__file__).resolve().parents[1] / 'src/maintain/fetchers/fetch_arxiv.py'
+    spec = importlib.util.spec_from_file_location('date_range_fetcher_test', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_historical_fetch_preserves_ingestion_state(tmp_path, monkeypatch, range_fetcher):
+    fetch_arxiv = range_fetcher
     monkeypatch.setenv('DPR_EXPLICIT_DATE_RANGE', '1')
     crawl = tmp_path / 'crawl.json'
     seen = tmp_path / 'seen.json'
@@ -120,8 +134,8 @@ def test_historical_fetch_preserves_ingestion_state(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('explicit', [False, True])
-def test_direct_fallback_only_overrides_cursor_for_explicit_dates(tmp_path, monkeypatch, explicit):
-    from maintain.fetchers import fetch_arxiv as fetcher
+def test_direct_fallback_only_overrides_cursor_for_explicit_dates(tmp_path, monkeypatch, explicit, range_fetcher):
+    fetcher = range_fetcher
     captured = []
     monkeypatch.setenv('DPR_RUN_DATE', '20240101-20240102')
     monkeypatch.setenv('DPR_EXPLICIT_DATE_RANGE', '1' if explicit else '')
