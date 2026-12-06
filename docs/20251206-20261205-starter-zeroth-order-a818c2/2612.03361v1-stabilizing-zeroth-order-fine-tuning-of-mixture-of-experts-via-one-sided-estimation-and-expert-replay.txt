@@ -1,0 +1,2378 @@
+Title: Stabilizing Zeroth-Order Fine-Tuning of Mixture-of-Experts via One-Sided Estimation and Expert Replay
+
+URL Source: https://arxiv.org/pdf/2612.03361v1
+
+Published Time: Thu, 03 Dec 2026 02:27:43 GMT
+
+Number of Pages: 41
+
+Markdown Content:
+Preprint 
+
+# STABILIZING ZEROTH -O RDER FINE -T UNING OF 
+
+# MIXTURE -OF -E XPERTS VIA ONE -S IDED ESTIMATION AND EXPERT REPLAY 
+
+Huanyi Xie 1, Liangyu Wang 1, Youming Tao 2, Xinhai Wang 1, Di Wang 11King Abdullah University of Science and Technology (KAUST) 
+
+> 2
+
+Technische Universit¨ at Berlin 
+
+## ABSTRACT 
+
+Zeroth-order (ZO) optimization enables memory-efficient fine-tuning through for-ward loss queries. In sparse mixture-of-experts (MoE) models, however, parame-ter perturbations can change the experts selected for a token. This path inconsis-tency mixes continuous parameter effects with discrete routing changes in finite-difference estimates. We propose ZOMoE, a ZO fine-tuning algorithm that com-bines expert replay with one-sided estimation. At each update, an unperturbed forward pass records the selected expert indices. Perturbed queries reuse these in-dices while recomputing routing coefficients and other continuous computations. The next update begins with a fresh unperturbed forward pass to refresh expert selections; router parameters remain frozen. The recording pass also supplies a shared loss baseline, so replay adds no forward queries to the one-sided estimator. Mathematically, we isolate the term introduced by expert switching in the finite-difference estimate and show that expert replay removes this term. Across two sparse MoE backbones and six downstream tasks, ZOMoE achieves the highest average accuracy among the evaluated ZO methods, accelerates loss descent, and adds negligible memory or runtime overhead. 
+
+## 1 INTRODUCTION 
+
+Sparse mixture-of-experts (MoE) models expand language-model capacity while activating only a few experts per token (Fedus et al., 2022; Jiang et al., 2024). Yet sparse computation does not eliminate the memory burden of fine-tuning: conventional first-order training still stores the large parameter set along with activations, gradients, and optimizer states. This memory burden motivates zeroth-order (ZO) methods such as MeZO and FZOO, which enable memory-efficient fine-tuning of dense language models by estimating updates through forward loss queries, without backpropa-gation (Malladi et al., 2023; Dang et al., 2025). However, whether ZO methods can effectively extend from dense language models to sparse MoEs remains underexplored. To investigate this question, we first evaluate MeZO and FZOO on COPA (Roemmele et al., 2011) and observe optimization difficulties (Figure 1a,b). MeZO fails to reduce its initial validation loss on OLMoE (Muennighoff et al., 2024) and loses early progress on Qwen3.5 (Team, 2026). FZOO initially improves but later stalls or rebounds. To understand these difficulties, we examine the loss comparisons used by ZO. Each estimate com-pares losses at nearby parameter values, but in an MoE, a perturbation can also change the top-k
+
+experts selected for a token. Loss queries within the same estimate may therefore execute different expert subnetworks, mixing continuous parameter effects with discrete changes in expert selection. We call this disagreement path inconsistency and hypothesize that it contributes to the observed optimization difficulties. To assess its prevalence, we measure expert switching under parameter perturbations of both pretrained backbones. At perturbation scale ϵ = 10 −4, expert sets change at 11 .72% of non-padding token positions on OLMoE and 28 .91% on Qwen3.5, averaged across routed layers (Figure 1c). A direct approach to addressing this issue is to freeze the router parameters. However, expert se-lection depends jointly on the router weights and its input hidden states. Perturbations to upstream 1arXiv:2612.03361v1 [cs.LG] 2 Dec 2026 Preprint 0 5k 10k 15k 20k       
+
+> Training forward queries
+> 0.50 0.51 0.52 0.53 0.54 0.55
+> Development loss
+> (a) OLMoE / COPA
+> MeZO FZOO
+> 05k 10k 15k
+> Training forward queries
+> 0.46 0.47 0.48 0.49
+> Development loss
+> (b) Qwen3.5 / COPA
+> MeZO FZOO
+> 10 −410 −310 −2
+> Perturbation scale ε
+> 020 40 60 80 100
+> Mismatch (%)
+> (c) Expert switching
+> OLMoE Qwen3.5
+
+Figure 1: Optimization difficulties and perturbation-induced expert switching in MoEs. (a,b) MeZO and frozen-router FZOO development losses on COPA, plotted against training forward queries without smoothing. (c) Expert-set mismatch on SST-2 for both backbones, using 32 mini-batches and four perturbation directions. Dots show pooled per-layer rates; lines show layer means. At ϵ = 10 −4, the means are 11 .72% for OLMoE and 28 .91% for Qwen3.5. Protocols are in Ap-pendix C.1. layers can change these hidden states and alter the ranking of expert scores, even when the router weights remain fixed. Preventing expert switching therefore requires controlling the selected expert indices within each ZO estimate. We therefore propose ZOMoE, which maintains consistent expert selections through expert replay 
+
+and combines replay with shared-baseline one-sided estimation. At each update, an unperturbed forward pass records the selected expert indices. All perturbed queries reuse these indices while recomputing expert outputs and continuous routing weights. A fresh unperturbed pass refreshes the indices at the next update, so expert selections remain adaptive across training even though router parameters stay frozen. At the same time, we use one-sided estimation to turn these replayed loss queries into an update. For each sampled direction, we compare one perturbed loss with the unperturbed loss on the same mini-batch; the loss difference determines that direction’s contribution to the update. Central differences query two opposite perturbations per direction, while one-sided estimation shares the unperturbed loss across directions. Since the replay recording pass already supplies this shared baseline, an update with N directions uses N + 1 forward queries, with no additional queries for replay. Our analysis shows that replay removes the expert-switching term from each finite-difference estimate. Under smoothness, minibatch-sampling, and a condition controlling the loss change when expert indices are reselected between updates, we further establish an explicit convergence guarantee for ZOMoE. To assess the resulting method’s effectiveness and cost, we evaluate ZOMoE on two MoE back-bones and six classification tasks. It achieves the highest average accuracy among the evaluated ZO methods, with the complete configurations improving on FZOO by 3.23 and 2.80 percentage points on OLMoE and Qwen3.5, respectively. ZOMoE also reaches FZOO’s best development loss with fewer forward queries on 10 of 12 model–task pairs. Matched measurements show at most 0.04 GiB of additional peak memory and little throughput overhead. Controlled comparisons isolate replay’s contribution, and additional QA evaluations examine its broader applicability. Our contributions are threefold: • We identify path inconsistency as a challenge in ZO fine-tuning of sparse MoEs, document perturbation-induced expert switching, and characterize its contribution to finite-difference es-timates. • We introduce ZOMoE, combining expert replay with one-sided estimation to maintain consis-tent expert selections within each update, and establish an explicit convergence guarantee for its normalized-and-clipped update. • We evaluate ZOMoE on two MoE backbones across six classification and three QA tasks, demon-strating improved average accuracy and query efficiency with little additional memory or runtime cost. 2Preprint 
+
+## 2 RELATED WORK 
+
+Zeroth-order optimization for language-model adaptation. ZO methods estimate search direc-tions from function values (Spall, 1992; Nesterov & Spokoiny, 2017). MeZO applies this idea to language models with forward-only memory (Malladi et al., 2023). Later methods use sparse or low-rank perturbations, variance reduction, random or activation-guided subspaces, quantization, momentum, and one-sided normalization (Zhang et al., 2024; Liu et al., 2024; Gautam et al., 2024; Yu et al., 2024; Chen et al., 2024; Zhou et al., 2025; Peng et al., 2025; Dang et al., 2025; Lin et al., 2026). These methods improve estimator geometry or execution. ZOMoE addresses an orthogonal issue: nearby queries in a sparse MoE can execute different expert supports. Recent ZO optimizers further improve the estimator’s statistics or geometry. AdaMeZO adds Adam-style adaptivity with-out maintaining moment estimates (Cai et al., 2026); LOZO+ greedily selects low-rank perturbation subspaces (Fang et al., 2026); CurvZO uses curvature information to guide sparse perturbations (Wang et al., 2026); AGZO restricts perturbations to activation-guided subspaces (Lin et al., 2026); ZO Fine-tuner meta-learns the update rule (Zhang et al., 2026); and QZO fine-tunes quantized net-works with zeroth-order queries (Shang et al., 2026). All of them change how directions are sampled or how loss differences are combined, while assuming that the queried function stays fixed. ZOMoE addresses the complementary issue that, in sparse MoEs, the queried function itself changes when perturbations reselect experts. Replay only prescribes which experts execute inside one estimate, so it can be combined with these direction and update rules. Routing-based adaptation such as LD-MoLE learns token-wise routing over LoRA experts with backpropagation (Zhuang et al., 2026). It addresses a different problem, adaptive adapter allocation, but ZO training of such routed adapters would face the same path inconsistency. 
+
+Mixture-of-Experts language models. Sparse MoEs activate a token-dependent subset of experts (Shazeer et al., 2017). GShard, Switch Transformer, DeepSpeed-MoE, Mixtral, OLMoE, and Qwen study scalable routing, load balance, training, and inference (Lepikhin et al., 2020; Fedus et al., 2022; Rajbhandari et al., 2022; Jiang et al., 2024; Muennighoff et al., 2024; Team, 2026). Routing replay has also been used to align rollout inference with RL training. R3 records routing distributions to reduce training–inference mismatch (Ma et al., 2025); the Composer 2 training system overrides rollout expert assignments while retaining current gating scores (Cursor Research Team, 2026). ZOMoE uses related expert-replay semantics for a different purpose: making the perturbed loss queries inside one ZO estimator comparable. Our novelty claim is this estimator-level control and its support-conditioned formulation, not the replay primitive in isolation. 
+
+## 3 PRELIMINARIES 
+
+Notations: Unless stated otherwise, ∥·∥ denotes the Euclidean norm, [u]+ = max {u, 0} for a scalar 
+
+u, and L denotes a gradient-Lipschitz constant. 
+
+Zeroth-order estimation. Let θ ∈ Rd denote the parameters being optimized, ξ = ( x, y ) ∼ D adata example drawn from the training distribution, and ℓ(θ; ξ) its loss. For a minibatch ξt, we use the same loss notation for the average over its examples. A finite difference estimates parameter sen-sitivity by comparing losses at nearby parameter values. For a random direction z and perturbation scale ϵ > 0, the central and clean-baselined one-sided estimates are 
+
+bgcd = ℓ(θ + ϵz ; ξ) − ℓ(θ − ϵz ; ξ)2ϵ z, (1) 
+
+bgos = ℓ(θ + ϵz ; ξ) − ℓ(θ; ξ)
+
+ϵ z. (2) MeZO uses central differences. A multi-direction one-sided estimator shares the clean loss ℓ(θ; ξ)
+
+across directions, as in FZOO. Let T denote the total number of parameter updates. Updates are indexed by t = 0 , . . . , T − 1, with minibatch ξt = ( xt, y t) and directions zt,i for i = 1 , . . . , N . All queries in one estimate use the same minibatch. ZOMoE uses independent Rademacher directions, whose coordinates are −1 or +1 with equal probability. Thus ϵ is a coordinate scale; the Euclidean perturbation norm is ϵ√d.
+
+Expert selection in sparse MoEs. For token j at routed layer r, hidden state hr,j (θ) produces router scores Wr hr,j (θ). Here Wr is the router weight matrix at layer r. The router selects k experts 3Preprint with the largest scores. Write Sθ (x) for the collection of these indices across layers and tokens, and 
+
+ℓ(θ; ξ, S) for the loss computed using prescribed indices S. Prescribing indices fixes which experts execute; their outputs and the architecture-native routing weights are still recomputed from θ. The ordinary dynamically routed loss is 
+
+ℓmoe (θ; ξ) = ℓ(θ; ξ, Sθ (x)) . (3) The expert support means this collection of selected experts. In ZOMoE, router weights are frozen and θ contains the trainable non-router parameters; changing these parameters can still change router inputs and expert support. 
+
+## 4 METHOD 
+
+We explain the two sources of loss change under a parameter perturbation, then introduce expert replay and its combination with one-sided estimation. 4.1 HOW PATH INCONSISTENCY AFFECTS ZO E STIMATES 
+
+A parameter perturbation changes the model’s continuous computations and can also change which experts execute. To separate these effects, let St(x) = Sθt (x) be the experts selected by the unper-turbed model at step t. Keeping these selections fixed defines the replayed loss 
+
+ft,ξ (θ) = ℓ(θ; ξ, St(x)) . (4) This loss agrees with the ordinary MoE loss at θt. At a perturbed point, their difference is δt(z) = 
+
+ℓmoe (θt + ϵz ; ξt) − ft,ξ t (θt + ϵz ), the loss change caused by switching experts. For the one-sided estimator in Eq. (2), which underlies ZOMoE, the loss difference in the numerator decomposes as 
+
+ℓmoe (θt + ϵz ; ξt) − ℓmoe (θt; ξt) = ft,ξ t (θt + ϵz ) − ft,ξ t (θt)
+
+| {z }
+
+> parameter response
+
++ δt(z)
+
+| {z } 
+
+> expert switching
+
+. (5) The first term measures the response to parameter changes while reusing the expert indices selected at θt. The second measures the additional effect of selecting different experts at the perturbed pa-rameters. Path inconsistency mixes these two effects within a single finite-difference estimate. Multiplying Eq. (5) by z/ϵ gives the one-sided estimate, with switching contribution δt(z)z/ϵ . This division can amplify a loss jump caused by switching experts. For example, Appendix D.1 de-rives the one-sided and central-difference decompositions and gives a lower bound on the switching term’s second moment. Motivated by this, in our proposed method, replay removes this term exactly within each update by reusing the recorded expert indices, while still recomputing expert outputs and routing weights. 4.2 ZOM OE: R ECORD , R EPLAY , AND REFRESH 
+
+ZOMoE combines expert replay with shared-baseline one-sided estimation. Its guiding principle is to keep expert selections consistent within an update while allowing them to adapt across updates. An unperturbed forward pass records the expert indices and the baseline loss; the perturbed queries reuse those indices to estimate the update. The next update begins with a new unperturbed forward pass. Algorithm 1 summarizes this procedure. 
+
+Record the expert indices. At the start of an update, ZOMoE evaluates the unperturbed model on 
+
+ξt. This pass returns the baseline loss ℓ0,t = ft,ξ t (θt) and caches the top-k expert indices for each routed token and layer. 
+
+Replay indices for every perturbation. Each perturbed forward pass sends tokens to the cached experts. Only the indices are reused: hidden states, router logits, expert outputs, and routing coef-ficients are recomputed from the perturbed model. Thus all queries evaluate ft,ξ t with consistent expert selections and retain the continuous response to parameter changes. 
+
+Estimate the update. For N independent directions zt,i , let ℓrep  
+
+> t,i
+
+= ft,ξ t (θt + ϵz t,i ) and ∆t,i =
+
+ℓrep  
+
+> t,i
+
+− ℓ0,t . The same baseline loss ℓ0,t is shared by all directions. For the unnormalized one-sided estimator, subtracting a direction-independent baseline leaves its mean unchanged but changes its 4Preprint 
+
+Algorithm 1 ZOMoE with T parameter updates 
+
+Require: Initial parameters θ0, training distribution D, number of updates T , scale ϵ, directions N , learning rates {ηt}T −1 
+
+> t=0
+
+, floor τ , and clip c.1: for t = 0 , . . . , T − 1 do 
+
+2: Sample minibatch ξt = ( xt, y t) from D.3: Run the unperturbed forward; record expert indices St(xt) and loss ℓ0,t .4: for i = 1 , . . . , N do 
+
+5: Sample zt,i and perturb parameters to θt + ϵz t,i .6: Evaluate ℓrep  
+
+> t,i
+
+with cached indices and recomputed routing weights. 7: Restore θt.8: end for 
+
+9: Discard the index cache and compute at,i using Eq. (6). 10: Update θt+1 = θt − ηt
+
+P 
+
+> i
+
+at,i zt,i .11: end for 
+
+12: return θT .
+
+variance. With Rademacher directions and an L-smooth replayed loss, the unperturbed loss satisfies 
+
+|b⋆ − ℓ0,t | ≤ Lϵ 2d/ 2, where b⋆ is the variance-minimizing direction-independent scalar baseline (Appendix D.2). The unperturbed forward used to record expert indices also computes ℓ0,t , so using it as the baseline requires no additional forward query. For the ZOMoE update, we adopt the loss normalization of FZOO (Dang et al., 2025) and clip the resulting coefficients. Let 
+
+σt = max {Std i(ℓrep  
+
+> t,i
+
+), τ }, at,i = clip c
+
+ ∆t,i 
+
+N σ t
+
+
+
+, (6) where clip c(x) = max {− c, min {x, c }} , τ > 0 is the normalization floor, and c > 0 is the clipping threshold. The update is then 
+
+bgt =
+
+> N
+
+X
+
+> i=1
+
+at,i zt,i , θt+1 = θt − ηtbgt. (7) Replay determines which experts execute, while normalization and clipping determine how the re-sulting losses are combined into the update. 
+
+Refresh for the next update. After collecting the perturbed losses, ZOMoE discards the cache. At iteration t + 1 , a new unperturbed forward with θt+1 and ξt+1 recomputes the hidden states and expert indices; router parameters remain frozen. Evaluation and inference use the ordinary dynamic router. An update uses N + 1 forward queries: one unperturbed and N perturbed. Replay adds no query to the shared-baseline one-sided estimator. The temporary cache stores O(BT seq LMoE k) integer indices for batch size B, sequence length Tseq , and LMoE routed layers, without saving activations or routing coefficients. 4.3 CONVERGENCE ANALYSIS 
+
+We now study the convergence behavior of ZOMoE. The main question is whether the replayed, normalized, and clipped zeroth-order update can still make consistent optimization progress when the model uses sparse expert routing. Unlike a standard ZO method, a perturbation in an MoE may change not only the model parameters but also the experts selected for a token. Expert replay removes this discrete change from the perturbed queries used in each update, while allowing the selected experts to evolve across iterations. This distinction naturally separates the analysis into two parts. Within an iteration, all perturbed queries reuse the same expert indices, so the update can be analyzed through the corresponding smooth loss. Across iterations, the next unperturbed forward pass may select different experts, which introduces an additional change in the loss. Under standard smoothness and minibatch-noise conditions, together with a condition controlling this between-iteration change, we establish a non-convex stationarity guarantee for ZOMoE. 5Preprint The normalized and clipped update introduces one additional difficulty. Its coefficients are com-puted from the same queried losses that determine the update direction, so this dependence must be handled directly. For iteration t, define Ft(θ) = Eξ∼D 
+
+ℓ(θ; ξ, S θt (x)) . Thus, Ft is the expected loss evaluated using the same expert indices reused by the perturbed queries in that iteration. Let Ht denote the history before the current minibatch and perturbation directions are drawn. Conditional on Ht, θt, Sθt (·),and Ft are fixed. 
+
+Assumption 4.1 (Smoothness) . For any expert indices recorded by ZOMoE, the corresponding re-played loss is L-smooth along the perturbations and parameter updates used by the algorithm. Each 
+
+Ft is lower bounded by the same constant F⋆. All expectations below are finite, and differentiation under the data expectation is valid. 
+
+Assumption 4.2 (Minibatch noise) . At iteration t, a fresh minibatch ξt of size B satisfies 
+
+E[∇ft,ξ t (θt) | H t] = ∇Ft(θt), E∥∇ ft,ξ t (θt) − ∇ Ft(θt)∥2 | H t
+
+ ≤ σ2
+
+B . (8) 
+
+Conditional on Ht, the N perturbation directions are independent Rademacher vectors and are independent of the fresh minibatch. All queries within the iteration use the same minibatch. 
+
+Assumption 4.3 (Expert reselection) . There is a constant ρ ≥ 0 such that 
+
+E
+
+h Ft+1 (θt+1 ) − Ft(θt+1 )
+
+> +
+
+i
+
+≤ ρ E∥θt+1 − θt∥2, (x)+ = max {x, 0}. (9) The first two assumptions are standard once the expert indices are fixed within an iteration. Assump-tion 4.3 captures the additional effect specific to sparse routing: the selected experts may change be-tween consecutive iterations. Appendix D.4 gives sufficient conditions for this assumption in terms of routing margins and the loss change caused by expert switching. Using more perturbation directions should reduce the variability of the zeroth-order update. Bound-ing the clipped contributions separately loses this averaging effect. Our analysis instead keeps the directional contributions together. To state the resulting bound compactly, define 
+
+mN,c = min 
+
+(
+
+N c, 54
+
+r
+
+1 + 2
+
+N + N c 2(1 −N )/2
+
+)
+
+, (10) 
+
+VN,d,c = min 
+
+(
+
+c2N [d + ( N − 1) √d], d m 2
+
+> N,c
+
+, πm 2
+
+> N,c
+
+2N
+
+(√d + √N )2 + 1 )
+
+. (11) Here mN,c controls the aggregate size of the normalized and clipped coefficients, and VN,d,c controls the second moment of the update. The latter retains the averaging across perturbation directions while remaining valid when the empirical normalizer is small. 
+
+Theorem 4.1 (Convergence of ZOMoE) . Suppose Assumptions 4.1–4.3 hold. Start from a fixed θ0
+
+with 0 < F 0(θ0) − F⋆ < ∞. Run ZOMoE for T ≥ 1 iterations with N ≥ 2 perturbation directions per iteration and a constant learning rate ηt ≡ η. Let d be the number of trainable parameters, and let c > 0 and τ > 0 be the clipping threshold and normalization floor in Eq. (6). Choose 
+
+η =
+
+q 2 [ F0(θ0)−F⋆](L+2 ρ)VN,d,c T , ϵ =
+
+r min {1,c √N } τ  
+
+> 2Ld [min {1,c √N}+mN,c ]
+
+. If Assumption 4.1 holds over the queries and updates generated by these choices, then 
+
+1
+
+T 
+
+> T−1
+
+X
+
+> t=0
+
+E∥∇ Ft(θt)∥ ≤ 
+
+p(N + 2) /N 
+
+min {1, c √N }
+
+"r 2( L + 2 ρ)VN,d,c [F0(θ0) − F⋆]
+
+T
+
++
+
+s
+
+Ld min {1, c √N }[min {1, c √N } + mN,c ]τ
+
+2 + mN,c σ
+
+√B
+
+#
+
+. (12) Theorem 4.1 shows that ZOMoE retains a standard nonconvex stationarity guarantee despite sparse expert routing. Replay makes the perturbed queries within each iteration evaluate the same loss function, while changes in expert selection between iterations are controlled by Assumption 4.3. The bound also captures the benefit of averaging multiple perturbation directions. 6Preprint For fixed c > 0, mN,c remains bounded as N grows and converges to 5/4,while VN,d,c = Oc(1 + d/N ). Thus, for fixed L and ρ, Eq. (12) scales as 
+
+Oc
+
+p(L + 2 ρ)(1 + d/N )[ F0(θ0) − F⋆]/T + √Ldτ + σ/ √B
+
+
+
+, where Oc hides only numerical constants and constants depending on c. For a fixed number of iterations, increasing N therefore improves directional averaging and reduces the leading dimensional dependence from d to d/N ,with diminishing returns as N grows. This improvement must be balanced against query cost. Each ZOMoE iteration uses N + 1 forward queries, so a total query budget Q allows approximately T =
+
+Q/ (N + 1) iterations. The leading optimization term then scales as Oc
+
+p(N + 1)(1 + d/N )/Q 
+
+
+
+.Its N -dependent part is N + d/N , which is balanced at N ≍ √d. This scaling describes the leading optimization term; the best finite N can also depend on the clipping threshold c, the normalization floor τ , the minibatch noise level σ/ √B, and the total query budget Q.Finally, for fixed N , d, and c, the optimization term decays as O(T −1/2). If the normalization floor and minibatch noise scale as τ = O(T −1) and σ/ √B = O(T −1/2), the full bound has the same rate. Otherwise, these two terms determine the limiting neighborhood. 
+
+## 5 EXPERIMENTS 
+
+5.1 SETUP AND QUESTIONS 
+
+We fine-tune OLMoE-1B-7B (Muennighoff et al., 2024) and Qwen3.5-35B-A3B (Team, 2026) on six classification and three question-answering tasks, using at most 1,000 training examples per task. We compare against MeZO (Malladi et al., 2023), Sparse-MeZO, SubZero, MuZO-SGD, and FZOO (Dang et al., 2025), with AdamW as a first-order reference. All runs use seed 42. Checkpoints are selected on validation performance, and evaluation uses ordinary dynamic routing. Full protocols are provided in Appendix A. Our experiments examine whether ZOMoE improves downstream performance and optimization progress, whether replay contributes beyond router freezing, and whether maintaining consistent expert paths preserves the memory and runtime efficiency of forward-only fine-tuning. 5.2 Q1: D OES ZOM OE I MPROVE FINE -T UNING ?
+
+Higher average accuracy with gains across tasks. ZOMoE achieves the highest average test accuracy among the evaluated ZO methods on both backbones (Table 1). It improves over FZOO, the strongest ZO baseline on average, by 3.23 percentage points on OLMoE and 2.80 on Qwen3.5 ,with gains on all twelve classification model–task pairs. The gains are not confined to tasks on which existing ZO methods already adapt well. On COPA, where the ZO baselines other than FZOO do not improve over zero-shot accuracy on either backbone, ZOMoE exceeds FZOO by 5.0 and 9.0 points, respectively. ZOMoE also achieves the highest mean QA F1 on both backbones, extending the results to answer generation and entity selection (Appendix B.3). 
+
+Sustained progress within the forward-query budget. To examine how these end-to-end gains develop, Figure 2 tracks validation loss against training forward queries on three typical datasets (full trajectories are provided in Appendix C.2). MeZO often loses its initial progress, while FZOO moderates this behavior but can plateau or rebound. ZOMoE maintains a downward loss trend on SST-2 and COPA and reaches a lower minimum than this reference on all twelve model–task pairs (Appendix C.2). Eq. (5) helps interpret this contrast: without replay, the measured loss differ-ence combines the parameter response with changes caused by switching experts. FZOO averages multiple directions, but each query can still follow a different expert path. ZOMoE removes this switching contribution by reusing the same paths within an update. The resulting loss comparisons are therefore more consistent, offering an explanation for its more sustained descent. To quantify query efficiency, we use each frozen-router FZOO run’s minimum post-update valida-tion loss as a common target and count the queries required to first reach it. ZOMoE requires fewer queries on ten of twelve model–task pairs. Across SST-2, RTE, and COPA, shown in Figure 2, the task-wise ratios average 2.68 × on OLMoE and 3.49 × on Qwen3.5. Together with the lower minima, these results distinguish two benefits: faster progress toward a common loss target on most 7Preprint Table 1: ZOMoE achieves the highest average test accuracy among the ZO methods on both backbones. Values are percentages; Avg. is the six-task mean and bold marks the best ZO result. 
+
+Method SST-2 RTE BoolQ COPA WiC MultiRC Avg. 
+
+OLMoE-1B-7B 
+
+Zero-shot 66.86 65.70 68.20 75.00 50.63 68.60 65.83 MeZO 85.67 79.06 68.60 75.00 51.72 74.00 72.34 Sparse-MeZO 84.98 71.12 66.60 71.00 54.08 71.00 69.80 SubZero 84.86 77.26 68.90 75.00 55.49 71.90 72.23 MuZO-SGD 72.13 75.45 68.70 75.00 55.80 70.50 69.60 FZOO 86.70 76.90 68.20 81.00 56.27 73.30 73.73 ZOMoE 91.63 82.67 68.80 86.00 58.46 74.20 76.96 
+
+AdamW 93.69 81.95 77.30 88.00 65.67 81.20 81.30 
+
+Qwen3.5-35B-A3B 
+
+Zero-shot 56.54 86.64 71.30 83.00 60.50 85.50 73.91 MeZO 87.16 88.81 86.50 79.00 72.41 89.50 83.90 Sparse-MeZO 81.65 87.73 85.70 79.00 69.91 88.00 82.00 SubZero 85.55 88.09 86.50 81.00 71.63 89.50 83.71 MuZO-SGD 77.18 88.09 81.50 81.00 71.32 84.30 80.56 FZOO 87.84 89.53 87.30 83.00 69.91 87.10 84.11 ZOMoE 90.83 90.61 88.50 92.00 70.85 88.70 86.91 
+
+AdamW OOM OOM OOM OOM OOM OOM -0 5 10 15 20 0.3 0.4 0.5 0.6 
+
+> Validation loss
+
+3.33×    
+
+> 20k / 6k queries
+> SST-2
+> 0510 15 0.4 0.5 0.6
+
+1.31×      
+
+> 10.5k / 8k queries
+> RTE
+> 0510 15 20 0.45 0.50 0.55
+
+3.40×     
+
+> 8.5k / 2.5k queries
+> COPA
+> 0510 15 20
+> Training forward queries (thousands)
+> 0.4 0.6 0.8
+> Validation loss
+
+3.20×     
+
+> 16k / 5k queries
+> SST-2
+> 0510 15 20
+> Training forward queries (thousands)
+> 0.20 0.25 0.30
+
+3.88×     
+
+> 15.5k / 4k queries
+> RTE
+> 0510 15 20
+> Training forward queries (thousands)
+> 0.40 0.45 0.50
+
+3.40×   
+
+> 8.5k / 2.5k queries
+> COPA
+> OLMoE-1B-7B Qwen3.5-35B-A3B
+> Ratio = FZOO / ZOMoE queries to the same FZOO loss target
+> MeZO FZOO ZOMoE
+
+Figure 2: ZOMoE reaches FZOO’s best validation loss with fewer forward queries. Un-smoothed validation loss evaluated with ordinary dynamic routing; rows show OLMoE and Qwen3.5. Dashed lines indicate its minimum post-update loss; squares (FZOO) and circles (ZOMoE) mark the first evaluations that reach this target. Annotations report query counts and their ratio, QFZOO /Q ZOMoE .tasks, and a lower loss reached within the observed budget across all twelve pairs. We next isolate the contribution of replay from that of router freezing. 5.3 Q2: D OES REPLAY CONTRIBUTE BEYOND ROUTER FREEZING ?
+
+Replay improves accuracy with a trainable router. Table 2 separates expert replay from router freezing. Under matched optimizer settings with a trainable router, adding replay improves average accuracy by 0.94 points on OLMoE and 2.16 on Qwen3.5. By comparison, freezing the router without replay yields gains of 0.74 and 0.24 points over the same trainable-router baseline. Thus, 8Preprint Table 2: Router freezing and expert replay across tasks. Test accuracy (%), seed 42. Gold , silver , and bronze mark the three highest distinct scores per column within each backbone; ties share a color. Bold row labels identify the main ZOMoE configurations. 
+
+Router Replay SST-2 RTE BoolQ COPA WiC MultiRC Avg. 
+
+OLMoE-1B-7B 
+
+Trainable No 86.70 76.90 68.20 81.00 56.27 73.30 73.73 Trainable Yes 91.06 80.51 68.20 82.00 52.66 73.60 74.67 Frozen No 87.39 81.23 68.60 77.00 57.68 74.90 74.47 
+
+Frozen Yes 91.63 82.67 68.80 86.00 58.46 74.20 76.96 Qwen3.5-35B-A3B 
+
+Trainable No 87.84 89.53 87.30 83.00 69.91 87.10 84.11 Trainable Yes 91.17 90.61 88.60 87.00 71.16 89.10 86.27 Frozen No 86.58 89.89 85.00 84.00 72.10 88.50 84.35 
+
+Frozen Yes 90.83 90.61 88.50 92.00 70.85 88.70 86.91 
+
+replay can improve accuracy even when the router weights are updated during training; freezing them is not required. 
+
+Frozen router weights do not imply fixed expert paths. Replay also complements freezing on OL-MoE: with router weights frozen in both runs, it raises average accuracy from 74.47% to 76.96%, a 2.5-point gain under identical optimizer settings. This is consistent with Eq. (5): frozen router weights do not prevent upstream perturbations from changing expert selections, whereas replay removes this switching term from the finite difference. The two controls are therefore not inter-changeable: freezing fixes a subset of parameters, whereas replay fixes expert selections within each estimate. 5.4 Q3: W HAT DOES REPLAY COST ?
+
+Path consistency preserves the forward-only memory footprint. Replay caches only selected expert indices, not intermediate activations or routing coefficients. Its storage therefore scales with the number of routed token positions and selected experts, rather than the size of the trainable pa-rameter vector. Consistent with this design, Figure 3 shows nearly identical peak allocated memory for ZOMoE and FZOO. On SST-2, ZOMoE fine-tunes Qwen3.5-35B-A3B on a single H200 with 68.60 GiB of peak allocated memory, whereas our full-parameter AdamW baseline runs out of mem-ory. 0 40 80 120    
+
+> Peak allocated memory (GiB)
+> MeZO Sparse-MeZO SubZero MuZO-SGD FZOO
+> ZOMoE
+> AdamW
+> 14.42 15.67 14.43 14.42 14.92
+> 14.92
+> 104.24
+> OLMoE-1B-7B
+> 040 80 120
+> Peak allocated memory (GiB)
+> 67.59 70.09 67.62 67.59 68.59
+> 68.60
+> OOM
+> Qwen3.5-35B-A3B
+
+Figure 3: ZOMoE preserves the memory efficiency of ZO fine-tuning. Peak allocated GPU memory on SST-2; dashed lines mark device capacity. Qwen3.5 AdamW runs out of memory on one H200. Measurement settings are in Appendix B.1. 
+
+No additional queries and little runtime overhead. Collecting the cache also requires no addi-tional forward pass: the unperturbed forward already required by the one-sided estimator supplies both the expert indices and the shared baseline loss. An update with N directions therefore still uses 
+
+N + 1 forward queries. To isolate the cost of handling the cache, we compare FZOO and ZOMoE 9Preprint with frozen routers, identical optimizer settings, and identical token sequences. Throughput differs by at most 1.09% in our sequential implementation (Figure 4, Appendix B.1). 
+
+Additional experiments. Additional experiments show that replay adds little overhead and im-proves average performance under matched settings and on QA tasks, although its gains vary across optimizers (Appendix B). Routing diagnostics and full loss curves show more expert switching at larger perturbations and task-dependent loss reduction (Appendix C). Sensitivity studies support small perturbations and identify effective hyperparameter ranges (Appendices C.3 and C.4). 
+
+## 6 CONCLUSION 
+
+ZOMoE addresses path inconsistency by reusing expert indices from the unperturbed forward within each ZO update while recomputing continuous routing responses, with the same forward pro-viding the one-sided loss baseline. Under smoothness, minibatch sampling, and controlled loss changes from expert reselection, we establish an explicit average-stationarity guarantee. Empiri-cally, ZOMoE achieves the highest average downstream accuracy among evaluated ZO methods on both backbones, with negligible replay overhead and substantially lower memory use than first-order fine-tuning. AI USE STATEMENT 
+
+We used generative AI tools to polish the language and improve the readability of the manuscript, and to assist in writing the experimental code. 
+
+## REFERENCES 
+
+Zhijie Cai, Haolong Chen, and Guangxu Zhu. AdaMeZO: Adam-style zeroth-order optimizer for LLM fine-tuning without maintaining the moments. In International Conference on Machine Learning , 2026. URL https://arxiv.org/abs/2605.00650 .Yiming Chen, Yuan Zhang, Liyuan Cao, Kun Yuan, and Zaiwen Wen. Enhancing zeroth-order fine-tuning for language models with low-rank structures, 2024. URL https://arxiv.org/ abs/2410.07698 .Cursor Research Team. Composer 2 technical report. Technical report, 2026. URL https: //cursor.com/resources/Composer2.pdf .Sizhe Dang, Yangyang Guo, Yanjun Zhao, Haishan Ye, Xiaodong Zheng, Guang Dai, and Ivor Tsang. Fzoo: Fast zeroth-order optimizer for fine-tuning large language models towards adam-scale speed, 2025. URL https://arxiv.org/abs/2506.09034 .Tim Dettmers, Artidoro Pagnoni, Ari Holtzman, and Luke Zettlemoyer. QLoRA: Efficient finetuning of quantized LLMs. In Advances in Neural Information Processing Systems , 2023. URL https: //arxiv.org/abs/2305.14314 .Jinjie Fang, Chengxun Jin, Tianxing Man, Yi Chang, and Bin Gu. LOZO+: Provably efficient zeroth-order fine-tuning via greedy low-rank subspace selection. In International Conference on Machine Learning , 2026. William Fedus, Barret Zoph, and Noam Shazeer. Switch transformers: Scaling to trillion parameter models with simple and efficient sparsity. Journal of Machine Learning Research , 23(120):1–39, 2022. URL https://arxiv.org/abs/2101.03961 .Tanmay Gautam, Youngsuk Park, Hao Zhou, Parameswaran Raman, and Wooseok Ha. Variance-reduced zeroth-order methods for fine-tuning language models, 2024. URL https://arxiv. org/abs/2404.08080 .Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen. LoRA: Low-rank adaptation of large language models, 2021. URL https: //arxiv.org/abs/2106.09685 .10 Preprint Albert Q. Jiang, Alexandre Sablayrolles, Antoine Roux, Arthur Mensch, Blanche Savary, Chris Bamford, Devendra Singh Chaplot, Diego de las Casas, Emma Bou Hanna, Florian Bressand, Gi-anna Lengyel, Guillaume Bour, Guillaume Lample, L´ elio Renard Lavaud, Lucile Saulnier, Marie-Anne Lachaux, Pierre Stock, Sandeep Subramanian, Sophia Yang, Szymon Antoniak, Teven Le Scao, Th´ eophile Gervet, Thibaut Lavril, Thomas Wang, Timoth´ ee Lacroix, and William El Sayed. Mixtral of experts, 2024. URL https://arxiv.org/abs/2401.04088 .Dmitry Lepikhin, HyoukJoong Lee, Yuanzhong Xu, Dehao Chen, Orhan Firat, Yanping Huang, Maxim Krikun, Noam Shazeer, and Zhifeng Chen. GShard: Scaling giant models with condi-tional computation and automatic sharding, 2020. URL https://arxiv.org/abs/2006. 16668 .Wei Lin, Yining Jiang, Qingyu Song, Qiao Xiang, and Hong Xu. AGZO: Activation-guided zeroth-order optimization for LLM fine-tuning, 2026. URL https://arxiv.org/abs/2601. 17261 . Accepted at ICML 2026. Yong Liu, Zirui Zhu, Chaoyu Gong, Minhao Cheng, Cho-Jui Hsieh, and Yang You. Sparse MeZO: Less parameters for better performance in zeroth-order LLM fine-tuning, 2024. URL https: //arxiv.org/abs/2402.15751 .Wenhan Ma, Hailin Zhang, Liang Zhao, Yifan Song, Yudong Wang, Zhifang Sui, and Fuli Luo. Stabilizing MoE reinforcement learning by aligning training and inference routers, 2025. URL 
+
+https://arxiv.org/abs/2510.11370 .Sadhika Malladi, Tianyu Gao, Eshaan Nichani, Alex Damian, Jason D. Lee, Danqi Chen, and Sanjeev Arora. Fine-tuning language models with just forward passes, 2023. URL https: //arxiv.org/abs/2305.17333 .Niklas Muennighoff, Luca Soldaini, Dirk Groeneveld, Kyle Lo, Jacob Morrison, Sewon Min, Weijia Shi, Pete Walsh, Oyvind Tafjord, Nathan Lambert, Yuling Gu, Shane Arora, Akshita Bhagia, Dustin Schwenk, David Wadden, Alexander Wettig, Binyuan Hui, Tim Dettmers, Douwe Kiela, Ali Farhadi, Noah A. Smith, Pang Wei Koh, Amanpreet Singh, and Hannaneh Hajishirzi. OLMoE: Open mixture-of-experts language models, 2024. URL https://arxiv.org/abs/2409. 02060 .Yurii Nesterov and Vladimir Spokoiny. Random gradient-free minimization of convex functions. 
+
+Foundations of Computational Mathematics , 17(2):527–566, 2017. Yuezhang Peng, Yuxin Liu, Fei Wen, and Xie Chen. MUZO: Leveraging multiple queries and momentum for zeroth-order fine-tuning of large language models. In Proceedings of the 2025 Conference on Empirical Methods in Natural Language Processing , pp. 8566–8584. Association for Computational Linguistics, 2025. doi: 10.18653/v1/2025.emnlp-main.432. URL https: //aclanthology.org/2025.emnlp-main.432/ .Samyam Rajbhandari, Conglong Li, Zhewei Yao, Minjia Zhang, Reza Yazdani Aminabadi, Am-mar Ahmad Awan, Jeff Rasley, and Yuxiong He. DeepSpeed-MoE: Advancing mixture-of-experts inference and training to power next-generation AI scale. In Proceedings of the 39th International Conference on Machine Learning , 2022. URL https://proceedings.mlr. press/v162/rajbhandari22a.html .Melissa Roemmele, Cosmin Adrian Bejan, and Andrew S. Gordon. Choice of plausible alterna-tives: An evaluation of commonsense causal reasoning. In AAAI Spring Symposium on Logical Formalizations of Commonsense Reasoning , 2011. URL https://asgordon.github.io/ publications/AAAI-SPRING11A.PDF .Sifeng Shang, Jiayi Zhou, Chenyu Lin, Minxian Li, and Kaiyang Zhou. Fine-tuning quantized neural networks with zeroth-order optimization. In International Conference on Learning Repre-sentations , 2026. URL https://arxiv.org/abs/2505.13430 .Noam Shazeer, Azalia Mirhoseini, Krzysztof Maziarz, Andy Davis, Quoc Le, Geoffrey Hinton, and Jeff Dean. Outrageously large neural networks: The sparsely-gated mixture-of-experts layer, 2017. URL https://arxiv.org/abs/1701.06538 .11 Preprint James C. Spall. Multivariate stochastic approximation using a simultaneous perturbation gradient approximation. IEEE Transactions on Automatic Control , 37(3):332–341, 1992. Qwen Team. Qwen3.5: Towards native multimodal agents, February 2026. URL https://qwen. ai/blog?id=qwen3.5 .Ramon van Handel. Probability in high dimension, 2016. URL https://web.math. princeton.edu/˜rvan/APC550.pdf . APC 550 Lecture Notes, Princeton University, ver-sion of December 21, 2016. Roman Vershynin. High-Dimensional Probability: An Introduction with Applications in Data Sci-ence . Cambridge University Press, 2018. doi: 10.1017/9781108231596. Shuo Wang, Ziyu Chen, and Ming Tang. CurvZO: Adaptive curvature-guided sparse zeroth-order optimization for efficient LLM fine-tuning. In International Conference on Machine Learning ,2026. URL https://arxiv.org/abs/2603.21725 .Ziming Yu, Pan Zhou, Sike Wang, Jia Li, Mi Tian, and Hua Huang. Zeroth-order fine-tuning of LLMs in random subspaces, 2024. URL https://arxiv.org/abs/2410.08989 .Kairun Zhang, Haoyu Li, Yanjun Zhao, Yifan Sun, and Huan Zhang. Learning a zeroth-order optimizer for fine-tuning LLMs. In International Conference on Machine Learning , 2026. URL 
+
+https://arxiv.org/abs/2510.00419 .Yihua Zhang, Pingzhi Li, Junyuan Hong, Jiaxiang Li, Yimeng Zhang, Wenqing Zheng, Pin-Yu Chen, Jason D. Lee, Wotao Yin, Mingyi Hong, Zhangyang Wang, Sijia Liu, and Tianlong Chen. Revisiting zeroth-order optimization for memory-efficient LLM fine-tuning: A benchmark, 2024. URL https://arxiv.org/abs/2402.11592 .Jiajun Zhou, Yifan Yang, Kai Zhen, Ziyue Liu, Yequan Zhao, Ershad Banijamali, Athanasios Mouchtaris, Ngai Wong, and Zheng Zhang. QuZO: Quantized zeroth-order fine-tuning for large language models, 2025. URL https://arxiv.org/abs/2502.12346 .Yuan Zhuang, Yi Shen, Yuexin Bian, Qing Su, Shihao Ji, Yuanyuan Shi, and Fei Miao. LD-MoLE: Learnable dynamic routing for mixture of LoRA experts. In International Conference on Learning Representations , 2026. URL https://arxiv.org/abs/2509.25684 .12 Preprint 
+
+## A EXPERIMENTAL SETUP 
+
+A.1 HARDWARE AND SOFTWARE 
+
+Our main experiments use 1× NVIDIA H200 GPU (141 GB) per run. The implementation uses Python, PyTorch for model execution and optimization, Hugging Face Transformers for pretrained models and tokenizers, Hugging Face Datasets for data loading, and NumPy for data sampling and numerical operations. ZO forward passes use bfloat16, and perturbation queries execute sequen-tially on one device. Our implementation follows the FZOO estimator without its parallel CUDA execution engine. The pretrained checkpoints are OLMoE-1B-7B-0125 and Qwen3.5-35B-A3B. The routing diagnostic records PyTorch 2.13.0 with CUDA 12.9 and Transformers 5.13.1. A.2 DATASETS AND EVALUATION 
+
+Following the large-model evaluation setup of MeZO and FZOO (Malladi et al., 2023; Dang et al., 2025), we use a limited labeled training set and separate development and test subsets. We ran-domly sample 1,000 training examples and a disjoint 500-example development set from the orig-inal training split. We sample up to 1,000 test examples from the original validation split. This gives 872 test examples for SST-2, 277 for RTE, 638 for WiC, and 1,000 each for BoolQ, MultiRC and QA tasks. COPA has only 400 original training examples, so we use 300/100/100 examples for train/validation/test. All methods use the same task-specific subsets and seed 42; Appendix B.4 additionally uses seeds 13 and 87. We evaluate every 100 updates, restore the checkpoint with the highest validation accuracy (classifi-cation) or F1 (QA), and report its held-out test score. Each task runs allow at most 4,000 updates and stop after 15 evaluations without improvement following a 500-update warmup; MuZO-SGD uses 1,000 updates. Zero-shot evaluation uses the same test examples. Model selection and all reported evaluations use ordinary dynamic routing. Classification training uses cross-entropy over candidate answers, with continuation scores com-puted from answer-token likelihoods. For the QA tasks, training uses gold-answer language-model loss, while evaluation follows the task-specific answer format. On SQuAD and DROP, we generate answers using greedy decoding with at most 50 new tokens, stopping at a newline or an end-of-sequence token. The first answer line is evaluated using token-overlap F1 against the reference answers. On ReCoRD, we select an answer from the supplied candidate entities rather than generat-ing it freely, and evaluate the selected entity using token-overlap F1 against the reference answers. 13 Preprint A.3 HYPERPARAMETERS AND OPTIMIZER CONFIGURATIONS 
+
+We use grid search over the hyperparameter values in Table 3. The table covers both classification and question answering. Checkpoint selection and test evaluation follow Appendix A.2. Table 3: Hyperparameter search grids and fixed settings for ZO methods. Braces denote candi-date values; single values are fixed. Central ZO denotes MeZO, Sparse-MeZO, and SubZero.                                      
+
+> Hyperparameter Central ZO FZOO ZOMoE Learning rate {5×10 −7,10 −6,5×10 −5}{5×10 −5,6×10 −5}
+> Perturbation scale ϵ10 −3{10 −4,3×10 −4}
+> Directions N144
+> Coefficient clip cNone {0.7,1}
+> Training batch size 16 Learning-rate schedule Constant Weight decay 0Maximum updates 4,000 Evaluation interval 100 updates Maximum input length 512 (classification); 768 (QA) Maximum generated tokens 50 (SQuAD and DROP)
+
+Central-difference methods. MeZO uses Gaussian directions. Sparse-MeZO perturbs 12.5% of expert parameters and 25% of shared parameters. SubZero uses rank-8 directions for matrix pa-rameters and resamples its subspace every 500 updates. MuZO-SGD averages four central pairs per update with ϵ = 10 −3 and learning rates 10 −6 on OLMoE and 5 × 10 −7 on Qwen3.5, using a 1,000-update budget. These methods do not clip their finite-difference coefficients. MeZO is the central-difference baseline for QA. 
+
+FZOO and ZOMoE. Both methods use Rademacher directions and population-standard-deviation normalization. The normalization floor is 10 −8 for classification and ReCoRD, and 
+
+0.03125 for SQuAD and DROP. The main classification FZOO baseline trains the router; the frozen-router control changes only this setting. 
+
+AdamW. The first-order baseline uses learning rate 2 × 10 −5, (β1, β 2) = (0 .9, 0.999) , optimizer epsilon 10 −8, zero weight decay, and gradient-norm clipping at 1.0. It uses linear learning-rate decay over 4,000 updates with 120 warmup updates, gradient checkpointing, and microbatches of one example accumulated to an effective batch size of 16. Parameters and optimizer states are maintained in FP32, with bfloat16 forward computation. The evaluation and checkpoint-selection protocol matches the ZO runs. 14 Preprint A.4 PROMPT TEMPLATES AND ANSWER SPACES 
+
+Table 4 specifies the task templates. Italic angle-bracketed fields are replaced by example content; 
+
+←- marks an actual newline, while other line wrapping is for display. Each candidate continuation starts with one space. BoolQ questions are capitalized and receive a final question mark if absent. SQuAD includes the title line only when a title is available. ReCoRD removes @placeholder 
+
+from the query and scores the example’s entity candidates. For Qwen3.5 SQuAD and DROP, we place the template in one user message. The tokenizer’s chat template uses add generation prompt=True and enable thinking=False . OLMoE uses the plain template. These formatting choices are shared across optimizers within each model and task. Table 4: Task prompts and answer spaces. Literal prompt text is monospaced; input fields are italicized. ←- denotes a newline. 
+
+Task Input template Answer space Classification and candidate selection 
+
+SST-2 ⟨sentence ⟩ It was terrible great 
+
+RTE ⟨premise ⟩ ← -
+
+Does this mean that "⟨hypothesis ⟩" is true? Yes or No? Yes , No 
+
+BoolQ ⟨passage ⟩ ⟨question ⟩? No , Yes 
+
+COPA ⟨premise ⟩ What was the ⟨cause/effect ⟩? ⟨choice 1 ⟩⟨choice 2 ⟩
+
+WiC Does the word "⟨word ⟩" have the same meaning in the following two sentences? ←-
+
+⟨sentence 1 ⟩ ← -
+
+⟨sentence 2 ⟩ ← -
+
+Yes or No? ←-
+
+Answer: No , Yes 
+
+MultiRC ⟨paragraph ⟩ ← -
+
+Question: ⟨question ⟩ ← -
+
+I found this answer "⟨answer ⟩". Is that correct? Yes or No? ←-
+
+Answer: No , Yes 
+
+ReCoRD ⟨passage ⟩ ← -
+
+⟨query without placeholder ⟩
+
+Candidate entities 
+
+Answer generation 
+
+SQuAD Title: ⟨title ⟩ ← -
+
+Context: ⟨context ⟩ ← -
+
+Question: ⟨question ⟩ ← -
+
+Answer: 
+
+Gold answer text DROP Passage: ⟨passage ⟩ ← -
+
+Question: ⟨question ⟩ ← -
+
+Answer: 
+
+Gold answer text 
+
+15 Preprint 
+
+## B ADDITIONAL EXPERIMENTAL RESULTS 
+
+This section supplements Sections 5.2–5.4 with absolute throughput, results over three seeds, a perturbation-scale search for MeZO, and a first-order PEFT reference. B.1 MEMORY AND ABSOLUTE THROUGHPUT 
+
+For Figures 3 and 4, each frozen-router FZOO–ZOMoE pair processes identical active-token se-quences with (η, ϵ, N, c ) = (5 × 10 −5, 10 −4, 4, 1) . Replay is the only difference. Both methods use the common sequential implementation described in Appendix A.1; the comparison measures replay overhead and does not benchmark FZOO’s parallel CUDA engine. We measure throughput over updates 100–999, excluding warmup and evaluation, with five sequential forward queries per update. Figure 4 shows the relative throughput change summarized in Section 5.4, and Table 5 gives the absolute rates underlying it. Rates count active tokens once per training forward query: P 
+
+> t
+
+qtTt/ P 
+
+> t
+
+st, where qt = 5 , Tt counts active tokens and st is update time. Unique-input-token throughput is one fifth of the displayed rate; relative changes are identical. The memory benchmark uses SST-2, batch size 16, evaluation batch size 4, and maximum input length 512. FZOO and ZOMoE use the matched runs; other ZO methods use a 100-update bench-mark. AdamW’s OLMoE peak is measured during its full SST-2 run. We report peak allocated memory, and assign no numerical value to an out-of-memory run. −1.0 −0.5 0.0 0.5 1.0     
+
+> Throughput change vs. FZOO (%)
+> SST-2 RTE BoolQ COPA WiC MultiRC -0.04% +0.39% -0.06% -0.20% +0.39% -0.27%
+> OLMoE-1B-7B
+> −1.0 −0.5 0.0 0.5 1.0
+> Throughput change vs. FZOO (%)
+> SST-2 RTE BoolQ COPA WiC MultiRC -0.56% +0.29% +0.59% -0.48% -1.09% +0.00%
+> Qwen3.5-35B-A3B
+
+Figure 4: Replay preserves training throughput. Relative throughput change from frozen-router FZOO to ZOMoE on H200, with identical optimizer settings and token sequences. Absolute rates are in Table 5. Table 5: Absolute training throughput across six tasks. Forward-query tokens/s for the matched FZOO–ZOMoE runs used in Figure 4; ∆ is the relative change from FZOO. 
+
+Model Method SST-2 RTE BoolQ COPA WiC MultiRC OLMoE FZOO 787.8 3,973.1 5,666.4 1,227.7 2,571.4 11,674.2 ZOMoE 787.5 3,988.4 5,663.1 1,225.3 2,581.5 11,642.8 
+
+∆ −0.04% +0 .39% −0.06% −0.20% +0 .39% −0.27% 
+
+Qwen3.5 FZOO 481.2 2,571.6 4,046.5 630.9 1,483.1 8,994.0 ZOMoE 478.5 2,578.9 4,070.2 627.9 1,467.0 8,994.4 
+
+∆ −0.56% +0 .29% +0 .59% −0.48% −1.09% +0 .00% 
+
+B.2 CENTRAL -DIFFERENCE REPLAY ACROSS TASKS 
+
+To investigate whether expert replay extends to central-difference ZO methods and assess the re-spective contributions of router freezing and replay, we compare three MeZO variants across six tasks on both backbones: standard MeZO with a trainable router, MeZO with a frozen router, and frozen-router MeZO with expert replay. The last variant reuses the clean expert indices for both positive and negative perturbation queries (Table 6). 16 Preprint Table 6: Task-level effects of adding replay to MeZO. Test accuracy (%); Avg. is the six-task mean and ∆ compares Replay with frozen-router MeZO.                                      
+
+> Variant SST-2 RTE BoolQ COPA WiC MultiRC Avg. ∆
+> OLMoE-1B-7B
+> Standard MeZO 85.67 79.06 68.60 75.00 51.72 74.00 72.34 –Frozen, no replay 86.01 82.31 68.20 79.00 54.55 73.80 73.98 –Replay 87.96 81.23 69.50 77.00 58.78 71.80 74.38 +0 .40
+> Qwen3.5-35B-A3B
+> Standard MeZO 87.16 88.81 86.50 79.00 72.41 89.50 83.90 –Frozen, no replay 87.96 87.36 85.80 80.00 70.38 88.00 83.25 –Replay 89.56 89.53 86.70 82.00 71.94 87.70 84.57 +1 .32
+
+Router freezing alone improves mean accuracy on the smaller OLMoE model but slightly reduces it on the larger Qwen3.5 model. The replay configurations achieve the highest mean accuracy on both backbones, exceeding frozen-router MeZO by 0.40 and 1.32 percentage points, respectively. On Qwen3.5, replay also recovers the loss from freezing and surpasses standard MeZO. These results support extending expert replay beyond one-sided estimation to central differences. Freezing router parameters does not fix expert selection, since perturbations to upstream parameters can still change the router inputs. Replay directly keeps the selected experts consistent across the two perturbed forwards. Thus, replay addresses perturbation-induced expert switching that router freezing alone does not prevent. B.3 QUESTION ANSWERING 
+
+Table 7: ZOMoE achieves the highest average QA F1 on both backbones. We report test F1 (%) using seed 42. Zero-shot references use the same prompts, test subsets, and scoring protocol. SQuAD and DROP use free-form generation, while ReCoRD uses entity selection. Avg. denotes the mean across the three tasks, and bold indicates the best result.                                        
+
+> Model Method SQuAD DROP ReCoRD Avg. OLMoE Zero-shot 62.16 20.99 24.69 35.95 MeZO 80.22 50.99 22.55 51.25 FZOO 78.69 53.52 27.03 53.08 ZOMoE 83.22 57.40 26.25 55.62
+> Qwen3.5 Zero-shot 23.18 3.41 25.67 17.42 MeZO 84.73 69.78 32.84 62.45 FZOO 86.79 75.82 34.27 65.63 ZOMoE 87.89 77.10 52.89 72.63
+
+We evaluate whether ZOMoE’s benefits extend from classification to question answering on SQuAD, DROP, and ReCoRD. SQuAD and DROP require free-form answers, whereas ReCoRD requires selecting an entity from the supplied candidates. We fine-tune with gold-answer supervi-sion and compare held-out test F1 against zero-shot, MeZO, and FZOO under the same task-specific evaluation protocol (Table 7). Qwen3.5’s low zero-shot scores on SQuAD and DROP reflect the difficulty of producing concise answers under this protocol. Its non-thinking chat responses are limited to 50 tokens and scored only up to the first newline: explanations can dilute token-overlap F1 or precede an answer that is cut off. The sharp improvement after fine-tuning is consistent with learning both the task and the required answer format. With candidate-based evaluation on ReCoRD, Qwen3.5’s zero-shot F1 is instead comparable to OLMoE’s (25.67 versus 24.69). ZOMoE achieves the highest average F1 on both backbones, outperforming FZOO by 2.54 points on OLMoE and 7.00 points on Qwen3.5. These gains are consistent with the motivation for expert 17 Preprint replay: keeping expert selection fixed during perturbation queries reduces routing-induced variation in the loss differences used for ZO updates. The improvements on both generated answers and entity selection show that the benefit extends across answer formats. B.4 RESULTS OVER THREE SEEDS 
+
+We repeat the main OLMoE comparisons with seeds 13 and 87 in addition to seed 42. The seed changes the train/development/test sampling, the data order, and the perturbation stream; every other setting is copied from the seed-42 run. The runs cover ZOMoE, frozen-router FZOO (the no-replay control in Table 2), and trainable-router FZOO and MeZO from Table 1. Qwen3.5 results use seed 42 only. Table 8 reports six-task averages for each seed, and Table 9 reports per-task means and standard deviations over seeds. Table 8: Six-task average test accuracy (%) on OLMoE-1B-7B for three seeds. Differences are computed per seed; the last column is the mean ± standard deviation over seeds. 
+
+Method Seed 42 Seed 13 Seed 87 Mean ± std ZOMoE (frozen router + replay) 76.96 73.91 76.75 75 .87 ± 1.70 
+
+FZOO, frozen router (no replay) 74.47 71.97 73.86 73 .43 ± 1.30 
+
+FZOO, trainable router (Table 1) 73.73 73.40 74.80 73 .98 ± 0.73 
+
+MeZO (Table 1) 72.34 72.24 72.71 72 .43 ± 0.25 
+
+Replay gain (ZOMoE − frozen-router FZOO) +2 .49 +1 .94 +2 .89 +2.44 ± 0.48 
+
+ZOMoE − trainable-router FZOO +3 .23 +0 .51 +1 .95 +1 .90 ± 1.36 
+
+ZOMoE − MeZO +4 .62 +1 .67 +4 .04 +3 .44 ± 1.56 
+
+Router freezing alone (frozen − trainable FZOO) +0 .74 −1.43 −0.94 −0.55 ± 1.14 
+
+Table 9: Per-task test accuracy (%) on OLMoE-1B-7B, mean ± standard deviation over seeds 42, 13, and 87. The last two rows average the per-seed differences.                                           
+
+> Method SST-2 RTE BoolQ COPA WiC MultiRC Avg. ZOMoE 91 .55 ±0.58 81 .11 ±1.63 70 .83 ±2.70 82 .33 ±4.73 56 .95 ±2.76 72 .47 ±1.51 75 .87 ±1.70
+> FZOO, frozen 86 .93 ±3.81 80 .51 ±0.96 69 .40 ±2.31 76 .00 ±1.00 54 .13 ±3.87 73 .63 ±2.11 73 .43 ±1.30
+> FZOO, trainable 88 .19 ±1.44 79 .06 ±1.91 69 .47 ±1.63 78 .67 ±2.08 55 .02 ±1.18 73 .47 ±1.76 73 .98 ±0.73
+> MeZO 86 .05 ±0.76 79 .18 ±0.55 68 .80 ±1.71 78 .00 ±2.65 52 .35 ±1.22 70 .20 ±3.29 72 .43 ±0.25
+> Replay gain +4 .63 ±4.37 +0 .60 ±0.75 +1 .43 ±1.08 +6 .33 ±4.62 +2 .82 ±5.10 −1.17 ±1.65 + 2.44 ±0.48
+> ZOMoE −FZOO (trainable) +3 .36 ±1.81 +2 .05 ±3.47 +1 .37 ±1.08 +3 .67 ±3.21 +1 .93 ±1.97 −1.00 ±2.26 +1 .90 ±1.36
+
+The replay gain is positive for every seed, and its standard deviation is about a fifth of its size. Router freezing alone is positive for one seed of three. Per task, replay raises the three-seed mean on five of six tasks; it does not on MultiRC ( −1.17 ± 1.65 ). ZOMoE leads trainable-router FZOO by +1 .90 ± 1.36 points, positive for every seed but smaller than the seed-42 margin of +3 .23 .Single tasks vary more across seeds, with standard deviations of up to 4.73 points, so we base our conclusions on six-task averages. B.5 MEZO WITH A PERTURBATION -SCALE SEARCH 
+
+MeZO in Table 1 uses ϵ = 10 −3, whereas FZOO and ZOMoE search ϵ ∈ { 10 −4, 3 × 10 −4}
+
+(Table 3). On OLMoE, we rerun MeZO with ϵ ∈ { 10 −4, 3 × 10 −4}, keeping all other settings, and select ϵ per task on development accuracy among the three values (Table 10). For seeds 13 and 87, we run ϵ = 3 × 10 −4 next to the existing ϵ = 10 −3 runs and select between them per seed and task; ϵ = 10 −4 was not rerun because it was never selected at seed 42. A development tie goes to 
+
+ϵ = 10 −3 (Table 11). 18 Preprint Table 10: MeZO with a perturbation-scale search on OLMoE-1B-7B, seed 42. Test accuracy (%). 
+
+Method SST-2 RTE BoolQ COPA WiC MultiRC Avg. MeZO, ϵ = 10 −3 (Table 1) 85.67 79.06 68.60 75.00 51.72 74.00 72.34 MeZO, ϵ = 3 × 10 −4 90.14 75.81 70.20 79.00 58.93 72.60 74.45 MeZO, ϵ = 10 −4 87.39 65.70 68.20 75.00 56.58 70.60 70.58 MeZO, ϵ selected on dev 90.14 79.06 70.20 79.00 58.93 74.00 75.22 ZOMoE (single ϵ = 10 −4) 91.63 82.67 68.80 86.00 58.46 74.20 76.96 
+
+Table 11: MeZO with a perturbation-scale search on OLMoE-1B-7B, mean ± standard devia-tion over seeds 42, 13, and 87. Test accuracy (%). The last row averages the per-seed differences.                                    
+
+> Method SST-2 RTE BoolQ COPA WiC MultiRC Avg. MeZO, ϵ= 10 −3(Table 1) 86 .05 ±0.76 79 .18 ±0.55 68 .80 ±1.71 78 .00 ±2.65 52 .35 ±1.22 70 .20 ±3.29 72 .43 ±0.25
+> MeZO, ϵ= 3 ×10 −488 .80 ±1.19 77 .86 ±2.18 70 .60 ±1.35 78 .67 ±0.58 56 .53 ±2.10 72 .37 ±1.07 74 .14 ±0.74
+> MeZO, ϵselected on dev 88 .49 ±1.61 79 .30 ±0.75 69 .83 ±2.47 79 .33 ±0.58 55 .17 ±3.69 71 .83 ±3.17 73 .99 ±1.16
+> ZOMoE (single ϵ= 10 −4)91 .55 ±0.58 81 .11 ±1.63 70 .83 ±2.70 82 .33 ±4.73 56 .95 ±2.76 72 .47 ±1.51 75 .87 ±1.70
+> ZOMoE −tuned MeZO +3 .06 +1 .81 +1 .00 +3 .00 +1 .78 +0 .63 +1 .88 ±0.97
+
+At seed 42, the search raises MeZO’s average by 2.88 points but leaves it 1.74 points below ZOMoE, even though MeZO chooses ϵ per task and ZOMoE uses one ϵ throughout. Over three seeds, tuned MeZO reaches 73 .99 ±1.16 , the level of trainable-router FZOO ( 73 .98 ±0.73 ). ZOMoE stays ahead of it by +1 .88 ± 0.97 points, positive for every seed ( +1 .74 , +0 .99 , and +2 .91 for seeds 42, 13, and 87), and its three-seed mean is higher on all six tasks. A fixed ϵ = 3 × 10 −4 gives the same picture (74 .14 ± 0.74 ). B.6 FIRST -ORDER PEFT REFERENCE : L ORA AND QL ORA We add first-order parameter-efficient fine-tuning as a separate quality–memory reference on OL-MoE. LoRA (Hu et al., 2021) with rank r = 16 , α = 32 , AdamW, and learning rate 10 −4 is applied to every attention and MLP projection, including per-expert adapters on all routed experts. It uses the same data, batch of 16 examples per update, 4,000-update budget, and development-based check-point selection as the ZO runs. Memory is peak allocated memory with standard backpropagation (no activation checkpointing) at the same batch of 16. QLoRA (Dettmers et al., 2023) uses the same adapters and hyperparameters, with the frozen weights of every adapted layer stored in 4-bit NF4 with double quantization. All runs use seed 42. Table 12: First-order PEFT reference on OLMoE-1B-7B, seed 42. Test accuracy (%) and peak allocated memory (GiB) at a batch of 16; parentheses give the ratio to ZOMoE’s peak memory. 
+
+Test accuracy (%) Peak memory, GiB ( × ZOMoE) Task LoRA QLoRA ZOMoE LoRA QLoRA ZOMoE SST-2 95.64 96.10 91.63 20.9 (1.40 ×) 11.7 (0.78 ×) 14.9 RTE 89.53 84.48 82.67 47.9 (3.21 ×) 38.6 (2.58 ×) 14.9 BoolQ 81.10 82.30 68.80 71.1 (4.68 ×) 61.9 (4.07 ×) 15.2 COPA 88.00 89.00 86.00 17.8 (1.19 ×) 8.7 (0.59 ×) 14.9 WiC 65.52 66.77 58.46 22.9 (1.54 ×) 13.6 (0.91 ×) 14.9 MultiRC 84.00 83.30 74.20 71.1 (4.68 ×) 61.9 (4.07 ×) 15.2 Avg. 83.97 83.66 76.96 42.0 (2.79 ×) 32.7 (2.18 ×) 15.0 
+
+LoRA is more accurate than ZOMoE (83.97 vs. 76.96 on average), but at the same batch of 16 it needs 2.79 × ZOMoE’s peak memory on average, and the ratio grows with input length ( 1.19 × on 19 Preprint COPA, 4.68 × on BoolQ and MultiRC). Both methods hold the same ≈13 GiB of BF16 weights. ZO runs every query without storing activations, so its peak memory is the weights plus one layer’s working set, whereas backpropagation keeps the activations of every layer, including those of all routed experts. LoRA’s optimizer state is small, so the gap is almost entirely activation mem-ory. Doubling the rank to r = 32 (α = 64 ) leaves the average accuracy unchanged (83.93) and adds 1.7 GiB of peak memory on average (43.6 GiB). On Qwen3.5-35B-A3B (SST-2), LoRA needs 91.5 GiB and ZOMoE 68.6 GiB. QLoRA stores the frozen weights in 4 bits. It saves 9.0–9.3 GiB over LoRA on every task, which is the weight term, and on the three short-input tasks it uses less memory than ZOMoE in BF16 (0.59 –0.91 ×). Quantization does not reduce activation memory, so on the long-input tasks (RTE, BoolQ, MultiRC) QLoRA still needs 2.58 –4.07 × ZOMoE’s peak memory. Weight quantization is orthogonal to the choice of optimizer: ZO fine-tuning of quantized models has been studied (Shang et al., 2026; Zhou et al., 2025), and replay only fixes routing indices, so it applies unchanged to a quantized forward pass. We have not evaluated this combination. Each ZOMoE update uses N + 1 = 5 forward passes and no backward pass. In our implementation, LoRA is faster per update, and we do not claim a wall-clock advantage over first-order PEFT. 
+
+## C OPTIMIZATION DIAGNOSTICS 
+
+C.1 PRELIMINARY LOSS AND ROUTING MEASUREMENTS 
+
+The COPA curves in Figure 1a,b use the same evaluations and query-count convention as Ap-pendix C.2. MeZO retains its backbone-specific baseline configuration; FZOO freezes the router and uses (ϵ, N, c ) = (10 −4, 4, 1) . They compare complete optimization recipes and do not isolate switching alone. 
+
+Multi-minibatch routing sweep. Figure 1c compares full-model Gaussian perturbations of the pretrained OLMoE and Qwen3.5 checkpoints. Both models use the same 32 disjoint SST-2 training minibatches of 8 examples (256 distinct examples, sampling seed 42). Four independent directions use seeds 101, 202, 303, and 404. Each direction is held fixed across 50 logarithmically spaced perturbation scales from 10 −4 to 10 −2. Inputs consist of the task prompt and gold verbalizer, trun-cated at 256 tokens using the native tokenizer of each model. We compare unordered top-k expert sets at non-padding positions, pooling changed-token and valid-token counts across batches and directions separately for each layer and scale. Native tokenization yields 3,821 valid tokens for OL-MoE and 3,700 for Qwen3.5. Each backbone contributes 6,400 perturbed forwards: 102,400 layer observations for OLMoE and 256,000 for Qwen3.5. Both sweeps perturb the full pretrained text model, including router parameters. The four directions are perturbation replicates, not independent fine-tuning seeds. Forward computation uses bfloat16. Each perturbed tensor is constructed in float32 from the ex-act original checkpoint values and the same Gaussian direction, avoiding cumulative add/subtract drift. OLMoE retains the original tensors and direction on GPU; Qwen3.5 stores original values on CPU and regenerates the identical direction at each scale, using one parameter tensor at a time. This storage change leaves the perturbation definition unchanged. Repeated clean forwards produce identical expert selections, all Qwen router logits and final hidden states are finite, and parameter restoration is checked exactly. The layer-averaged mismatch at ϵ = 10 −2 is 99 .9951% on OLMoE and 99 .9995% on Qwen3.5. Figures 5 and 6 show the respective layer-level measurements. The layer heatmaps supplement the averages in Figure 1c. At the smallest scale, ϵ = 10 −4, mean layer mismatch is 11 .72% on OLMoE and 28 .91% on Qwen3.5; at 10 −2, almost all valid-token expert sets differ. Rates vary across layers, so the mean summarizes distinct local routing responses. This is a fixed-checkpoint perturbation diagnostic: it does not directly measure gradient error or the switching rate of the frozen-router fine-tuning runs. Appendix C.5 measures both during fine-tuning. 20 Preprint 10 −4 10 −3 10 −2  
+
+> Perturbation scale ε
+> 14812 16
+> Routed layer
+> 020 40 60 80 100
+> Mismatch (%)
+
+Figure 5: Expert mismatch grows across the MoE stack as perturbations increase. Color shows the percentage of tokens whose selected expert set differs from the clean forward; rows denote layers. 10 −4 10 −3 10 −2 
+
+> Perturbation scale ε
+> 1510 15 20 25 30 35 40
+> Routed layer
+> 020 40 60 80 100
+> Mismatch (%)
+
+Figure 6: Perturbation-induced expert switching across Qwen3.5 layers. Each cell pools valid-token expert-set mismatch across the same 32 minibatches and four directions as Figure 1c. 21 Preprint C.2 ADDITIONAL OPTIMIZATION TRAJECTORIES AND MEASUREMENT DETAILS 
+
+Figure 7 extends the SST-2, RTE, and COPA comparison in Figure 2 to all six tasks, with the same query-to-target annotations. Figures 8 and 9 below add all five ZO baselines using the exact runs underlying Table 1. Their FZOO curves therefore use the trainable-router main baseline. All val-idation evaluations use unperturbed parameters and ordinary dynamic routing, with no smoothing; each curve stops at its recorded endpoint. Each task uses a fixed validation subset throughout train-ing. The horizontal axis counts training forward queries and excludes validation evaluation: two per MeZO update and five per FZOO/ZOMoE update. 0 5 10 15 20 0.3 0.4 0.5 0.6 
+
+> Validation loss
+
+3.33× 
+
+> 20k / 6k queries
+
+SST-2    
+
+> 0510 15 0.4 0.5 0.6
+
+1.31× 
+
+> 10.5k / 8k queries
+
+RTE      
+
+> 0.0 2.5 5.0 7.5 10.0 0.54 0.56 0.58 0.60
+
+0.80× 
+
+> 2k / 2.5k queries
+
+BoolQ     
+
+> 0510 15 20 0.45 0.50 0.55
+> Validation loss
+
+3.40× 
+
+> 8.5k / 2.5k queries
+
+COPA     
+
+> 0510 15 20 0.7 0.8
+
+0.73× 
+
+> 4k / 5.5k queries
+
+WiC      
+
+> 0510 15 20 0.50 0.55 0.60 0.65
+
+1.07× 
+
+> 8k / 7.5k queries
+
+MultiRC     
+
+> 0510 15 20 0.4 0.6 0.8
+> Validation loss
+
+3.20× 
+
+> 16k / 5k queries
+
+SST-2     
+
+> 0510 15 20 0.20 0.25 0.30
+
+3.88× 
+
+> 15.5k / 4k queries
+
+RTE      
+
+> 0510 15 20 0.3 0.4 0.5
+
+2.25× 
+
+> 9k / 4k queries
+
+BoolQ     
+
+> 0510 15 20
+> Training forward queries (thousands)
+> 0.40 0.45 0.50
+> Validation loss
+
+3.40× 
+
+> 8.5k / 2.5k queries
+
+COPA     
+
+> 0510 15 20
+> Training forward queries (thousands)
+> 0.5 0.6
+
+7.50× 
+
+> 7.5k / 1k queries
+
+WiC    
+
+> 0510 15
+> Training forward queries (thousands)
+> 0.35 0.40
+
+1.64× 
+
+> 9k / 5.5k queries
+
+MultiRC   
+
+> OLMoE-1B-7B Qwen3.5-35B-A3B
+> Ratio = FZOO / ZOMoE queries to the same FZOO loss target
+> MeZO FZOO ZOMoE
+
+Figure 7: Full query-efficiency comparison across all six tasks. Unsmoothed validation loss under ordinary dynamic routing. The FZOO reference freezes the router. Dashed horizontal lines show its minimum post-update loss; squares and circles mark the first FZOO and ZOMoE evaluations reaching that target. Each panel reports query counts and QFZOO /Q ZOMoE . The six-task arithmetic means are 1.77 × on OLMoE and 3.64 × on Qwen3.5. 
+
+Queries to a common loss target. For each panel, we take the minimum post-update FZOO vali-dation loss as the target and find each method’s first recorded evaluation at or below it. The annotated ratio is therefore a training-query reduction factor, rather than a wall-clock speedup. Evaluation ev-ery 100 updates resolves the FZOO and ZOMoE crossing counts in increments of 500 queries. The 22 Preprint 0 10 20 0.3 0.4 0.5 0.6 
+
+> Validation loss
+
+SST-2   
+
+> 010 20 0.4 0.5 0.6 0.7
+
+RTE   
+
+> 010 20 0.55 0.60 0.65
+
+BoolQ   
+
+> 010 20
+
+Training queries (k) 
+
+> 0.40 0.45 0.50 0.55
+> Validation loss
+
+COPA   
+
+> 010 20
+
+Training queries (k) 
+
+> 0.7 0.8
+
+WiC   
+
+> 010 20
+
+Training queries (k) 
+
+> 0.50 0.55 0.60 0.65
+
+MultiRC MeZO Sparse-MeZO SubZero MuZO-SGD FZOO ZOMoE 
+
+Figure 8: All five ZO baselines on OLMoE. Full unsmoothed validation-loss trajectories from the exact runs underlying Table 1. Here FZOO uses a trainable router, matching the main table. Training queries per update are two for MeZO/Sparse-MeZO/SubZero, eight for MuZO-SGD, and five for FZOO/ZOMoE. Curves stop at each recorded endpoint. 0 10 20 0.4 0.6 0.8 
+
+> Validation loss
+
+SST-2   
+
+> 010 20 0.2 0.3 0.4
+
+RTE   
+
+> 010 20 0.3 0.4 0.5
+
+BoolQ   
+
+> 010 20
+
+Training queries (k) 
+
+> 0.40 0.45 0.50
+> Validation loss
+
+COPA   
+
+> 010 20
+
+Training queries (k) 
+
+> 0.5 0.6
+
+WiC   
+
+> 010 20
+
+Training queries (k) 
+
+> 0.30 0.35 0.40
+
+MultiRC MeZO Sparse-MeZO SubZero MuZO-SGD FZOO ZOMoE 
+
+Figure 9: All five ZO baselines on Qwen3.5. Same protocol as Figure 8; each curve matches its test-score run in Table 1. 23 Preprint target is defined retrospectively from the baseline trajectory and is used only to summarize opti-mization progress. For each backbone, the main-text mean is the unweighted arithmetic mean of the three task-specific ratios for SST-2, RTE, and COPA, yielding 2.6819 for OLMoE and 3.4917 
+
+for Qwen3.5, rounded to 2.68 × and 3.49 ×. Including all six tasks gives 1.7733 and 3.6436 , respec-tively ( 1.77 × and 3.64 ×). The full six-task calculation includes ratios below one. Both statistics average task-wise query-to-target speedups; neither is a ratio of total query counts or a wall-clock measurement. ZOMoE reaches this target with fewer queries in 10 of 12 pairs. The strongest reduction is Qwen3.5 WiC: 1,000 versus 7,500 queries ( 7.50 ×), followed by Qwen3.5 RTE at 4,000 versus 15,500 (3.88 ×). WiC reaches the baseline’s best level during the initial descent, although its later curve still fluctuates. Its large crossing ratio also coexists with lower test accuracy than MeZO in Table 1. Thus reaching a validation-loss threshold quickly does not imply a proportional improvement in held-out accuracy. The two exceptions are OLMoE BoolQ and WiC. ZOMoE first reaches the FZOO target at 2,500 versus 2,000 queries on BoolQ ( 0.80 ×), and 5,500 versus 4,000 on WiC ( 0.73 ×). Their initial descent is slower, but both eventually attain a lower minimum loss. Across all 12 pairs, ZOMoE’s minimum is below FZOO’s. The curves therefore distinguish faster early progress from a better eventual loss, rather than suggesting uniform acceleration at every stage. 
+
+Late-training behavior. To summarize rebound without extrapolating a stopped run, let H be the smallest final update among the three methods in a panel. We compute ℓdev (H)−min 0<t ≤H ℓdev (t)
+
+from recorded evaluations. This statistic uses a common update horizon; the plotted horizontal axis uses training queries . ZOMoE has less rebound than MeZO in 11 of 12 pairs. For example, OLMoE RTE drops from 0.2294 to 0.0172 and MultiRC from 0.1437 to 0.0184. Qwen3.5 MultiRC is the exception (0.0174 for ZOMoE versus 0.0147 for MeZO), and ZOMoE does not uniformly reduce rebound relative to FZOO. The near-overlapping, non-monotone MultiRC curves indicate a smaller and less consistent late-stage benefit than the clearer separations on SST-2 and COPA. 
+
+Clean training-loss diagnostic. Training dynamics can be measured using training or validation loss; the main text uses validation loss, which is identical to development loss in our data proto-col. The logged train loss field is not a common unperturbed loss: central-difference methods average positive and negative perturbed losses, whereas FZOO/ZOMoE average the one-sided per-turbed losses. For an additional training-set diagnostic, Figure 10 instead uses the clean baseline loss recorded before each FZOO/ZOMoE update (the loss minus field in this one-sided imple-mentation). This measures the ordinary, unperturbed model on the current training minibatch. Both arms freeze routers and share ϵ = 10 −4, N = 4 , η = 5 × 10 −5, and clipping 1.0. C.3 EFFECT OF PERTURBATION STRENGTH ON MOE F INE -T UNING 
+
+Measurement protocol. All points use SST-2 and seed 42. FZOO and ZOMoE share a frozen router, N = 4 , learning rate 5 × 10 −5, and clipping threshold 1.0, differing only in index replay. MeZO uses one Gaussian central-difference pair per update, a trainable router, no replay or coeffi-cient clipping, and learning rates 10 −6 on OLMoE and 5 × 10 −7 on Qwen3.5; its ϵ varies with the plotted value. 
+
+Large perturbations yield little useful adaptation. At ϵ = 10 −2 and 10 −1, the three methods reach approximately 65 –69% on OLMoE and 58 –61% on Qwen3.5, close to the zero-shot SST-2 test accuracies of 66 .86% and 56 .54% in Table 1, respectively. The near-zero-shot performance suggests little effective task-specific learning at these large perturbation scales. Within the same coarse sweep, all three methods exceed 80% at ϵ = 10 −4 and 10 −3, showing that the choice of perturbation scale is critical to learning. This pattern is consistent with the local nature of finite-difference estimation: ZO methods use small perturbations to approximate local loss sensitivity (Malladi et al., 2023). Excessively large perturbations can make the loss differences less informative about a useful local update. Expert replay removes within-estimate changes in expert selection, but does not remove finite-perturbation error in the continuous computation. The fact that ZOMoE also remains near zero-shot performance at large ϵ is consistent with this limitation. 24 Preprint 0 10 20 0.4 0.6 
+
+> Training loss
+
+SST-2 
+
+0 10 20 0.4 0.5 0.6 RTE 
+
+0 10 20 0.50 0.55 
+
+BoolQ 
+
+0 10 20 0.4 0.5 
+
+> Training loss
+
+COPA 
+
+0 10 20 0.6 0.7 0.8 
+
+WiC 
+
+0 10 20 0.50 0.55 0.60 MultiRC 
+
+0 10 20 0.50 0.75 
+
+> Training loss
+
+SST-2 
+
+0 10 20 0.2 0.3 
+
+RTE 
+
+0 10 20 0.2 0.4 
+
+BoolQ 
+
+0 10 20 
+
+Training queries (k) 
+
+0.4 0.5 
+
+> Training loss
+
+COPA 
+
+0 10 20 
+
+Training queries (k) 
+
+0.55 0.60 0.65 
+
+WiC 
+
+0 10 20 
+
+Training queries (k) 
+
+0.3 0.4 
+
+MultiRC 
+
+> OLMoE-1B-7B Qwen3.5-35B-A3B
+
+FZOO ZOMoE 
+
+Figure 10: Clean training-loss trajectories under matched settings. Ordinary dynamic routing at the unperturbed parameters, measured before each update on its training minibatch. Lines use a centered 51-update moving average (shorter at the endpoints) and stop at each run’s recorded endpoint. Both methods use five training queries per update. 3×10 −5 10 −4 3×10 −4 10 −3 10 −2 10 −1  
+
+> Perturbation strength ε
+> 60 70 80 90
+> Reported accuracy (%)
+> 66.86%
+
+(a) OLMoE-1B-7B       
+
+> 3×10 −5 10 −4 3×10 −4 10 −3 10 −2 10 −1
+> Perturbation strength ε
+> 56.54%
+
+(b) Qwen3.5-35B-A3B 
+
+Eff ect of perturbation strength on MoE fi ne-tuning    
+
+> MeZO FZOO ZOMoE Zero-shot
+
+Figure 11: Small perturbations support effective ZO fine-tuning. Gray dashed lines mark the zero-shot SST-2 test accuracies from Table 1: 66 .86% for OLMoE and 56 .54% for Qwen3.5. At 
+
+ϵ = 10 −2 and 10 −1, reported accuracy remains near these levels. 25 Preprint 
+
+Replay benefits within the small-perturbation regime. At 3 × 10 −5, ZOMoE improves over matched frozen-router FZOO by 7.22 and 8.26 percentage points on OLMoE and Qwen3.5 (Fig-ure 11). At 3 × 10 −4, the differences are +1 .03 and −0.80 points. ZOMoE’s own test accuracy increases from 89 .33% to 91 .51% on OLMoE and from 86 .81% to 90 .60% on Qwen3.5 between these two scales. Thus replay provides clear gains at the smaller tested scale, while its relative ben-efit varies within the useful small-perturbation range. The results support choosing a small ϵ that preserves informative local loss comparisons, with the precise value depending on the backbone and optimizer configuration. C.4 ONE -FACTOR SENSITIVITY ON OLM OE SST-2 We vary one factor at a time around the core recipe (η, ϵ, N, c ) = (5 × 10 −5, 10 −4, 4, 1.0) while fixing the data split, seed, batch size, and 4,000-step budget. Checkpoints are selected on validation accuracy and evaluated once on the 872-example test split. The three five-point axes reported below share one baseline and therefore comprise 13 unique configurations. C.4.1 LEARNING RATE 
+
+Table 13: Accuracy plateaus once the learning rate is sufficiently large. OLMoE SST-2 test accuracy (%).                  
+
+> Learning rate Test accuracy Change from base
+> 5×10 −766.97 −24 .66 10 −666.97 −24 .66 10 −574.54 −17 .09 5×10 −5(base) 91.63 0.00
+> 10 −491.74 +0 .11
+
+The learning-rate response shows a clear optimization threshold. Values inherited from the central-difference baselines, 5 × 10 −7 and 10 −6, remain near the pretrained accuracy after 4,000 steps, and 
+
+10 −5 still under-trains. Performance saturates between 5 × 10 −5 and 10 −4, where the 0.11-point difference is negligible at the resolution of this single run. Thus the main recipe is not selected at an isolated optimum; it lies at the start of the effective learning-rate plateau. C.4.2 NUMBER OF DIRECTIONS 
+
+Table 14: Averaging beyond four directions yields little additional accuracy. N is the number of perturbed forward queries per update; accuracy is in percent.             
+
+> NTest accuracy Change from base 188.76 −2.87
+> 288.53 −3.10
+> 4 (base) 91.63 0.00 891.74 +0 .11
+> 16 90.94 −0.69
+
+Using fewer than four directions reduces accuracy in these runs. At N = 1 , the empirical loss standard deviation is zero, so the normalizer uses its floor; this comparison changes normalization behavior as well as averaging. Beyond four directions, however, the return saturates: doubling to eight changes accuracy by only 0.11 points, and sixteen is slightly worse despite four times the perturbation-query cost of the base setting. This compute–accuracy trade-off motivates N = 4 
+
+rather than the largest direction count. 26 Preprint C.4.3 COEFFICIENT CLIPPING 
+
+Table 15: Aggressive clipping reduces accuracy in this comparison. OLMoE SST-2 test accuracy (%); None denotes no coefficient clipping.              
+
+> Clip cTest accuracy Change from base None 92.78 +1 .15
+> 0.3 89.22 −2.41
+> 0.7 92.66 +1 .03
+> 1.0 (base) 91.63 0.00 2.0 90.94 −0.69
+
+Coefficient clipping has a non-monotone effect in this one-factor study. Aggressive clipping at 
+
+c = 0 .3 reduces accuracy to 89 .22% , whereas c = 0 .7 and no clipping reach 92 .66% and 92 .78% .These scores do not validate the theoretical alignment bound: that bound concerns local optimization under additional assumptions, not test accuracy. The convergence theorem assumes a finite clipping threshold and therefore does not cover the no-clipping limit. We retain the original model-level choices rather than selecting a threshold using these test results. Overall, the controlled study identifies a stable operating region while exposing meaningful failure regimes. We retain the model-level recipes used in Table 1 rather than selecting separate test-optimal values from these diagnostics. C.5 THE SWITCHING TERM DURING FINE -TUNING 
+
+Figure 1c measures switching at the pretrained checkpoint. Here we measure it during the fine-tuning runs and split each finite difference into the two terms of Eq. (5). Every 25 updates on OLMoE and every 50 on Qwen3.5, at the same perturbed parameters used by the update, we evaluate both the replayed loss ℓrep  
+
+> t,i
+
+and the dynamically routed loss ℓdyn  
+
+> t,i
+
+. The parameter-response term is 
+
+ℓrep  
+
+> t,i
+
+−ℓ0,t and the switching term is ℓdyn  
+
+> t,i
+
+−ℓrep  
+
+> t,i
+
+. These diagnostic forwards do not change the training trajectory. We instrument two trajectories, ZOMoE and frozen-router FZOO, with ϵ = 10 −4 and seed 42, on all six OLMoE tasks and on Qwen3.5 SST-2. Table 16 reports four quantities: the fraction of (token, routed layer) pairs whose top-k expert set un-der the perturbed query differs from the unperturbed pass; the ratio of the root-mean-square (RMS) of the switching term to that of the parameter-response term; the fraction of directions in which the dynamically routed loss difference has the opposite sign from the parameter response; and the cosine between the coefficient vectors of Eq. (6) computed from dynamically routed and from re-played losses. Because the Rademacher directions are nearly orthogonal, the last quantity is the cosine between the updates without and with replay. Table 16: The switching term during fine-tuning , ϵ = 10 −4, seed 42. Switch rate: perturbed queries’ expert-set mismatch over (token, routed layer) pairs. RMS ratio: RMS(switching) / RMS(parameter response). Sign flips: share of directions whose dynamically routed loss differ-ence has the opposite sign from the parameter response. Cosine: between the updates without and with replay. OLMoE values are means over six tasks; Qwen3.5 uses SST-2.                     
+
+> Trajectory Switch rate RMS ratio Sign flips Cosine OLMoE, ZOMoE 11.9% 2.18 38% 0.30 OLMoE, frozen-router FZOO 11.6% 2.02 38% 0.32 Qwen3.5, ZOMoE 30.6% 2.38 46% 0.19 Qwen3.5, frozen-router FZOO 31.4% 2.31 40% 0.25
+
+The switching term is larger than the parameter-response term in all 12 OLMoE runs, with RMS ratios from 1.66 to 2.59. It does not fade during training: on the ZOMoE trajectory, the RMS ratio 27 Preprint is 1.87 for updates 0–500, 2.00 for updates 500–1500, and 2.31 afterwards, with sign flips at 36– 39% throughout. The no-replay trajectory shows the same picture, so this is a property of sparse routing under ZO perturbations, not of the replay trajectory. Without replay, more than a third of the per-direction loss differences have the wrong sign relative to the parameter response, and the resulting update is far from the replayed one. On Qwen3.5, where more positions already switch at the pretrained checkpoint (Figure 1c), the term is stronger on every measure. C.6 EXPERT RESELECTION BETWEEN UPDATES 
+
+Assumption 4.3 bounds the loss change caused by selecting new experts at the next update. We measure this quantity in the same instrumented runs. After each diagnostic update, we evaluate the previous minibatch ξt at θt+1 twice: with the expert indices recorded at θt and with the indices newly selected at θt+1 . The difference is a minibatch estimate of Ft+1 (θt+1 ) − Ft(θt+1 ). We report its mean, the fraction of token–layer expert sets that change, and ˆρ, its positive part divided by the realized ∥θt+1 − θt∥2.On OLMoE, reselection changes 8.3% of token–layer expert sets per update. The loss change it causes is small: +1 .7 × 10 −4 on average over the run, compared with training losses of order 0.3– 0.7. The ratio ˆρ has median ≈0 on every task, a per-task 95th percentile of 6.3×10 −3 on average, and a maximum of 2.5 × 10 −2 over all runs. On Qwen3.5 SST-2, reselection changes more expert sets (27.2% per update on the ZOMoE trajectory and 28.3% on the frozen-router FZOO trajectory), but 
+
+ˆρ is even smaller: its median is at most 1.8 × 10 −5, and its maximum is 1.1 × 10 −3 for ZOMoE and 
+
+2.8 × 10 −3 for frozen-router FZOO. The accumulated reselection term in Theorem 4.1 is therefore small in practice on both backbones. 
+
+## D THEORETICAL ANALYSIS 
+
+The theoretical appendix follows the proof path behind the main result. We first make precise what expert replay changes in a finite-difference query: it removes the loss variation caused by perturbation-induced expert switching. We then justify the unperturbed loss that ZOMoE already obtains when recording expert indices as the shared scalar baseline of its one-sided estimator. With these two ingredients in place, Appendix D.3 analyzes the normalized and clipped update, derives a one-step decrease, and sums that decrease across iterations. Appendix D.4 finally gives concrete conditions under which selecting new experts between consecutive updates satisfies Assumption 4.3. 
+
+Scope of the analysis. The decomposition in Eq. (5) and Eqs. (15)–(16), and the fact that replay removes the switching term, are identities that hold for every ϵ, so they apply to the reported runs. Theorem 4.1 is a sufficient-condition result: its bound requires Ldϵ 2/(2 τ ) ≤ 1/8 (Appendix D.3), which with d ≈ 7 × 10 9 and τ = 10 −8 is far below the ϵ used in practice. Dimension-dependent ZO bounds share this gap (Nesterov & Spokoiny, 2017); MeZO explains the practical behavior through a low effective rank rather than the worst-case dimension (Malladi et al., 2023). The role of our theory is structural: replay turns each update into a standard ZO step on an L-smooth step-local objective, a premise that fails without replay (Lemma D.1). It explains why replay is needed for the guarantee, not the size of the accuracy gains. D.1 WHAT EXPERT REPLAY REMOVES FROM A ZO Q UERY 
+
+The convergence argument starts from the role of replay itself. Without replay, changing the param-eters from θ to θ + ϵz can change both the continuous network computation and the selected experts. The following decomposition separates these two effects. Fix (θ, ξ ) and suppress the input x in the expert-index notation. Using the expert indices selected at 
+
+θ, define 
+
+f0 = ℓ(θ; ξ, Sθ ), f±(z) = ℓ(θ ± ϵz ; ξ, Sθ ). (13) At the perturbed points, ordinary dynamic routing may select different experts. Let 
+
+δ+(z) = ℓ(θ + ϵz ; ξ, Sθ+ϵz ) − f+(z),δ−(z) = ℓ(θ − ϵz ; ξ, Sθ−ϵz ) − f−(z). (14) 28 Preprint These quantities measure only the additional loss change caused by using the newly selected experts at the same perturbed parameter. Substitution into the one-sided and central finite differences gives 
+
+bgdyn os (z) = f+(z) + δ+(z) − f0
+
+ϵ z = f+(z) − f0
+
+ϵ z + δ+(z)
+
+ϵ z, (15) 
+
+bgdyn cd (z) = f+(z) + δ+(z) − f−(z) − δ−(z)2ϵ z
+
+= f+(z) − f−(z)2ϵ z + δ+(z) − δ−(z)2ϵ z. (16) Thus replay has a precise effect: every perturbed query uses the same recorded expert indices, so the terms involving δ+ and δ− disappear exactly. Replay does not otherwise alter the finite-difference rule. In particular, ZOMoE remains a one-sided method; replay simply prevents expert switching from entering that one-sided loss comparison. The removed term can be large when switching remains likely as the perturbation radius shrinks. The next lemma records this observation because it explains why eliminating the term is useful before any convergence argument begins. 
+
+Lemma D.1 (Second moment of the switching term) . For z ∈ {− 1, +1 }d, let the switching event 
+
+Eϵ have probability πϵ. If |δ+(z)| ≥ Js > 0 on Eϵ, then 
+
+E∥δ+(z)z/ϵ ∥2 ≥ J2s dπ ϵ
+
+ϵ2 . (17) 
+
+Proof of Lemma D.1. Because every Rademacher direction satisfies ∥z∥2 = d,
+
+E∥δ+(z)z/ϵ ∥2 = dϵ2 E[δ+(z)2]
+
+≥ dϵ2 E[δ+(z)21Eϵ ]
+
+≥ dJ 2s
+
+ϵ2 E1Eϵ = dJ 2s πϵ
+
+ϵ2 . (18) If πϵ = Θ( ϵ) and Js is bounded below independently of ϵ, then there exist a > 0 and ϵ0 > 0 such that πϵ ≥ aϵ for 0 < ϵ ≤ ϵ0. The lower bound is then at least adJ 2s /ϵ , which is Ω(1 /ϵ ) for fixed d
+
+and Js.The removed term is large in practice. Measured during fine-tuning at ϵ = 10 −4 (Appendix C.5), it has 2.2× (OLMoE) and 2.4× (Qwen3.5) the RMS of the parameter-response term, and the update without replay has cosine 0.30 and 0.19 , respectively, with the replayed update at the same pertur-bations. The rest of the convergence proof can therefore study the loss evaluated with the recorded expert indices, without carrying an additional within-query switching term. Expert indices are still selected again at the next iteration; that separate effect is handled only when consecutive iterations are connected in Appendix D.3. D.2 WHY THE UNPERTURBED LOSS IS USED AS THE SHARED BASELINE 
+
+Replay already requires an unperturbed forward pass to record the expert indices. ZOMoE reuses the loss from this same pass as the common baseline for all one-sided perturbation queries. We next show two facts that justify this choice: subtracting any scalar baseline independent of the direction leaves the estimator mean unchanged, and the unperturbed loss is a second-order approximation to the scalar baseline that minimizes estimator variance. Condition on (θ, ξ, S) and write f (ϑ) = ℓ(ϑ; ξ, S) and Y (z) = f (θ+ϵz ). For a scalar b independent of z, define 
+
+Gb(z) = Y (z) − bϵ z, V(b) = E∥Gb − EGb∥2. (19) 
+
+Proposition D.1 (Variance-minimizing scalar baseline) . Suppose Ez = 0 , 0 < E∥z∥2 < ∞, and 
+
+E[Y (z)2∥z∥2] < ∞. Then EGb does not depend on b, and V(b) is uniquely minimized at 
+
+b⋆ = E[Y (z)∥z∥2]
+
+E∥z∥2 . (20) 29 Preprint 
+
+Moreover, 
+
+V(b) − V (b⋆) = E∥z∥2
+
+ϵ2 (b − b⋆)2. (21) 
+
+Proof of Proposition D.1. First, 
+
+EGb = 1
+
+ϵ E[Y (z)z] − bϵ Ez = 1
+
+ϵ E[Y (z)z] =: μ. (22) Thus the mean is the same for every direction-independent scalar baseline. Expanding the centered second moment gives 
+
+V(b) = E∥Gb∥2 − ∥ μ∥2
+
+= ϵ−2 E(Y 2∥z∥2) − 2bE(Y ∥z∥2) + b2E∥z∥2 − ∥ μ∥2. (23) Let A = E∥z∥2 > 0, B = E(Y ∥z∥2), and C = E(Y 2∥z∥2). Completing the square, 
+
+C − 2bB + b2A = A(b − B/A )2 + C − B2/A, 
+
+V(b) = Aϵ2 (b − B/A )2 + C − B2/A ϵ2 − ∥ μ∥2. (24) The only b-dependent term is nonnegative and vanishes exactly at b = B/A , proving both claims. The variance-minimizing value still depends on perturbed losses and is not directly available from the recording pass. Smoothness shows that the unperturbed loss already returned by that pass ap-proximates it to second order. 
+
+Proposition D.2 (Accuracy of the unperturbed loss as a baseline) . Under the preceding moment conditions, suppose additionally that z d
+
+= −z, E∥z∥4 < ∞, and f is L-smooth. Then 
+
+|b⋆ − f (θ)| ≤ Lϵ 2
+
+2
+
+E∥z∥4
+
+E∥z∥2 . (25) 
+
+For Rademacher directions this becomes |b⋆ − f (θ)| ≤ Lϵ 2d/ 2.Proof of Proposition D.2. The integral form of the first-order expansion is 
+
+f (θ + ϵz ) = f (θ) + ϵ⟨∇ f (θ), z ⟩ + r(z),r(z) = ϵ
+
+Z 10
+
+⟨∇ f (θ + sϵz ) − ∇ f (θ), z ⟩ds. (26) By L-smoothness, 
+
+|r(z)| ≤ ϵ
+
+Z 10
+
+Lsϵ ∥z∥2ds = Lϵ 2
+
+2 ∥z∥2. (27) Central symmetry cancels the weighted linear term. Indeed, with v = E[⟨∇ f (θ), z ⟩∥ z∥2], replacing 
+
+z by −z gives v = −v, hence v = 0 . Therefore 
+
+b⋆ − f (θ) = E[( f (θ + ϵz ) − f (θ)) ∥z∥2]
+
+E∥z∥2
+
+= E[r(z)∥z∥2]
+
+E∥z∥2 . (28) Taking absolute values and substituting the remainder bound gives 
+
+|b⋆ − f (θ)| ≤ Lϵ 2
+
+2
+
+E∥z∥4
+
+E∥z∥2 . (29) For Rademacher directions, ∥z∥2 = d and ∥z∥4 = d2 pathwise, so the ratio equals d.Thus the same unperturbed forward that records the expert indices also provides an appropriate shared one-sided baseline without an additional query. The convergence proof below now works directly with the normalized and clipped ZOMoE update built from these loss differences. 30 Preprint D.3 PROOF OF THEOREM 4.1 We now prove the main convergence result. The proof follows the ZOMoE update itself. We first show that, despite normalization and clipping, the update retains a positive component along the minibatch gradient. We then transfer this alignment to the expected gradient and use smoothness to obtain a one-step decrease. Finally, we connect consecutive iterations, account for expert reselection, sum the resulting inequalities, and balance the learning rate and perturbation scale. The main additional difficulty is to control the size of the normalized update without losing the benefit of using multiple perturbation directions. Bounding the clipped coefficients one at a time is valid but too loose for this purpose. We therefore begin with two auxiliary results that control the coefficients jointly and translate this control into a second-moment bound for the update. These estimates are used only where the number of directions enters the proof. 
+
+Lemma D.2 (Second moment of normalized coefficients) . Let N ≥ 2, c > 0, λ > 0, and 0 ≤
+
+b ≤ λ/ 8. Fix v, w 1, . . . , w N ∈ Rd, and let s1, . . . , s N be independent uniform signs. For arbitrary remainders ei(s) satisfying |ei(s)| ≤ b, define 
+
+qi(s) = siv⊤wi + ei(s), D(s) = max {Std i(qi(s)) , λ }, Ai(s) = clip 
+
+ qi(s)
+
+N D (s) , −c, c 
+
+
+
+.
+
+(30) 
+
+The standard deviation uses divisor N . With mN,c from Eq. (10), 
+
+EsNX
+
+> i=1
+
+Ai(s)2 ≤ m2
+
+> N,c
+
+N . (31) 
+
+The remainders may depend on all signs; no independence or zero-mean assumption on them is required. Proof of Lemma D.2. Even-moment comparison. For any α ∈ RN with P 
+
+> i
+
+α2 
+
+> i
+
+= 1 , set 
+
+X = 1
+
+√N
+
+X
+
+> i
+
+αisi, Y = 1
+
+N
+
+X
+
+> i
+
+si. (32) Both variables lie in [−1, 1] . We first prove that, for every integer j ≥ 0,
+
+EsX2j ≤ EsY 2j . (33) Signs of the αi can be absorbed into the si, so suppose αi ≥ 0. Fix two coefficients p, q and keep 
+
+p2 + q2 = u fixed. For each integer k ≥ 0,
+
+E(ps 1 + qs 2)2k = 12
+
+(p + q)2k + ( p − q)2k
+
+= 12
+
+(u + 2 pq )k + ( u − 2pq )k
+
+=
+
+> ⌊k/ 2⌋
+
+X
+
+> r=0
+
+ k
+
+2r
+
+
+
+uk−2r (2 pq )2r . (34) Every term is nonnegative and nondecreasing in pq . Consequently, replacing (p2, q 2) by (u/ 2, u/ 2) 
+
+cannot decrease any of these moments. If R is the independent sum of the remaining signed coeffi-cients, then 
+
+E(R + ps 1 + qs 2)2j =
+
+> j
+
+X
+
+> k=0
+
+2j
+
+2k
+
+
+
+ER2j−2k E(ps 1 + qs 2)2k; (35) odd powers of the pair sum vanish, and all terms displayed are nonnegative. The same replacement therefore cannot decrease the full even moment. Repeated pairwise averaging drives the squared coefficients to the uniform vector while preserving the monotonicity above. Write xi = α2 
+
+> i
+
+and D0 = P
+
+> i
+
+(xi − 1/N )2. Averaging a largest and a smallest xi decreases this sum by (xmax − xmin )2/2. Since D0 ≤ N (xmax − xmin )2, each such operation contracts the sum by a factor at most 1 − 1/(2 N ). Thus xi → 1/N for every i. Continuity of each finite even moment and the preceding monotonicity prove Eq. (33). 31 Preprint 
+
+The binomial reciprocal sum. The variable Y equals 1 − 2k/N with probability 2−N  Nk
+
+. Its two extreme values have total probability 
+
+pN = 2 1−N . (36) The contribution of all other values to the reciprocal is 
+
+SN = 2 −NN −1X
+
+> k=1
+
+Nk
+
+ N 2
+
+4k(N − k) . (37) The binomial sum satisfies 
+
+0 < S N ≤ 1 + 2
+
+N . (38) To see this, put Hn = Pnk=1 
+
+ nk
+
+/k . The integral representation 
+
+Hn =
+
+Z 10
+
+(1 + x)n − 1
+
+x dx (39) shows that Hn − Hn−1 = (2 n − 1) /n . Using 1/[k(n − k)] = (1 /k + 1 /(n − k)) /n gives 
+
+Sn = n
+
+2n+1 
+
+
+
+Hn − 1
+
+n
+
+
+
+, Sn = n
+
+2( n − 1) Sn−1 + 12 − n − 2(n − 1)2 n+1 (n ≥ 3) . (40) Direct evaluation yields 
+
+S2 = 12 , S3 = 27 32 , S4 = 25 24 , S5 = 875 768 , S6 = 1507 1280 , (41) each of which is at most 1 + 2 /n at its corresponding index. For n ≥ 7, assuming the bound at n − 1
+
+and dropping the negative term in Eq. (40) gives 
+
+Sn ≤ n
+
+2( n − 1) 
+
+
+
+1 + 2
+
+n − 1
+
+
+
++ 12 = 1 + 3n − 12( n − 1) 2
+
+≤ 1 + 2
+
+n , (42) because 4( n − 1) 2 − n(3 n − 1) = n2 − 7n + 4 ≥ 0 for n ≥ 7. This proves Eq. (38) by induction. 
+
+A truncated reciprocal bound. Fix K > 0 and interpret 1/(1 − X2) as +∞ when |X| = 1 . For every δ > 0 and y ∈ [0 , 1] ,
+
+min 
+
+ 11 − y , K 
+
+
+
+≤ 1 + δ
+
+1 − y + δ/K . (43) Indeed, for 1 − y ≥ 1/K the right-hand denominator is at most (1 + δ)(1 − y); for 1 − y ≤ 1/K it is at most (1 + δ)/K . Also, 
+
+E 11 − X2 + δ/K =
+
+> ∞
+
+X
+
+> j=0
+
+(1 + δ/K )−j−1EX2j
+
+≤
+
+> ∞
+
+X
+
+> j=0
+
+(1 + δ/K )−j−1EY 2j = E 11 − Y 2 + δ/K . (44) The series have nonnegative terms and ratio strictly below one, so the exchanges with expectation are justified. For the two extreme values of Y , the reciprocal is K/δ ; for the others it is at most 
+
+1/(1 − Y 2). Combining Eqs. (43)–(44) gives 
+
+E min 
+
+ 11 − X2 , K 
+
+
+
+≤ (1 + δ)
+
+
+
+SN + Kp N
+
+δ
+
+
+
+. (45) Set δ = pKp N /S N > 0 and expand the right-hand side: 
+
+SN + Kp N + 2 pSN Kp N =  p SN + pKp N
+
+2. (46) This bound keeps the clipped contribution of the extreme values instead of assuming that the empir-ical standard deviation is nonzero. 32 Preprint 
+
+Applying the bounds to the coefficients. Write hi = v⊤wi, ui = sihi, r = ( N −1 P 
+
+> i
+
+h2 
+
+> i
+
+)1/2, and 
+
+χ = b/λ ≤ 1/8. First suppose r > 0 and set 
+
+X = ¯ur = 1
+
+√N
+
+X
+
+> i
+
+hi
+
+(P 
+
+> j
+
+h2 
+
+> j
+
+)1/2 si. (47) This is the variable in Eq. (32). Since q = u+e and ∥e∥ ≤ √N b , the triangle inequality for centered vectors gives 
+
+Std i(ui) ≤ Std i(qi) + b ≤ D + b ≤ (1 + χ)D, 
+
+∥q∥√N ≤ r + b, Std i(ui) = rp1 − X2. (48) When |X| < 1, these inequalities imply 
+
+∥q∥√N D ≤ 1 + χ
+
+√1 − X2 + χ ≤ 1 + 2 χ
+
+√1 − X2 ≤ 5/4
+
+√1 − X2 . (49) Clipping cannot increase a squared coefficient, and |Ai| ≤ c, so 
+
+X
+
+> i
+
+A2 
+
+> i
+
+≤ min 
+
+ ∥q∥2
+
+N 2D2 , N c 2
+
+
+
+≤ 1
+
+N min 
+
+ (5 /4) 2
+
+1 − X2 , N 2c2
+
+
+
+. (50) The last expression also bounds the left side when |X| = 1 , by its finite clipping branch. Apply Eq. (46) with K = N 2c2/(5 /4) 2 and then Eq. (38): 
+
+Es
+
+X
+
+> i
+
+A2 
+
+> i
+
+≤ 1
+
+N
+
+ 54
+
+pSN + N c √pN
+
+2
+
+≤ 1
+
+N
+
+54
+
+r
+
+1 + 2
+
+N + N c 2(1 −N )/2
+
+!2
+
+. (51) Taking the minimum with N c 2 proves the claim for r > 0. If r = 0 , then q = e and 
+
+X
+
+> i
+
+A2 
+
+> i
+
+≤ 1
+
+N min {χ2, N 2c2} ≤ m2
+
+> N,c
+
+N , (52) because χ ≤ 1/8 while the second branch defining mN,c is greater than one. This completes the proof. 
+
+Lemma D.3 (Second moment of a Rademacher matrix) . If W ∈ Rd×N has independent Rademacher entries, then 
+
+E∥W ∥2op ≤ min 
+
+n
+
+dN, π
+
+2
+
+(√d + √N )2 + 1 o
+
+. (53) 
+
+Proof of Lemma D.3. The first bound is immediate from ∥W ∥2op ≤ ∥ W ∥2F = dN . For the second, let G have independent standard Gaussian entries, and let R be their entrywise signs. Then R has the same distribution as W and 
+
+E[G | R] = p2/π R. (54) Convexity of the squared operator norm and conditional Jensen give 
+
+2
+
+π ∥R∥2op ≤ E[∥G∥2op | R]. (55) A Gaussian comparison gives the required estimate on the right. For unit vectors x, x ′ ∈ Rd and 
+
+y, y ′ ∈ RN , define Xx,y = x⊤Gy and Yx,y = g⊤x + h⊤y, where g, h are independent standard Gaussian vectors. Writing u = ⟨x, x ′⟩ and v = ⟨y, y ′⟩ gives 
+
+E(Xx,y − Xx′,y ′ )2 = 2 − 2uv, 
+
+E(Yx,y − Yx′,y ′ )2 = 4 − 2u − 2v, 
+
+(4 − 2u − 2v) − (2 − 2uv ) = 2(1 − u)(1 − v) ≥ 0. (56) 33 Preprint The Sudakov–Fernique comparison inequality, applied first on finite nets and then by continuity on the two unit spheres, yields 
+
+E∥G∥op = E sup 
+
+> x,y
+
+Xx,y ≤ E sup 
+
+> x,y
+
+Yx,y = E∥g∥ + E∥h∥ ≤ √d + √N ; (57) see Vershynin (2018, Theorems 7.2.11 and 7.3.1). Finally, 
+
+|∥ G∥op − ∥ G′∥op | ≤ ∥ G − G′∥op ≤ ∥ G − G′∥F, (58) so the Gaussian Poincar´ e inequality for Lipschitz functions gives Var( ∥G∥op ) ≤ 1 (van Handel, 2016, Corollary 2.27). Thus 
+
+E∥G∥2op = Var( ∥G∥op ) + ( E∥G∥op )2 ≤ 1 + ( √d + √N )2. (59) Taking expectations in Eq. (55) proves the second bound. 
+
+Proof of Theorem 4.1. Fix an iteration t and condition on the history Ht before the current minibatch and directions are drawn. Then θt, the routing map Sθt (·), and Ft are fixed. For brevity, write 
+
+gt = ∇Ft(θt), vt = ∇ft,ξ t (θt), Et[·] = E[· | H t], (60) so Assumption 4.2 gives 
+
+Etvt = gt, Et∥vt − gt∥2 ≤ σ2
+
+B . (61) Use the deterministic abbreviations 
+
+a = min {1, c √N }, κ =
+
+r NN + 2 , m = mN,c , V = VN,d,c , b = Lϵd 
+
+2 , λ = τϵ .
+
+(62) Both branches defining m are at least a: N c ≥ c√N ≥ a, and the other branch is greater than one. In particular, m ≥ a > 0. The perturbation scale chosen in Theorem 4.1 therefore satisfies 
+
+bλ = Ldϵ 2
+
+2τ = a
+
+4( a + m) ≤ 18 . (63) Thus the coefficient lemma applies to the stated parameter choice. The intermediate bound below also holds for any η > 0 and ϵ > 0 satisfying Ldϵ 2/(2 τ ) ≤ 1/8.For each direction zt,i , define the one-sided slope 
+
+qt,i = ft,ξ t (θt + ϵz t,i ) − ft,ξ t (θt)
+
+ϵ . (64) Because adding the same constant to all queried losses does not change their standard deviation, 
+
+Std i(ℓrep  
+
+> t,i
+
+) = Std i
+
+ ft,ξ t (θt) + ϵq t,i 
+
+
+
+= ϵ Std i(qt,i ). (65) Hence, if 
+
+st = max {Std i(qt,i ), λ }, At,i = clip 
+
+ qt,i 
+
+N s t
+
+, −c, c 
+
+
+
+, (66) then σt = ϵs t and the algorithmic coefficient in Eq. (6) is exactly At,i :
+
+ℓrep  
+
+> t,i
+
+− ℓ0,t 
+
+N σ t
+
+= ϵq t,i 
+
+N ϵs t
+
+= qt,i 
+
+N s t
+
+. (67) Therefore the ZOMoE update direction can be written without any approximation as 
+
+bgt =
+
+> N
+
+X
+
+> i=1
+
+At,i zt,i . (68) We first control the effect of normalization and clipping on the directional signal. A deterministic alignment bound handles the signal itself, while Lemma D.2 controls the finite-difference remainder 34 Preprint without discarding the averaging across directions. For a generic vector q = ( q1, . . . , q N ) ∈ RN ,define 
+
+r(q) = ∥q∥√N , s(q) = max {Std i(qi), λ }, Ai(q) = clip 
+
+ qi
+
+N s (q) , −c, c 
+
+
+
+. (69) We first show the pointwise inequality 
+
+> N
+
+X
+
+> i=1
+
+Ai(q)qi ≥ a
+
+
+
+r(q) − λ
+
+4
+
+
+
+. (70) If q = 0 , the left side is zero and the right side is nonpositive, so the claim is immediate. Assume 
+
+q̸ = 0 and put r = r(q). Since centering cannot increase Euclidean norm, 
+
+Std i(qi) = ∥q − ¯q1∥√N ≤ ∥q∥√N = r. (71) Thus 
+
+s(q) ≤ max {r, λ } =: M. (72) Moreover |qi| ≤ ∥ q∥ = √N r and P 
+
+> i
+
+q2 
+
+> i
+
+= N r 2. Coordinates with qi = 0 contribute zero. For every coordinate with qi̸ = 0 ,
+
+Ai(q)qi = |qi| min 
+
+ |qi|
+
+N s (q) , c 
+
+
+
+= q2 
+
+> i
+
+min 
+
+ 1
+
+N s (q) , c
+
+|qi|
+
+
+
+≥ q2 
+
+> i
+
+min 
+
+ 1
+
+N M , c
+
+√N r 
+
+
+
+. (73) Summing over i gives 
+
+X
+
+> i
+
+Ai(q)qi ≥ N r 2 min 
+
+ 1
+
+N M , c
+
+√N r 
+
+
+
+= min 
+
+ r2
+
+M , c √N r 
+
+
+
+. (74) Let x = r2/M . Since M ≥ r, we have 0 ≤ x ≤ r. If c√N ≥ 1, the second argument in the minimum in Eq. (74) is at least r ≥ x, so the minimum equals x. If c√N < 1, then both x and 
+
+c√N r are at least c√N x . In both cases, 
+
+X
+
+> i
+
+Ai(q)qi ≥ a r2
+
+max {r, λ } . (75) It remains to lower bound the scalar ratio. If r ≥ λ, it equals r. If 0 ≤ r ≤ λ, then 
+
+r2
+
+λ − r + λ
+
+4 = (r − λ/ 2) 2
+
+λ ≥ 0. (76) Therefore r2/ max {r, λ } ≥ r − λ/ 4, proving Eq. (70). The preceding inequality depends on the root-mean-square size of the directional slopes. We next show that, on average over the Rademacher directions, this quantity is proportional to the Euclidean norm of the underlying gradient. Fix a vector v ∈ Rd and let ui = v⊤zt,i . Put 
+
+ru = 1
+
+N
+
+> N
+
+X
+
+> i=1
+
+u2
+
+> i
+
+!1/2
+
+. (77) We claim 
+
+Ez ru ≥ κ∥v∥. (78) 35 Preprint The case v = 0 is immediate, so assume v̸ = 0 . Let X = v⊤z for one Rademacher vector. Coordinate independence gives 
+
+EX2 = ∥v∥2 (79) and 
+
+EX4 = X
+
+> j
+
+v4 
+
+> j
+
++ 6 X
+
+> j<k
+
+v2 
+
+> j
+
+v2
+
+> k
+
+= 3 
+
+X
+
+> j
+
+v2
+
+> j
+
+
+
+> 2
+
+− 2 X
+
+> j
+
+v4 
+
+> j
+
+≤ 3∥v∥4. (80) Using independence across the N directions, 
+
+Ez r2 
+
+> u
+
+= 1
+
+N
+
+X
+
+> i
+
+Eu2 
+
+> i
+
+= ∥v∥2,
+
+Ez r4 
+
+> u
+
+= 1
+
+N 2
+
+X
+
+> i
+
+Eu4 
+
+> i
+
++ X
+
+> i̸=j
+
+E(u2 
+
+> i
+
+u2 
+
+> j
+
+)
+
+
+
+≤ 3N + N (N − 1) 
+
+N 2 ∥v∥4 =
+
+
+
+1 + 2
+
+N
+
+
+
+∥v∥4. (81) For any nonnegative random variable R, H¨ older’s inequality applied to R2 = R2/3R4/3 gives 
+
+ER2 ≤ (ER)2/3(ER4)1/3. (82) Rearranging with R = ru and using Eq. (81), 
+
+Ez ru ≥ (Ez r2
+
+> u
+
+)3/2
+
+(Ez r4
+
+> u
+
+)1/2
+
+≥ ∥v∥3
+
+p1 + 2 /N ∥v∥2 =
+
+r NN + 2 ∥v∥ = κ∥v∥, (83) which proves Eq. (78). We can now apply these two deterministic and probabilistic ingredients to the actual one-sided slopes produced by ZOMoE. The only additional error comes from the finite perturbation radius. Condition now on both Ht and the current minibatch. Write v = vt and f = ft,ξ t . By the fundamental theorem of calculus, 
+
+qt,i = v⊤zt,i + et,i ,et,i =
+
+Z 10
+
+⟨∇ f (θt + sϵz t,i ) − ∇ f (θt), z t,i ⟩ ds. (84) Because f is L-smooth and every Rademacher direction satisfies ∥zt,i ∥2 = d,
+
+|et,i | ≤ 
+
+Z 10
+
+Lsϵ ∥zt,i ∥2ds = Lϵd 
+
+2 = b. (85) Let ui = v⊤zt,i , and let q = ( qt, 1, . . . , q t,N ) and u = ( u1, . . . , u N ). From ∥q − u∥ ≤ √N b ,
+
+|r(q) − r(u)| = |∥ q∥ − ∥ u∥| √N ≤ ∥q − u∥√N ≤ b. (86) We now apply Lemma D.2 without changing the distribution of the algorithm’s directions. Condi-tional on (Ht, ξ t), generate independent Rademacher vectors wi and independent uniform signs si,and set 
+
+zt,i = siwi, W = [ w1, . . . , w N ], Z = [ zt, 1, . . . , z t,N ] = W diag( s). (87) For every prescribed vector z ∈ {− 1, 1}d, Pr( siwi = z) = 2 −d; different columns are independent. Thus Z has exactly the original conditional distribution, and ∥Z∥op = ∥W ∥op for every realization. 36 Preprint For fixed W , the one-sided remainders in Eq. (84) may depend on the signs, but their bound |et,i | ≤ b
+
+holds for every sign realization. Equation (63) and Lemma D.2 give 
+
+Es[∥At∥2 | H t, ξ t, W ] ≤ m2
+
+N , At = ( At, 1, . . . , A t,N ). (88) Averaging over W and applying Cauchy–Schwarz and Jensen yields 
+
+Ez [∥At∥2 | H t, ξ t] ≤ m2
+
+N ,
+
+Ez
+
+"X
+
+> i
+
+|At,i | | H t, ξ t
+
+#
+
+≤ √N Ez [∥At∥ | H t, ξ t] ≤ m. (89) Averaging first over the signs and then over W preserves this dependence and gives the required conditional estimate. Using the deterministic alignment bound and Eq. (86), we have pathwise 
+
+⟨vt, bgt⟩ = X
+
+> i
+
+At,i qt,i − X
+
+> i
+
+At,i et,i 
+
+≥ a
+
+
+
+r(q) − λ
+
+4
+
+
+
+− b X
+
+> i
+
+|At,i |≥ ar (u) − aλ 
+
+4 − ab − b X
+
+> i
+
+|At,i |. (90) Taking expectation over the directions, and using Eqs. (78) and (89), gives 
+
+Ez [⟨vt, bgt⟩ | H t, ξ t] ≥ aκ ∥vt∥ − aλ 
+
+4 − (a + m)b. (91) We next transfer this alignment from the minibatch gradient to the expected gradient. Set δt =
+
+vt − gt. Conditional on (Ht, ξ t), both vt and δt are fixed, while Z has independent Rademacher columns. Therefore 
+
+Ez [∥Z⊤δt∥2 | H t, ξ t] = 
+
+> N
+
+X
+
+> i=1
+
+X
+
+> j,k
+
+δt,j δt,k Ez [zt,i,j zt,i,k ]= N X
+
+> j
+
+δ2 
+
+> t,j
+
+= N ∥δt∥2. (92) Apply Cauchy–Schwarz first to the inner product and then to expectation: 
+
+Ez [⟨δt, bgt⟩ | H t, ξ t] = Ez [⟨Z⊤δt, A t⟩ | H t, ξ t]
+
+≤
+
+
+
+Ez [∥Z⊤δt∥2 | H t, ξ t]
+
+1/2
+
+Ez [∥At∥2 | H t, ξ t]
+
+1/2
+
+≤ √N ∥δt∥ m
+
+√N = m∥δt∥. (93) Averaging over the minibatch and applying Eq. (61) gives 
+
+Et⟨δt, bgt⟩ ≤ m Et∥δt∥ ≤ m Et∥δt∥21/2 ≤ mσ 
+
+√B . (94) Because the coefficients depend on the same minibatch as the update, we bound this coupling term directly. Since gt = vt − δt and Et∥vt∥ ≥ ∥ Etvt∥ = ∥gt∥, Eq. (91) implies 
+
+Et⟨gt, bgt⟩ = Et⟨vt, bgt⟩ − Et⟨δt, bgt⟩≥ aκ ∥gt∥ − aλ 
+
+4 − (a + m)b − mσ 
+
+√B . (95) 37 Preprint It remains to control the size of the update. The joint coefficient bound now gives the tighter second-moment estimate that preserves directional averaging. By Eq. (87), ∥bgt∥2 = ∥ZA t∥2 ≤∥W ∥2op ∥At∥2. The matrix factor is fixed while averaging over s, so Eq. (88) gives 
+
+Es[∥bgt∥2 | H t, ξ t, W ] ≤ m2
+
+N ∥W ∥2op . (96) Lemma D.3, followed by averaging over W and the minibatch, yields 
+
+Et∥bgt∥2 ≤ min 
+
+
+
+dm 2, πm 2
+
+2N
+
+(√d + √N )2 + 1 
+
+. (97) We can also use clipping directly. Since |At,i | ≤ c and ∥zt,i ∥2 = d,
+
+∥bgt∥2 = X
+
+> i
+
+A2
+
+> t,i
+
+d + X
+
+> i̸=j
+
+At,i At,j z⊤
+
+> t,i
+
+zt,j 
+
+≤ N c 2d + c2 X
+
+> i̸=j
+
+|z⊤
+
+> t,i
+
+zt,j |. (98) For i̸ = j, independence of the two Rademacher directions implies 
+
+Ez (z⊤
+
+> t,i
+
+zt,j )2 = X
+
+> p,q
+
+Ez [zt,i,p zt,i,q ]Ez [zt,j,p zt,j,q ] = d. (99) Thus Ez |z⊤
+
+> t,i
+
+zt,j | ≤ √d. There are N (N − 1) ordered cross pairs, and Eq. (98) gives 
+
+Et∥bgt∥2 ≤ c2N [d + ( N − 1) √d]. (100) Combining the two estimates proves 
+
+Et∥bgt∥2 ≤ VN,d,c = V. (101) This minimum retains the direct clipping estimate when it is smaller for a particular N, d, c . The update also remains bounded pathwise by ∥bgt∥ ≤ N c √d.With the alignment and second-moment bounds in place, smoothness gives a one-step decrease. We then connect consecutive iterations, where the selected experts may change. The update uses a constant η, so L-smoothness along its segment gives 
+
+Ft(θt+1 ) ≤ Ft(θt) − η⟨gt, bgt⟩ + Lη 2
+
+2 ∥bgt∥2. (102) Taking Et and substituting Eqs. (95) and (101) yields 
+
+ηaκ ∥gt∥ ≤ Ft(θt) − EtFt(θt+1 ) + Lη 2V
+
+2+ η
+
+
+
+(a + m)b + mσ 
+
+√B + aλ 
+
+4
+
+
+
+. (103) At the next iterate, define Ft+1 using the routing map selected at θt+1 , whether or not another update will be performed. Adding and subtracting Ft+1 (θt+1 ) gives the pathwise identity 
+
+Ft(θt) − Ft(θt+1 ) = Ft(θt) − Ft+1 (θt+1 )+ Ft+1 (θt+1 ) − Ft(θt+1 ). (104) Summing from t = 0 to T − 1 telescopes the first differences:  
+
+> T−1
+
+X
+
+> t=0
+
+[Ft(θt) − Ft(θt+1 )] = F0(θ0) − FT (θT )+ 
+
+> T−1
+
+X
+
+> t=0
+
+[Ft+1 (θt+1 ) − Ft(θt+1 )] . (105) 38 Preprint Since FT (θT ) ≥ F⋆, taking full expectation and using x ≤ (x)+ gives  
+
+> T−1
+
+X
+
+> t=0
+
+E[Ft(θt) − Ft(θt+1 )] ≤ F0(θ0) − F⋆
+
++ 
+
+> T−1
+
+X
+
+> t=0
+
+E
+
+h Ft+1 (θt+1 ) − Ft(θt+1 )
+
+> +
+
+i
+
+. (106) Assumption 4.3 bounds the accumulated change from expert reselection by 
+
+ρ 
+
+> T−1
+
+X
+
+> t=0
+
+E∥θt+1 − θt∥2 = ρη 2 
+
+> T−1
+
+X
+
+> t=0
+
+E∥bgt∥2 ≤ ρη 2T V. (107) Taking full expectations in Eq. (103), summing, and applying Eqs. (106)–(107) gives 
+
+ηaκ  
+
+> T−1
+
+X
+
+> t=0
+
+E∥gt∥ ≤ F0(θ0) − F⋆ + (L + 2 ρ)η2T V 
+
+2+ ηT 
+
+
+
+(a + m)b + mσ 
+
+√B + aλ 
+
+4
+
+
+
+. (108) All factors η, T, a, κ are positive, so division yields 
+
+1
+
+T 
+
+> T−1
+
+X
+
+> t=0
+
+E∥gt∥ ≤ 1
+
+aκ 
+
+"
+
+F0(θ0) − F⋆
+
+ηT + (L + 2 ρ)ηV 
+
+2+ Ld (a + m)2 ϵ + mσ 
+
+√B + aτ 
+
+4ϵ
+
+#
+
+. (109) Finally, we balance the two scalar parameters in Eq. (109). Write ∆ = F0(θ0) − F⋆ > 0 and 
+
+Q = ( L + 2 ρ)V > 0. The learning-rate terms are 
+
+ψ(η) = ∆
+
+ηT + Qη 
+
+2 , ψ′(η) = − ∆
+
+T η 2 + Q
+
+2 , ψ′′ (η) = 2∆ 
+
+T η 3 > 0. (110) Their unique minimizer and value are 
+
+η2 = 2∆ 
+
+QT , ∆
+
+ηT = Qη 
+
+2 =
+
+r Q∆2T ,ψ(η) = 
+
+r 2Q∆
+
+T . (111) This is exactly the learning-rate choice in Theorem 4.1 and yields the first term of Eq. (12). The perturbation terms are 
+
+ϕ(ϵ) = Ld (a + m)2 ϵ + aτ 
+
+4ϵ , ϕ′(ϵ) = Ld (a + m)2 − aτ 
+
+4ϵ2 , ϕ′′ (ϵ) = aτ 
+
+2ϵ3 > 0. (112) Their minimizer satisfies 
+
+ϵ2 = aτ 
+
+2Ld (a + m) , Ldϵ 2
+
+2τ = a
+
+4( a + m) ≤ 18 . (113) Thus the balanced choice of ϵ lies within the range required by Lemma D.2 and Eq. (109). At this value, 
+
+ϕ(ϵ) = 2 
+
+r Ld (a + m)2
+
+aτ 
+
+4 =
+
+r Ld a (a + m)τ
+
+2 . (114) Substitute Eqs. (111) and (114) into Eq. (109) and use 
+
+1
+
+aκ =
+
+p(N + 2) /N 
+
+min {1, c √N } , m = mN,c , V = VN,d,c . (115) This gives Eq. (12). 39 Preprint The dependence on the number of directions stated after Theorem 4.1 can also be verified directly. For N ≥ 2, N 2(1 −N )/2 ≤ 3/2: the first two values are √2 and 3/2, and the ratio of successive values is (1 + 1 /N )/√2 < 1 for N ≥ 3. Therefore 
+
+mN,c ≤ 5√24 + 3c
+
+2 , mN,c −→ 54 for fixed c > 0. (116) Moreover, 
+
+VN,d,c ≤ πm 2
+
+> N,c
+
+2
+
+"
+
+dN + 1 + 2 
+
+r dN + 1
+
+N
+
+#
+
+≤ 3πm 2
+
+> N,c
+
+2
+
+
+
+1 + dN
+
+
+
+. (117) The last step uses 2pd/N ≤ 1 + d/N and 1/N ≤ 1 + d/N . Also a ≥ min {1, c √2} > 0 and 
+
+κ ≥ 1/√2. Substitution into Eq. (12) gives the stated Oc(1+ d/N ) dependence, with no dependence on N, d, L, ρ, T, B, τ , or the initial loss gap hidden in Oc.D.4 SUFFICIENT CONDITIONS FOR ASSUMPTION 4.3 The main theorem isolates one effect that replay does not remove: the next iteration selects its expert indices again. Assumption 4.3 controls the resulting increase in expected loss by the squared update size. This section explains when that condition is reasonable for hard top-k routing. The argument has two parts. First, an expert set can change only if the current top-k gap is small. Second, combining this boundary event with a bound on the loss change caused by switching experts yields the quadratic control used in the theorem. Appendix C.6 also checks the assumption empirically during fine-tuning. We state the conditions uniformly over the histories and updates reached by the algorithm. Expec-tations below are over a fresh data point conditional on the current history. For one such input x,order the routing decisions in feed-forward order. Consider only decisions at which fewer than all available experts are selected; if there are no such decisions, reselection makes no change and ρ = 0 .At a decision a, let the router logits at θt be st,a (θt; x) and let 
+
+mt(x) = min 
+
+> a
+
+st,a, (k)(θt; x) − st,a, (k+1) (θt; x) (118) be the smallest top-k gap at θt over all routed tokens and layers. For a perturbed parameter θt + h,define est,a (θt + h; x) as the logits obtained after replaying the expert selections made at θt at all routing events before a and recomputing all continuous operations. 
+
+Lemma D.4 (Changing experts requires a small top-k gap) . Suppose that, for every routing event and every update h under consideration, 
+
+∥est,a (θt + h; x) − est,a (θt; x)∥∞ ≤ Gr ∥h∥. (119) 
+
+If the forwards at θt and θt + h select different expert sets for x, then 
+
+mt(x) ≤ 2Gr ∥h∥. (120) 
+
+Proof of Lemma D.4. Choose the first routing event at which the selected expert set differs. All earlier selections are identical, so the actual updated logits at this first differing event equal the logits obtained by replaying the preceding selections in Eq. (119). Let S be the top-k set at θt and let δ = Gr ∥h∥. If the top-k gap at this event were strictly larger than 2δ, then for every selected expert i ∈ S and every unselected expert j / ∈ S,
+
+esi(θt + h; x) − esj (θt + h; x) ≥ [si(θt; x) − δ] − [sj (θt; x) + δ]
+
+≥ s(k)(θt; x) − s(k+1) (θt; x) − 2δ > 0. (121) Every selected expert would therefore still outrank every unselected expert, so the top-k set could not change. This contradicts the choice of the event. Hence the margin at the first differing event is at most 2δ, and the minimum margin mt(x) is no larger. 40 Preprint The next proposition shows two simple ways to obtain the quadratic refresh control used in the main theorem. 
+
+Proposition D.3 (Sufficient conditions for Assumption 4.3) . Assume Eq. (119) holds uniformly over the updates reached by the algorithm. The constants C, J, G r below are uniform over these histories and updates, and each boundary-mass inequality holds for all u ≥ 0. Either of the following two pairs of conditions is sufficient for Assumption 4.3: 1. The boundary mass is linear, 
+
+Pr 
+
+> x∼D
+
+{mt(x) ≤ u} ≤ Cu, (122) 
+
+and, whenever the selected experts change, the positive loss jump at the updated parameter is at most J∥h∥. Then Eq. (9) holds with ρ = 2 JCG r .2. The boundary mass is quadratic, 
+
+Pr 
+
+> x∼D
+
+{mt(x) ≤ u} ≤ Cu 2, (123) 
+
+and the positive loss jump when the selected experts change is at most a constant J. Then Eq. (9) holds with ρ = 4 JCG 2 
+
+> r
+
+.Proof of Proposition D.3. Fix the history and a realized update h. The expectation below is over a fresh data variable ξ, not over the minibatch that produced h. Let 
+
+∆ℓ(ξ, h ) = ℓ(θt + h; ξ, S θt+h(x)) − ℓ(θt + h; ξ, S θt (x)) . (124) The corresponding change in the expected loss at the updated parameter is Eξ ∆ℓ(ξ, h ). Since x 7 →
+
+x+ is convex, 
+
+[Eξ ∆ℓ(ξ, h )] + ≤ Eξ [∆ ℓ(ξ, h )] +. (125) By Lemma D.4, the event that the selected experts change is contained in {mt(x) ≤ 2Gr ∥h∥} .Under the first pair of conditions, 
+
+[Eξ ∆ℓ(ξ, h )] + ≤ J∥h∥ Pr {selected experts change }≤ J∥h∥ Pr {mt(x) ≤ 2Gr ∥h∥} ≤ J∥h∥ C(2 Gr ∥h∥) = 2 JCG r ∥h∥2. (126) Under the second pair, 
+
+[Eξ ∆ℓ(ξ, h )] + ≤ J Pr {mt(x) ≤ 2Gr ∥h∥} ≤ JC (2 Gr ∥h∥)2 = 4 JCG 2 
+
+> r
+
+∥h∥2. (127) Both inequalities hold for every realized update. Taking expectation over the random update there-fore gives Eq. (9) with the stated value of ρ.The sufficient conditions make clear where Assumption 4.3 comes from. Small parameter updates can change the selected experts only for inputs close to a routing boundary, and the loss change on those inputs must itself be controlled. These are properties of the model and the training trajectory, not consequences of replay. Replay already removes expert switching inside each ZO estimate exactly, as shown in Appendix D.1; the present argument is needed only to connect one iteration to the next. 41

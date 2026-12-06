@@ -1,0 +1,2901 @@
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+Wei Lin 1 Yining Jiang 2 Qingyu Song 2 Qiao Xiang 2 Hong Xu 1
+Abstract
+Zeroth-Order (ZO) optimization has emerged as
+a promising solution for fine-tuning LLMs under
+strict memory constraints, as it avoids the pro-
+hibitive memory cost of storing activations for
+backpropagation. However, existing ZO meth-
+ods typically employ isotropic perturbations, ne-
+glecting the rich structural information available
+during the forward pass. In this paper, we iden-
+tify a crucial link between gradient formation
+and activation structure: the gradient of a linear
+layer is confined to the subspace spanned by its
+input activations. Leveraging this insight, we pro-
+pose Activation-Guided Zeroth-Order optimiza-
+tion (AGZO). Unlike prior methods, AGZO ex-
+tracts a compact, activation-informed subspace on
+the fly during the forward pass and restricts per-
+turbations to this low-rank subspace. We provide
+a theoretical framework showing that AGZO op-
+timizes a subspace-smoothed objective and prov-
+ably yields update directions with higher cosine
+similarity to the true gradient than isotropic base-
+lines. Empirically, we evaluate AGZO on Qwen3
+and Pangu models across various benchmarks.
+AGZO consistently outperforms state-of-the-art
+ZO baselines and significantly narrows the per-
+formance gap with first-order fine-tuning, while
+maintaining almost the same peak memory foot-
+print as other ZO methods.
+1. Introduction
+Large language models (LLMs) are increasingly adapted
+to downstream tasks via fine-tuning, but in many practical
+settings—especially outside large-scale compute clusters—
+fine-tuning is primarily constrained by GPU memory (Hu
+et al., 2022; Ouyang et al., 2022). A key reason is that
+1Department of Computer Science and Engineering, The
+Chinese University of Hong Kong, Hong Kong 2Xiamen Uni-
+versity, China.
+Correspondence to: Qingyu Song <simmon-
+ssong96@gmail.com>.
+Proceedings of the 43 rd International Conference on Machine
+Learning, Seoul, South Korea. PMLR 306, 2026. Copyright 2026
+by the author(s).
+backpropagation requires storing forward activations (and
+related intermediate tensors), which can dominate the peak
+memory footprint at large sequence lengths and batch sizes
+(Chen et al., 2016; Rajbhandari et al., 2020). Zeroth-order
+(ZO) optimization provides an appealing alternative in such
+memory-limited regimes. ZO methods bypass backpropaga-
+tion by updating parameters using only function evaluations,
+typically employing randomized finite-difference estimators
+to approximate the gradient (Nesterov & Spokoiny, 2017;
+Ghadimi & Lan, 2013; Duchi et al., 2015). Specifically,
+MeZO adapts two-point randomized finite differences to
+LLM fine-tuning (Malladi et al., 2023). By employing in-
+place parameter perturbations and regenerating noise from
+random seeds, it achieves a peak memory footprint compa-
+rable to inference alone. This line of work demonstrates that
+ZO methods make end-to-end fine-tuning feasible under
+stricter hardware constraints, substantially reducing training
+memory while maintaining acceptable performance levels
+(Sun et al., 2022; Chen et al., 2023; Zhang et al., 2024).
+Despite this progress, existing ZO fine-tuning baselines all
+follow a black-box perturbation paradigm: perturbations are
+sampled from data-independent Gaussian distributions de-
+fined solely by parameter dimensions. MeZO uses isotropic
+full-space perturbations (Malladi et al., 2023), and recent
+variant LOZO explores low-rank perturbations motivated by
+spectral properties of gradients (Chen et al., 2025b). Across
+these approaches, the perturbation distribution is typically
+independent of the internal representations produced by
+the current forward pass, which overlooks the structural
+information exposed by the forward evaluation that is intrin-
+sically linked to the true gradient direction.
+Motivated by a simple observation that the weight gradi-
+ent on a mini-batch is determined by the upstream signals
+flowing into the layer and the activations produced in the
+forward pass, we demonstrate that the gradient directions of
+a linear layer are confined to the subspace spanned by the
+mini-batch activations, rather than being arbitrary in the full
+parameter space. Moreover, based on the empirical and the-
+oretical insights that adaptation during fine-tuning is effec-
+tively low-dimensional and often admits low-rank structure
+(Aghajanyan et al., 2021; Li et al., 2018; Hu et al., 2022;
+Hao et al., 2024), we propose a simple principle for ZO
+fine-tuning: instead of perturbing weights in unconstrained
+random directions, one should concentrate perturbations
+1
+arXiv:2601.17261v4  [cs.LG]  22 May 2026
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+within an activation-informed low-dimensional subspace
+revealed by the forward pass.
+Guided by this principle, we propose Activation-Guided
+Zeroth-Order optimization (AGZO). AGZO samples low-
+rank, activation-guided perturbations constrained to the sub-
+space, and uses them to form the ZO update. For nonlinear
+trainable layers, AGZO falls back to standard Gaussian
+perturbations to preserve general applicability across archi-
+tectures.
+Moreover, AGZO utilizes several strategies to reduce the
+memory consumption. First, we conduct a lightweight
+power iteration process in subspace construction (Golub &
+Van Loan, 2013; Miyato et al., 2018). Second, AGZO keeps
+compact subspace information and releases in-memory
+cached activation values immediately after subspace ex-
+traction, thereby maintaining the memory advantages of ZO
+fine-tuning. Compared with existing perturbation baselines,
+AGZO exploits per-iteration activation structure to construct
+more informative perturbations, improving update quality
+while retaining the same memory-efficient character.
+We theoretically evaluate the efficacy of our proposed
+activation-guidance methodology. By analyzing the align-
+ment between the estimated and true gradients, given that
+most gradient energy lies in the leading singular directions
+of the activation matrix (Gur-Ari et al., 2018; Papyan, 2020),
+we prove that AGZO achieves a larger expected cosine sim-
+ilarity to the true gradient than the full-space random per-
+turbation baselines. This result formalizes the intuition that
+activation-informed subspaces focus the optimization on
+directions carrying meaningful gradient signals, thereby
+enhancing the effectiveness of each update step.
+We evaluate AGZO on Qwen3 (Yang et al., 2025) and Pangu
+(Chen et al., 2025a) models under practical GPU memory
+constraints. AGZO consistently outperforms MeZO and
+LOZO on various downstream benchmarks, narrowing the
+gap to first-order fine-tuning. We further support our moti-
+vation and theory by directly measuring directional fidelity,
+where AGZO achieves consistently higher cosine similar-
+ity to the true gradients than prior ZO baselines. Finally,
+we compare peak GPU memory usage by sweeping across
+sequence lengths and batch sizes, and show that AGZO
+matches the memory profile of other forward-only ZO base-
+lines while remaining far below first-order training.
+The primary contributions of this work are as follows:
+• We propose AGZO, a zeroth-order fine-tuning method
+that extracts compact activation subspaces on the fly
+and uses them to construct low-rank, activation-guided
+perturbations. We identify and formalize a fundamen-
+tal structural link between gradients and activations in
+linear layers and empirically demonstrate that, during
+LLM fine-tuning, the gradient signal concentrates in
+a low-dimensional subspace revealed by the forward-
+pass activations.
+• We theoretically demonstrate that our proposed acti-
+vation guidance method improves ZO optimization.
+We show that AGZO can be viewed as optimizing a
+subspace-smoothed objective, and its update directions
+are provably more aligned with the true gradient than
+random perturbation methods under activation spectral
+concentration.
+• We conduct experiments on various models that jointly
+demonstrate (i) consistently stronger gradient align-
+ment with the true backpropagation direction, (ii) im-
+proved end-to-end fine-tuning performance over prior
+ZO baselines, and (iii) a peak GPU memory footprint
+that remains essentially unchanged relative to standard
+forward-only ZO methods across varying batch size
+and sequence length.
+2. Background: Zeroth-Order Fine-Tuning
+We consider the standard stochastic optimization problem
+min
+W ∈Rd F(W) ≜EB∼D
+
+f(W; B)
+
+,
+(1)
+where W denotes the parameters of a LLM, D is a data
+distribution over minibatches B, and f(W; B) is the empir-
+ical loss. First-order methods estimate ∇F(W) via back-
+propagation, which requires storing forward activations and
+thus dominates the training memory footprint (Zhang et al.,
+2024). Zeroth-order methods approximate gradient direc-
+tions using only function evaluations and avoid backprop-
+agation, making them attractive for memory-limited fine-
+tuning of large models (Zhang et al., 2024; Malladi et al.,
+2023). In this section we briefly review two representa-
+tive ZO baselines for LLM fine-tuning: MeZO and LOZO
+(Malladi et al., 2023; Chen et al., 2025b).
+2.1. Memory-Efficient Full-Space Perturbations
+MeZO adapts classical Gaussian-smoothing ZO estimators
+to the LLM fine-tuning setting. Let u ∼N(0, Id) be a
+standard Gaussian perturbation, organized layer-wise as
+u = (U1, . . . , UL) where each Uℓ∈R
+d
+L are layer-wise per-
+turbation parameters. Given a small smoothing parameter
+µ > 0 and a minibatch B, MeZO performs two forward
+passes to evaluate f(W + µu; B) and f(W; B) and con-
+structs the finite difference estimator
+bgMeZO
+µ
+(W; B) = f(W + µu; B) −f(W; B)
+µ
+u.
+(2)
+This estimator can be interpreted as the gradient of a
+Gaussian-smoothed objective Fµ(W) = Eu[F(W + µu)]
+and is used as a surrogate gradient in a standard opti-
+mizer (Nesterov & Spokoiny, 2017).
+2
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+To remain memory efficient, MeZO never stores the full per-
+turbation tensor u explicitly: it perturbs parameters in place
+and records only the random seed needed to regenerate u
+when forming Eq (2). This design reduces fine-tuning mem-
+ory by roughly a factor of four relative to first-order methods
+while maintaining competitive performance on downstream
+tasks (Zhang et al., 2024; Gautam et al., 2024). However,
+u is supported on the entire parameter space, and empirical
+studies suggest that layer-wise gradients in LLMs are effec-
+tively low-rank (Aghajanyan et al., 2021; Li et al., 2018;
+Chen et al., 2025b). Full-space isotropic perturbations may
+spend a substantial portion of the query budget exploring
+directions that carry little gradient energy.
+2.2. Low-Rank Zeroth-Order Perturbations
+LOZO aims to better match the observed low-rank structure
+of gradients by introducing a low-rank ZO estimator (Chen
+et al., 2025b). For each layer ℓ, LOZO samples random
+Gaussian factors Uℓ∈Rdout×rℓand Vℓ∈Rdin×rℓwith
+rℓ≪min{dout, din}, and forms the rank-rℓperturbation
+∆ℓ= UℓV ⊤
+ℓ,
+(3)
+so that the full perturbation is ∆= (∆1, . . . , ∆L). LOZO
+defines the low-rank gradient estimator as
+bgLOZO
+µ
+(W; B) = f(W + µ∆; B) −f(W; B)
+µ
+∆
+r ,
+(4)
+where r = {rℓ}L
+ℓ=1 and the division is understood layer-
+wise as ∆ℓ/rℓ. Compared with MeZO, LOZO enforces a
+low-rank structure that more closely resembles FO gradients
+in LLM fine-tuning.
+2.3. Limitations of Existing ZO Baselines
+In both MeZO and LOZO, the perturbation distribution is
+determined entirely by parameter shapes and random seeds.
+The isotropic directions u in MeZO and the low-rank factors
+Uℓ, Vℓin LOZO are sampled from fixed distributions and
+remain independent of what happens inside the network
+during the forward pass.
+This raises a natural question: can we leverage the inter-
+mediate information produced by the forward pass to con-
+struct more informative perturbation directions, and hence
+better zeroth-order gradient approximations? In the next
+section we analyze the relationship between gradients and
+activations in LLMs and use these insights to derive design
+principles for our activation-guided ZO method.
+3. Structural Analysis of Gradients and
+Activations
+This section analyzes the structural properties of gradients
+in linear layers, revealing both deterministic links to for-
+ward activations and inherent low-rank characteristics. We
+show that (i) gradients of linear layers admit a simple ma-
+trix factorization involving the activation matrices, (ii) both
+gradients and activations exhibit strong low-rank behavior,
+and (iii) the gradient row-space is almost entirely contained
+in the activation column space. These observations motivate
+constructing zeroth-order perturbations inside an activation-
+informed low-rank subspace rather than in the full parameter
+space.
+3.1. Gradient Confinement in Activation Subspaces
+We focus on linear layers in LLMs, such as the projec-
+tion matrices within self-attention mechanisms and fully
+connected layers in feed-forward networks. These layers
+dominate the model scale, accounting for most of the train-
+able parameters in many architectures (Kaplan et al., 2020;
+Vaswani et al., 2017; Yang et al., 2025).
+In Transformer-based architectures, the training data con-
+sists of minibatches of sequences. Let b denote the batch
+size and T the sequence length. While the model processes
+data as sequences, we can flatten the batch and sequence
+dimensions into a single dimension m = b×T, representing
+the total number of tokens in the minibatch. For a linear
+layer ℓwith weight matrix Wℓ∈Rdout×din, we define the
+aggregated input activation matrix Hℓ∈Rdin×m by con-
+catenating the activation vectors of all m tokens. Similarly,
+let Qℓ∈Rdout×m denote the matrix of upstream gradients
+with respect to the layer’s pre-activations.
+Standard backpropagation computes the gradient of the loss
+with respect to Wℓby aggregating contributions across all
+tokens, which takes the compact matrix form:
+∇Wℓf(W; B) = QℓH⊤
+ℓ.
+(5)
+This factorization reveals a fundamental geometric property:
+the gradient matrix is formed by a linear combination of the
+columns of Hℓ, i.e., the row-space of the layer-wise gradient
+is strictly contained in the subspace spanned by the input
+activations:
+row
+ ∇Wℓf(W; B)
+
+⊆col
+ Hℓ
+
+.
+(6)
+We further quantify how tightly the gradient concentrates in
+this activation subspace. Fig. 1(a) plots a bar chart of the
+cosine similarity between the true gradient and its orthog-
+onal projection onto the subspace spanned by the forward
+activations. Results are obtained when fine-tuning GPT-
+2 (Radford et al., 2019) on the SST-2 dataset (Wang et al.,
+2018). Concretely, we perform an SVD of the activation
+matrix Hℓand use the leading r singular vectors to define a
+rank-r activation subspace; we then project the gradient onto
+this subspace and compute the cosine similarity between the
+original gradient and the projected one. We report results
+3
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+layer id 
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Cosine similarity
+(a)
+cos(G, proj(G)) by layer
+r=1
+r=10
+r=full
+0
+100
+200
+300
+400
+500
+600
+700
+800
+singular value index
+10
+10
+10
+7
+10
+4
+10
+1
+singular value
+(b)
+Gradient singular values
+0
+500
+1000
+1500
+2000
+2500
+3000
+singular value index
+10
+4
+10
+2
+100
+102
+singular value
+(c)
+Activation singular values
+Layers
+1: h.0.attn.c_attn
+2: h.0.attn.c_proj
+3: h.0.mlp.c_fc
+4: h.0.mlp.c_proj
+5: h.1.attn.c_attn
+6: h.1.attn.c_proj
+7: h.1.mlp.c_fc
+8: h.1.mlp.c_proj
+9: h.2.attn.c_attn
+10: h.2.attn.c_proj
+11: h.2.mlp.c_fc
+12: h.2.mlp.c_proj
+Figure 1. Structural analysis of gradients and activations. (a) Cosine similarity between the true gradient and its projection onto the
+activation subspace. (b) & (c) Singular value spectra of gradients and activations.
+for r = 1, 10 and for the full activation subspace (r = 750).
+Across layers, the cosine similarity is typically close to 1
+when r ≥10, indicating that almost all gradient energy lies
+in the subspace spanned by the forward activations.
+3.2. Low-Rank Structure of Gradients and Activations
+The matrix factorization in Eq. (5) reveals the structural
+dependency of gradients on forward activations. While
+the weight matrices Wℓreside in high-dimensional spaces,
+empirical observations suggest that the actual information
+content typically concentrates in a much smaller subspace.
+To examine this structure more concretely, we compute the
+singular values of ∇Wℓf(W; B) via SVD and plot them
+(on a log scale) for a few representative layers and training
+steps. Fig. 1(b) shows that the singular values decay rapidly:
+the spectrum is far from flat, and a small number of leading
+singular directions dominate the rest. This supports the view
+that layer-wise gradients are effectively low-rank.
+We observe a similar spectral phenomenon for the forward
+activation matrices. For each Hℓ, we compute its singular
+values and visualize them in Fig. 1(c). Again, the singular
+values exhibit pronounced decay, indicating that the ma-
+jority of the activation energy is concentrated along a few
+dominant directions.
+These results show that layer-wise gradient information is
+concentrated in a low-dimensional subspace that is almost
+entirely determined by the corresponding activation ma-
+trix, and that this activation subspace itself has a rapidly
+decaying spectrum and can be captured by a small number
+of leading directions. From a zeroth-order perspective, it
+is therefore natural to restrict perturbations to a low-rank
+subspace extracted from forward activations, rather than
+sampling arbitrary directions in the full parameter space.
+In the next section we instantiate this idea in an activation-
+guided ZO method that constructs perturbations inside such
+activation-informed subspaces.
+4. Activation-Guided Zeroth-Order
+Optimization
+We now introduce Activation-Guided Zeroth-Order opti-
+mization (AGZO). For linear layers, AGZO perturbs weights
+inside an activation-guided low-rank subspace; for nonlinear
+layers, AGZO simply uses Gaussian perturbations. Each
+iteration reuses the standard forward pass to both evaluate
+the loss and extract dominant activation directions, without
+storing activation matrices across iterations.
+4.1. AGZO Algorithm
+Consider a linear layer ℓwith weight matrix Wℓ∈Rdout×din
+and activation matrix Hℓ∈Rdin×m for the current mini-
+batch, as in Section 3.1. AGZO constructs, on the fly, an
+activation-informed subspace from Hℓand samples pertur-
+bations inside this subspace.
+Activation-informed subspace. Given a target rank r ≪
+min{dout, din, m}, we approximate the top r left singular
+vectors of Hℓvia a few steps of power iteration on HℓH⊤
+ℓ,
+using only matrix–matrix products with Hℓand H⊤
+ℓ(Bent-
+bib & Kanber, 2015). The routine in Algorithm 1 takes
+the current activation matrix H and returns an orthonormal
+basis A ∈Rdin×r whose columns span a rank-r subspace
+of col(H). Once Aℓis computed for the current minibatch,
+we discard Hℓto reduce memory consumption.
+Perturbations and zeroth order estimator. Given Aℓ∈
+Rdin×rℓ, AGZO samples a low-rank perturbation for each
+linear layer by drawing a left factor Rℓ∈Rdout×rℓwith i.i.d.
+standard normal entries and setting
+∆ℓ=
+(
+RℓA⊤
+ℓ,
+if layer ℓis linear,
+uℓ,
+if layer ℓis nonlinear,
+(7)
+where uℓis a Gaussian perturbation with the same shape as
+Wℓ. The full perturbation is then ∆= (∆1, . . . , ∆L). For
+linear layers, each ∆ℓhas rank at most r, and its row space
+is contained in the activation-informed subspace spanned by
+Aℓ.
+4
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+Algorithm 1 SUBSPACEEXTRACT(H, r, K): activation-
+informed basis via power iteration
+1: Input: activation matrix H ∈Rdin×m, target rank r,
+number of power-iteration steps K
+2: Sample Gaussian test matrix Ω∈Rm×r
+3: Y ←HΩ
+4: for k = 1, . . . , K do
+5:
+[Q, ∼] ←qr(Y )
+// orthonormalize columns
+6:
+Y ←H(H⊤Q)
+7: end for
+8: [Q, ∼] ←qr(Y )
+9: return A ←Q
+// A ∈Rdin×r
+Given a smoothing parameter µ > 0 and minibatch B, we
+first evaluate
+f0 = f(W; B),
+(8)
+and, during this forward pass, compute {Aℓ} for all linear
+layers using Algorithm 1. We then form ∆via (7), evaluate
+the perturbed loss
+f+ = f(W + µ∆; B),
+(9)
+and define the layer-wise estimator
+b∇Wℓf AGZO(W; B) = f+ −f0
+µ
+∆ℓ,
+ℓ= 1, . . . , L.
+(10)
+Stacking these matrices across layers yields bgAGZO
+µ
+(W; B),
+which is used in a ZO gradient descent update.
+Algorithm 2 summarizes one AGZO iteration. Subspace
+extraction for each layer is done immediately when its acti-
+vation matrix becomes available in the forward pass, so full
+activations are never stored beyond this step.
+In practice, a small number of power-iteration steps (K =
+3) per layer is enough to get satisfactory approximation,
+which adds only a few matrix multiplications on top of
+the forward pass. The dominant cost per iteration is thus
+forward evaluations, as in MeZO and LOZO.
+4.2. Memory Usage Analysis
+We analyze the memory footprint of each method, focusing
+on the optimization overhead—defined as the storage re-
+quired beyond the fixed model parameters. Both MeZO and
+LOZO incur essentially no overhead, as their perturbations
+(whether isotropic or low-rank factors) are generated from
+random seeds and can be regenerated on the fly. AGZO
+requires storing the activation-informed basis Aℓ∈Rdin×r
+for each layer, as it depends on the input data and cannot be
+recovered from a seed. However, this overhead is negligible
+compared to the model size: for a weight matrix Wℓwith
+dout × din parameters, the basis Aℓrequires only din × r.
+Algorithm 2 AGZO Iteration
+1: Input: Weights W, ranks {rℓ}, scalars µ, η, K.
+2: 1. Forward & Subspace Extraction (via Hooks):
+3: Run forward pass on batch B to compute f0.
+4: During computation at each linear layer ℓ: Extract
+Aℓ←SUBSPACEEXTRACT(Hℓ, rℓ, K).
+5: 2. In-Place Perturbation:
+6: for layer ℓ= 1 . . . L do
+7:
+Sample random seed sℓ.
+8:
+if layer ℓis linear then
+9:
+Generate Rℓ∼N(0, I) from sℓ;
+Set update
+matrix ∆ℓ= RℓA⊤
+ℓ.
+10:
+else
+11:
+Generate ∆ℓ∼N(0, I) from sℓ.
+12:
+end if
+13:
+Wℓ←Wℓ+ µ∆ℓ
+{Apply perturbation in-place}
+14: end for
+15: 3. Gradient Estimate & Update:
+16: Compute f+ = f(W; B) with perturbed weights.
+17: Set projected gradient scalar g ←(f+ −f0)/µ.
+18: for layer ℓ= 1 . . . L do
+19:
+Regenerate ∆ℓusing stored seed sℓ(and Aℓif linear).
+20:
+Wℓ←Wℓ−µ∆ℓ−η ·g ·∆ℓ
+{Restore & Update}
+21: end for
+With r ≪dout, this consumes a tiny fraction of the memory
+needed for the weights themselves.
+In our experiments, we set r = 1. This choice minimizes
+the storage overhead for the basis Aℓto the theoretical lower
+bound. More importantly, since the AGZO perturbation is
+stochastic within the subspace spanned by Aℓ, restricting
+the rank to 1 forces the random exploration to concentrate
+entirely on the single most dominant direction of the acti-
+vation energy. This prevents the update signal from being
+diluted across less significant components.
+5. Provable Superiority of AGZO
+We now analyze the AGZO estimator introduced in section 4.
+The goal is to understand (i) its mathematical essence and
+how far it is from the true gradient, and (ii) how its direc-
+tional quality compares to MeZO. We focus on linear layers
+where AGZO uses low-rank perturbations as in Eq. (7) and
+the zeroth order estimator in Eq. (10).
+5.1. AGZO is A Projected Gradient Estimator
+We first show that AGZO can be interpreted as estimating a
+projected gradient of a subspace-smoothed objective.
+Condition on the subspace bases A := {Aℓ} computed at
+the current iterate W. Let ∆(W, R) be the random pertur-
+bation defined in Eq. (7) and define the subspace-smoothed
+5
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+objective
+Fµ,A(W) := ER
+
+F
+ W + µ ∆(W, R)
+
+.
+(11)
+The next proposition shows that, up to smoothing, AGZO
+is an exact gradient estimator projected onto the activation-
+informed subspace.
+Proposition 5.1. Assume F has L-Lipschitz gradient. The
+AGZO estimator satisfies, for each linear layer ℓ,
+ER,B
+h
+b∇AGZO
+Wℓ
+(W; B)
+i
+= ∇WℓFµ,A(W) AℓA⊤
+ℓ.
+(12)
+In particular, AGZO estimates the gradient of the subspace-
+smoothed objective (11), projected onto span(Aℓ).
+Proof. See Theorem A.3(b) in Appendix.
+Under standard smoothness assumptions, the difference be-
+tween ∇Fµ,A and ∇F after projection vanishes linearly as
+µ →0.
+Proposition 5.2. Suppose F has L-Lipschitz gradient. Then
+for each layer ℓthere exists a constant Cℓ> 0, depending
+only on L and the layer dimensions, such that
+∇WℓFµ,A(W) AℓA⊤
+ℓ−∇WℓF(W) AℓA⊤
+ℓ
+
+F ≤Cℓµ.
+(13)
+Proof. See Theorem A.3(c) in Appendix.
+The remaining component of the bias comes from projecting
+∇WℓF(W) onto span(Aℓ). Recall the gradient factoriza-
+tion (5) and the subspace analysis (6). In AGZO, Aℓis
+constructed to approximate a low-rank activation subspace
+for col(Hℓ). For exposition, consider the idealized case
+where this subspace exactly supports the gradient.
+Corollary 5.3. Suppose for a given layer ℓand all mini-
+batches B,
+row
+ ∇Wℓf(W, B)
+
+⊆span(Aℓ),
+(14)
+so that ∇WℓF(W) = ∇WℓF(W) AℓA⊤
+ℓ. Then combin-
+ing (12) and (13) yields
+ER,B
+b∇AGZO
+Wℓ
+(W; B)
+ A
+
+−∇WℓF(W)
+
+F ≤Cℓµ.
+(15)
+Thus, in this regime AGZO is an asymptotically unbiased
+estimator of the true layer gradient as µ →0.
+In practice, the activation-guided subspace only approx-
+imates the row space. Section 3 shows that the overlap
+between ∇WℓF(W) and ∇WℓF(W) AℓA⊤
+ℓis nevertheless
+very close to one if the approximation rank is high enough.
+5.2. Directional Fidelity of AGZO
+Since the update length can be tuned by step size, the ef-
+fectiveness of a gradient estimator mainly depends on its
+directional quality: how well its direction aligns with the
+true gradient. This subsection analyzes the expected cosine
+similarity between the estimator and the true gradient, and
+compares AGZO with MeZO in a noiseless setting.
+Let G ∈Rdout×din denote the true gradient ∇WℓF(W, B),
+and let bG be the approximated gradient. Define the cosine
+similarity:
+cos( bG, G) :=
+⟨bG, G⟩F
+∥bG∥F ∥G∥F
+,
+⟨bG, G⟩F := tr( bG⊤G).
+(16)
+We analyze the expected cosine similarity in a noiseless
+setting (µ →0) where the finite difference oracle returns
+exact directional derivatives and stochastic minibatch noise
+is ignored.
+Theorem 5.4. Let G ∈Rdout×din be fixed and A ∈Rdin×r
+have orthonormal columns. Let bGAGZO
+0
+be the noiseless
+AGZO estimator, which has the form:
+bGAGZO
+0
+= ⟨G, ∆⟩F ∆= ⟨G, RA⊤⟩F RA⊤.
+(17)
+Then
+ER
+
+cos
+  bGAGZO
+0
+, G
+
+= βdoutr
+∥GA∥F
+∥G∥F
+,
+(18)
+where
+βD =
+Γ
+  D
+2
+
+√π Γ
+  D+1
+2
+,
+(19)
+and for any D ≥2, βD satisfies the tight bounds:
+r
+2
+πD ≤βD ≤
+s
+2
+π(D −1).
+(20)
+Proof. See Appendix A.2.1.
+The factor ∥GA∥F /∥G∥F has a natural geometric inter-
+pretation: it is precisely the fraction of gradient Frobenius
+energy captured by the AGZO subspace, since ∥GA∥F =
+∥GAA⊤∥F (See remark A.6 in Appendix). Thus AGZO
+benefits both from working in a lower effective dimension
+mr (through βmr) and from aligning its perturbation sub-
+space with directions where G has large energy.
+For the MeZO baseline with Gaussian perturbations, the
+estimator has the same form but with A = Idin and ∆=
+R ∈Rdout×din dense. Theorem 5.4 then yields the following
+corollary.
+6
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+Corollary 5.5. Consider the noiseless MeZO estimator
+bGMEZO
+0
+constructed from dense Gaussian directions ∆= R
+with R ∼N(0, Idout×din). Then
+ER
+
+cos
+  bGMEZO
+0
+, G
+
+= βdoutdin.
+(21)
+This corresponds to the special case of Theorem 5.4 with
+A = Idin and ∥GA∥F /∥G∥F = 1.
+To compare AGZO and MeZO explicitly, we analyze their
+expected cosine similarity to the true gradient. Consider
+a layer with gradient factorization ∇WℓF(W) = QℓH⊤
+ℓ.
+Let the compact SVD of the activation matrix be Hℓ=
+UℓΣℓV ⊤
+ℓ. We define the interaction matrix between the
+upstream gradient and activation subspaces as:
+Bℓ:= V ⊤
+ℓQ⊤
+ℓQℓVℓ⪰0.
+This matrix captures the energy distribution of the gradient.
+Specifically, the diagonal entry Bℓ,ii quantifies the energy
+of the upstream gradient projected onto the i-th principal
+component of the activation inputs.
+We now state our main result. It demonstrates that unless the
+gradient signal is adversarially aligned with the smallest sin-
+gular values of the activation, AGZO provably outperforms
+MeZO.
+Theorem 5.6. Consider a layer where the activation matrix
+Hℓis low-rank (i.e., rank sℓ< din). Assume the upstream
+gradient energy is broadly distributed such that the average
+energy along the top-rℓdirections is not less than the global
+average:
+1
+rℓ
+rℓ
+X
+i=1
+Bℓ,ii ≥
+1
+sℓ
+sℓ
+X
+i=1
+Bℓ,ii.
+(22)
+Then, the AGZO provably yields a higher expected cosine
+similarity to the true gradient than MeZO :
+ER
+
+cos
+  bGAGZO
+0
+, Gℓ
+
+> ER
+
+cos
+  bGMEZO
+0
+, Gℓ
+
+.
+(23)
+Furthermore, the performance gap widens as the activation
+singular values become more heterogeneous (i.e., faster
+decay).
+Proof. See Appendix A.3.
+Theorem 5.6 formalizes the intuition behind AGZO: for
+layers where gradients concentrate in low-rank activation
+subspaces, AGZO produces update directions that are sig-
+nificantly better aligned with the true gradient than dense
+isotropic baselines.
+6. Experiments
+This section evaluates AGZO on fine-tuning LLMs under
+practical memory constraints. The experiments cover mul-
+tiple tasks, including the SuperGLUE benchmark (Wang
+Table 1. Experiments on Qwen3-0.6b. Bold: ZO’s best results.
+Task
+FO
+AGZO
+MeZO
+LOZO
+Zero
+ICL
+SST2
+0.904
+0.877
+0.858
+0.870
+0.540
+0.510
+COPA
+0.730
+0.740
+0.680
+0.690
+0.570
+0.620
+CB
+0.946
+0.892
+0.803
+0.760
+0.410
+0.570
+BoolQ
+0.768
+0.724
+0.730
+0.724
+0.646
+0.700
+MultiRC
+0.826
+0.756
+0.734
+0.737
+0.518
+0.673
+RTE
+0.808
+0.772
+0.732
+0.743
+0.599
+0.722
+WiC
+0.675
+0.595
+0.573
+0.575
+0.498
+0.523
+SQuAD
+0.871
+0.790
+0.779
+0.785
+0.416
+0.414
+Table 2. Experiments on Qwen3-4b.
+Task
+AGZO
+MeZO
+LOZO
+Zero
+ICL
+SST2
+0.892
+0.875
+0.866
+0.649
+0.887
+CB
+0.875
+0.857
+0.857
+0.375
+0.821
+BoolQ
+0.820
+0.823
+0.822
+0.790
+0.827
+MultiRC
+0.853
+0.850
+0.852
+0.765
+0.849
+RTE
+0.848
+0.837
+0.801
+0.805
+0.835
+WiC
+0.678
+0.666
+0.659
+0.595
+0.615
+SQuAD
+0.876
+0.870
+0.869
+0.583
+0.555
+et al., 2019) and other datasets. We conduct our evaluation
+on the Qwen3 family (0.6B and 4B scales) (Yang et al.,
+2025) and the openPangu (Chen et al., 2025a) model. In
+particular, we select OPENPANGU-EMBEDDED-1B (Rang
+et al., 2025) (denoted as Pangu-1B) 1, a model specifically
+designed for efficient inference on edge devices (we use the
+GPU variant in our experiments2).
+We compare AGZO against established zeroth-order base-
+lines (MeZO, LOZO) as well as non-training baselines (zero-
+shot prompting and in-context learning, denoted as ICL).
+Additionally, we include a first-order fine-tuning baseline
+(FO) using standard backpropagation whenever memory
+constraints allow. ZO optimizers are fine-tuned for 20,000
+steps, whereas the FO baseline is trained for 1,000 steps.
+We build two testbeds with different computation platforms.
+1. Testbed one is an Ubuntu machine equipped with two
+NVIDIA RTX 3090 GPUs.
+2. Testbed two is an EulerOS machine equipped with
+eight Ascent 910B2 NPUs.
+To ensure a fair comparison, all ZO methods update the full
+set of trainable parameters and share identical data prepro-
+cessing and evaluation pipelines. Regarding hyperparame-
+ters, we fix the smoothing parameter µ to 1 × 10−7 for all
+ZO methods on Qwen3 and set µ = 1×10−4 for Pangu-1B,
+while the learning rate is determined via grid search based
+on validation set performance. Further experimental details
+are provided in Appendix B.
+1https://huggingface.co/FreedomIntelligence/openPangu-
+Embedded-1B
+2https://modelscope.cn/models/wangrongsheng/openPangu-
+Embedded-1B-model-GPU
+7
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+0
+100
+200
+300
+400
+Step
+0.0
+0.5
+1.0
+1.5
+2.0
+2.5
+3.0
+Cosine similarity
+×10 4
+Grad cosine similarity
+MEZO
+AGZO
+Figure 2. Gradient alignment during fine-
+tuning.
+128
+256
+384
+512
+768
+1024
+Sequence length (tokens)
+0
+4
+8
+12
+16
+20
+24
+Peak GPU memory (GB)
+11.12
+12.59
+14.95
+17.73
+3.98
+4.19
+5.17
+6.15
+7.75
+8.11
+3.97
+4.19
+5.16
+6.14
+7.73
+8.10
+3.97
+4.19
+5.16
+6.14
+7.73
+8.10
+Fixed batch size = 4
+SGD
+AGZO
+MEZO
+LOZO
+OOM
+OOM
+(a) Fixed batch size = 4, varying sequence
+length.
+1
+2
+4
+8
+16
+32
+Batch size
+0
+4
+8
+12
+16
+20
+24
+Peak GPU memory (GB)
+11.13
+11.12
+12.59
+17.68
+3.98
+3.98
+4.19
+6.15
+10.05
+17.86
+3.97
+3.97
+4.19
+6.14
+10.04
+17.85
+3.97
+3.97
+4.19
+6.14
+10.04
+17.85
+Fixed seq len = 256
+SGD
+AGZO
+MEZO
+LOZO
+OOM
+OOM
+(b) Fixed sequence length = 256, varying
+batch size.
+Figure 3. Peak GPU memory usage when fine-tuning Qwen3-0.6B on DROP.
+Table 3. Experiments on Pangu-1B.
+Task
+FO
+AGZO
+MeZO
+LOZO
+Zero
+ICL
+SST2
+0.822
+0.778
+0.764
+0.720
+0.568
+0.717
+COPA
+0.800
+0.770
+0.750
+0.770
+0.760
+0.750
+CB
+0.696
+0.732
+0.732
+0.679
+0.500
+0.446
+BoolQ
+0.751
+0.730
+0.699
+0.696
+0.695
+0.735
+RTE
+0.780
+0.736
+0.729
+0.697
+0.581
+0.682
+WiC
+0.657
+0.575
+0.567
+0.563
+0.466
+0.511
+6.1. Alignment to the True Gradient
+This diagnostic experiment is designed to validate the gradi-
+ent accuracy analysis in Section 5, which shows that under
+activation spectral concentration, AGZO achieves a strictly
+larger expected cosine similarity than MeZO.
+To empirically test this prediction in a realistic fine-tuning
+setting, we fine-tune QWEN3-0.6B with Testbed One on
+SST-2 and track, at training step t, the cosine similarity
+between the ZO estimated gradient and the exact backpropa-
+gation gradient computed on the same mini-batch. As shown
+in Figure 2, while the absolute cosine values are small due
+to the extremely large parameter dimension and the stochas-
+ticity of fine-tuning, the persistent gap between AGZO and
+MeZO is the primary signal of interest and is consistent with
+the strict separation predicted by Theorem 5.6.
+6.2. End-to-End Fine-Tuning Performance (Testbed
+One)
+QWEN3-0.6B. Table 1 shows that AGZO achieves consis-
+tently stronger downstream performance than existing ZO
+baselines across a broad set of benchmarks. By produc-
+ing update directions that are better aligned with the true
+gradient, AGZO enables more effective optimization under
+the same query budget. As a result, AGZO converges to
+better solutions and noticeably narrows the performance gap
+between zeroth-order fine-tuning and first-order training.
+QWEN3-4B. Table 2 reports the results on Qwen3-4B. Un-
+der the same hardware setting, FO method runs out of mem-
+ory, whereas ZO methods remain feasible. AGZO consis-
+tently outperforms MeZO and LOZO on this larger scale.
+AGZO narrow down the gap between memory efficiency
+and optimization quality, enabling effective fine-tuning of
+larger models on consumer-grade GPUs.
+PANGU-1B. Table 3 summarizes the performance of AGZO
+and various baselines on the Pangu-1B model. Overall,
+AGZO consistently outperforms existing zeroth-order base-
+lines (MEZO and LOZO) and non-training baselines (zero-
+shot prompting and in-context learning) on most tasks,
+demonstrating the effectiveness of our approach in adapting
+large models with limited gradient information.
+6.3. End-to-End Cross-Platform Fine-Tuning
+Performance
+We evaluate the cross-platform inference performance, i.e,
+evaluating the performance on NPU (with Testbed Two)
+with GPU-trained models (with Testbed One). Table 4
+presents the performance of AGZO and various baselines on
+OPENPANGU-EMBEDDED-1B across on NPU. Across both
+GPU and NPU, AGZO consistently achieves the best results
+among zeroth-order methods and non-training baselines on
+most downstream tasks. On the NPU, AGZO attains an
+average score of 0.709, outperforming other ZO baselines
+on tasks such as SST2, COPA, BoolQ, RTE, and WiC. The
+slightly lower performance on the NPU compared to the
+GPU may be attributed to subtle differences in numerical
+precision, memory layout, or low-level kernel implementa-
+tions, which can affect the propagation of small perturba-
+tions used in zeroth-order optimization.
+Table 4. Experiments on Pangu-1B(NPU). The best results are
+shown in bold except for FO.
+Task
+FO
+AGZO
+MeZO
+LOZO
+Zero
+ICL
+SST2
+0.821
+0.765
+0.766
+0.718
+0.571
+0.710
+COPA
+0.800
+0.770
+0.740
+0.720
+0.760
+0.740
+CB
+0.696
+0.696
+0.732
+0.643
+0.482
+0.446
+BoolQ
+0.752
+0.728
+0.697
+0.694
+0.696
+0.731
+RTE
+0.780
+0.729
+0.729
+0.682
+0.578
+0.682
+WiC
+0.657
+0.567
+0.552
+0.542
+0.469
+0.495
+Avg.
+0.738
+0.709
+0.703
+0.667
+0.593
+0.636
+8
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+6.4. Peak GPU Memory Footprint
+As discussed in Section 4.2, AGZO only stores the
+activation-informed basis for each linear layer, without
+maintaining additional activation state beyond standard ZO
+state. Since this basis is tiny compared to the weight matrix,
+AGZO incurs nearly the same peak GPU memory as MEZO.
+We empirically validate this memory analysis by measuring
+the peak GPU memory footprint when fine-tuning Qwen3-
+0.6B on DROP task with Testbed one. We sweep the two
+primary drivers of training-time memory: sequence length
+and batch size. In Figure 3(a), we fix the batch size to 4 and
+increase the sequence length. FO exhibits rapidly growing
+memory usage and becomes out-of-memory (OOM) at long
+contexts, whereas ZO methods remain substantially lower
+and continue to run. In Figure 3(b), we fix the sequence
+length to 256 and increase the batch size. FO again hits
+OOM at moderate batch sizes, while ZO methods remain
+feasible for significantly larger batches.
+Importantly, AGZO matches the memory profile of other
+forward-only ZO baselines, indicating that the activation-
+guided subspace construction introduces negligible addi-
+tional memory overhead.
+7. Conclusions
+In this paper, we propose AGZO, a zeroth-order fine-tuning
+method that leverages per-iteration activation structure to
+construct low-rank, activation-guided perturbations for lin-
+ear layers. By extracting compact activation subspaces
+on the fly via lightweight power iteration, AGZO concen-
+trates ZO updates on directions that are intrinsically coupled
+to backpropagation signals, all without storing activations
+across iterations. Theoretically, we prove that under acti-
+vation spectral concentration, the AGZO update direction
+achieves a strictly larger expected cosine similarity to the
+true gradient than prior isotropic ZO baselines. Experiments
+on Qwen3 and Pangu models support this analysis, show-
+ing that AGZO generally improves over the considered ZO
+baselines in downstream performance and relative direc-
+tional fidelity, while maintaining a peak memory footprint
+comparable to standard forward-only ZO methods.
+Impact Statement
+This paper presents work whose goal is to advance the field
+of Machine Learning. There are many potential societal
+consequences of our work, none which we feel must be
+specifically highlighted here.
+Acknowledgements
+This work is supported in part by funding from CUHK
+(4937007, 4937008, 5501329, 5501517, 8601129) and the
+Key Project for Technological Innovation and Industrializa-
+tion in the Software Industry of Fujian Province (Project
+“Research, Development, and Industrialization of Key Tech-
+nologies for AI Agent-Driven Production Management in
+the Electronic Manufacturing Industry”).
+References
+Aghajanyan, A., Gupta, S., and Zettlemoyer, L. Intrin-
+sic dimensionality explains the effectiveness of language
+model fine-tuning. In Proceedings of the 59th annual
+meeting of the association for computational linguistics
+and the 11th international joint conference on natural
+language processing (volume 1: long papers), pp. 7319–
+7328, 2021.
+Bentbib, A. and Kanber, A. Block power method for svd de-
+composition. Analele Stiintifice ale Universitatii Ovidius
+Constanta, Seria Matematica, 23(2):45–58, 2015.
+Chen, A., Zhang, Y., Jia, J., Diffenderfer, J., Liu, J.,
+Parasyris, K., Zhang, Y., Zhang, Z., Kailkhura, B.,
+and Liu, S.
+Deepzero: Scaling up zeroth-order op-
+timization for deep model training.
+arXiv preprint
+arXiv:2310.02025, 2023.
+Chen, H., Wang, Y., Han, K., Li, D., Li, L., Bi, Z., Li, J.,
+Wang, H., Mi, F., Zhu, M., et al. Pangu embedded: An
+efficient dual-system llm reasoner with metacognition.
+arXiv preprint arXiv:2505.22375, 2025a.
+Chen, T., Xu, B., Zhang, C., and Guestrin, C. Training
+deep nets with sublinear memory cost. arXiv preprint
+arXiv:1604.06174, 2016.
+Chen, Y., Zhang, Y., Cao, L., Yuan, K., and Wen, Z.
+Enhancing zeroth-order fine-tuning for language mod-
+els with low-rank structures.
+In The Thirteenth In-
+ternational Conference on Learning Representations,
+2025b. URL https://openreview.net/forum?
+id=9BiVepgmWW.
+Clark, C., Lee, K., Chang, M.-W., Kwiatkowski, T., Collins,
+M., and Toutanova, K. Boolq: Exploring the surprising
+difficulty of natural yes/no questions. In Proceedings
+of the 2019 Conference of the North American Chapter
+of the Association for Computational Linguistics: Hu-
+man Language Technologies, Volume 1 (Long and Short
+Papers), pp. 2924–2936, 2019.
+De Marneffe, M.-C., Simons, M., and Tonhauser, J. The
+commitmentbank: Investigating projection in naturally
+occurring discourse. In proceedings of Sinn und Bedeu-
+tung, volume 23, pp. 107–124, 2019.
+9
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+Dua, D., Wang, Y., Dasigi, P., Stanovsky, G., Singh, S.,
+and Gardner, M. Drop: A reading comprehension bench-
+mark requiring discrete reasoning over paragraphs. In
+Proceedings of NAACL-HLT, pp. 2368–2378, 2019.
+Duchi, J. C., Jordan, M. I., Wainwright, M. J., and Wibisono,
+A. Optimal rates for zero-order convex optimization: The
+power of two function evaluations. IEEE Transactions
+on Information Theory, 61(5):2788–2806, 2015.
+Gautam, T., Park, Y., Zhou, H., Raman, P., and Ha, W.
+Variance-reduced zeroth-order methods for fine-tuning
+language models. In Proceedings of the 41st International
+Conference on Machine Learning, pp. 15180–15208,
+2024.
+Gautschi, W. Some elementary inequalities relating to the
+gamma and incomplete gamma function. J. Math. Phys,
+38(1):77–81, 1959.
+Ghadimi, S. and Lan, G. Stochastic first-and zeroth-order
+methods for nonconvex stochastic programming. SIAM
+journal on optimization, 23(4):2341–2368, 2013.
+Golub, G. H. and Van Loan, C. F. Matrix computations.
+JHU press, 2013.
+Gur-Ari, G., Roberts, D. A., and Dyer, E.
+Gradient
+descent happens in a tiny subspace.
+arXiv preprint
+arXiv:1812.04754, 2018.
+Hao, Y., Cao, Y., and Mou, L. Flora: Low-rank adapters
+are secretly gradient compressors. In International Con-
+ference on Machine Learning, pp. 17554–17571. PMLR,
+2024.
+Hu, E. J., Shen, Y., Wallis, P., Allen-Zhu, Z., Li, Y., Wang,
+S., Wang, L., Chen, W., et al. Lora: Low-rank adaptation
+of large language models. ICLR, 1(2):3, 2022.
+Kaplan, J., McCandlish, S., Henighan, T., Brown, T. B.,
+Chess, B., Child, R., Gray, S., Radford, A., Wu, J., and
+Amodei, D. Scaling laws for neural language models.
+arXiv preprint arXiv:2001.08361, 2020.
+Khashabi, D., Chaturvedi, S., Roth, M., Upadhyay, S., and
+Roth, D. Looking beyond the surface: A challenge set for
+reading comprehension over multiple sentences. In Pro-
+ceedings of the 2018 Conference of the North American
+Chapter of the Association for Computational Linguistics:
+Human Language Technologies, Volume 1 (Long Papers),
+pp. 252–262, 2018.
+Li, C., Farkhoor, H., Liu, R., and Yosinski, J. Measur-
+ing the intrinsic dimension of objective landscapes. In
+International Conference on Learning Representations,
+2018.
+Malladi, S., Gao, T., Nichani, E., Damian, A., Lee, J. D.,
+Chen, D., and Arora, S. Fine-tuning language models
+with just forward passes. Advances in Neural Information
+Processing Systems, 36:53038–53075, 2023.
+Miyato, T., Kataoka, T., Koyama, M., and Yoshida, Y. Spec-
+tral normalization for generative adversarial networks. In
+International Conference on Learning Representations,
+2018.
+Nesterov, Y. and Spokoiny, V. Random gradient-free mini-
+mization of convex functions. Foundations of Computa-
+tional Mathematics, 17(2):527–566, 2017.
+Ouyang, L., Wu, J., Jiang, X., Almeida, D., Wainwright, C.,
+Mishkin, P., Zhang, C., Agarwal, S., Slama, K., Ray, A.,
+et al. Training language models to follow instructions
+with human feedback. Advances in neural information
+processing systems, 35:27730–27744, 2022.
+Papyan, V. Traces of class/cross-class structure pervade deep
+learning spectra. Journal of Machine Learning Research,
+21(252):1–64, 2020.
+Pilehvar, M. T. and Camacho-Collados, J. Wic: the word-in-
+context dataset for evaluating context-sensitive meaning
+representations. In Proceedings of the 2019 conference
+of the North American chapter of the association for
+computational linguistics: Human language technologies,
+volume 1 (Long and short papers), pp. 1267–1273, 2019.
+Radford, A., Wu, J., Child, R., Luan, D., Amodei, D.,
+Sutskever, I., et al. Language models are unsupervised
+multitask learners. OpenAI blog, 1(8):9, 2019.
+Rajbhandari, S., Rasley, J., Ruwase, O., and He, Y. Zero:
+Memory optimizations toward training trillion parameter
+models. In SC20: International Conference for High Per-
+formance Computing, Networking, Storage and Analysis,
+pp. 1–16. IEEE, 2020.
+Rajpurkar, P., Zhang, J., Lopyrev, K., and Liang, P. Squad:
+100,000+ questions for machine comprehension of text.
+arXiv preprint arXiv:1606.05250, 2016.
+Rang, M., Bi, Z., Zhou, H., Chen, H., Xiao, A., Guo, T.,
+Han, K., Chen, X., and Wang, Y. Revealing the power of
+post-training for small language models via knowledge
+distillation. arXiv preprint arXiv:2509.26497, 2025.
+Roemmele, M., Bejan, C. A., and Gordon, A. S. Choice
+of plausible alternatives: An evaluation of commonsense
+causal reasoning. In AAAI spring symposium: logical
+formalizations of commonsense reasoning, pp. 90–95,
+2011.
+Socher, R., Perelygin, A., Wu, J., Chuang, J., Manning,
+C. D., Ng, A., and Potts, C. Recursive deep models
+10
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+for semantic compositionality over a sentiment treebank.
+In Proceedings of the 2013 Conference on Empirical
+Methods in Natural Language Processing, pp. 1631–
+1642, Seattle, Washington, USA, October 2013. Asso-
+ciation for Computational Linguistics. URL https:
+//www.aclweb.org/anthology/D13-1170.
+Sun, T., Shao, Y., Qian, H., Huang, X., and Qiu, X. Black-
+box tuning for language-model-as-a-service. In Inter-
+national Conference on Machine Learning, pp. 20841–
+20855. PMLR, 2022.
+Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones,
+L., Gomez, A. N., Kaiser, Ł., and Polosukhin, I. At-
+tention is all you need. Advances in neural information
+processing systems, 30, 2017.
+Wang, A., Singh, A., Michael, J., Hill, F., Levy, O., and
+Bowman, S. Glue: A multi-task benchmark and analysis
+platform for natural language understanding. In Pro-
+ceedings of the 2018 EMNLP workshop BlackboxNLP:
+Analyzing and interpreting neural networks for NLP, pp.
+353–355, 2018.
+Wang, A., Pruksachatkun, Y., Nangia, N., Singh, A.,
+Michael, J., Hill, F., Levy, O., and Bowman, S. Super-
+glue: A stickier benchmark for general-purpose language
+understanding systems. Advances in neural information
+processing systems, 32, 2019.
+Wendel, J. G. Note on the gamma function. The American
+Mathematical Monthly, 55(9):563, 1948.
+Yang, A., Li, A., Yang, B., Zhang, B., Hui, B., Zheng, B.,
+Yu, B., Gao, C., Huang, C., Lv, C., et al. Qwen3 technical
+report. arXiv preprint arXiv:2505.09388, 2025.
+Zhang, Y., Li, P., Hong, J., Li, J., Zhang, Y., Zheng, W.,
+Chen, P.-Y., Lee, J. D., Yin, W., Hong, M., et al. Revis-
+iting zeroth-order optimization for memory-efficient llm
+fine-tuning: A benchmark. In International Conference
+on Machine Learning, pp. 59173–59190. PMLR, 2024.
+11
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+Appendix
+A. Proofs
+A.1. Subspace/Gaussian Smoothing Identities
+This section places AGZO and MEZO under one oracle view: each estimator computes (up to O(µ2)) the gradient of a
+smoothed objective. For AGZO, the smoothing kernel is restricted to a row-subspace; for MEZO it is isotropic.
+A.1.1. SMOOTHING OPERATORS
+Fix a step radius µ > 0. For a given layer l, let Al ∈Rdin×r have orthonormal columns (A⊤
+l Al = Ir), and let Rl ∈Rdout×r
+have i.i.d. N(0, 1) entries. Define the rank-r matrix direction ∆l = RlA⊤
+l and the block direction ∆= {∆l}L
+l=1.
+Per-batch and population smoothings.
+For a fixed batch B, define the subspace smoothing of f(·, B):
+fµ,A(W, B) := ER
+h
+f
+ W + µ∆, B
+i
+,
+∆l = RlA⊤
+l , R := {Rl}L
+l=1.
+(24)
+Averaging over batches yields the population version
+Fµ,A(W) := ER
+h
+F(W + µ∆)
+i
+= EB,R
+h
+f
+ W + µ∆, B
+i
+.
+(25)
+For MEZO, let Ul ∈Rdout×din have i.i.d. N(0, 1) entries and set ∆l = Ul (full-dimensional). Define
+fµ,iso(W, B) := EU
+h
+f
+ W + µ∆, B
+i
+,
+Fµ,iso(W) := EB,U
+h
+f
+ W + µ∆, B
+i
+.
+(26)
+A.1.2. SUBSPACE-SMOOTHING GRADIENT IDENTITY FOR AGZO
+Lemma A.1 (Gaussian moment identity). Let R ∈Rdout×r have i.i.d. N(0, 1) entries and let M ∈Rdout×r be deterministic.
+Then
+E
+
+⟨M, R⟩R
+
+= M,
+where ⟨M, R⟩:= tr(M ⊤R).
+Similarly, if U ∈Rdout×din is i.i.d. standard Gaussian and G ∈Rdout×din, then E [⟨G, U⟩U] = G.
+Proof. We proceed entrywise. For a ∈{1, . . . , dout} and b ∈{1, . . . , r},
+
+E
+
+⟨M, R⟩R
+
+ab = E
+h dout
+X
+i=1
+r
+X
+j=1
+MijRij
+
+Rab
+i
+=
+dout
+X
+i=1
+r
+X
+j=1
+Mij E
+
+RijRab
+
+.
+Because R has i.i.d. N(0, 1) entries: (i) E[Rij] = 0 and E[R2
+ij] = Var(Rij) = 1; (ii) if (i, j)̸ = (a, b) then Rij and Rab
+are independent, hence E[RijRab] = E[Rij] E[Rab] = 0. Combining, E[RijRab] = 1 when (i, j) = (a, b) and 0 otherwise,
+we have:
+E[RijRab] = δia δjb = 1{i = a, j = b}.
+Using the claim, the double sum collapses to the single surviving term Mab:
+
+E
+
+⟨M, R⟩R
+
+ab = Mab.
+Since this holds for every (a, b), we have E [⟨M, R⟩R] = M.
+The isotropic version is identical: for U ∈Rdout×din i.i.d. N(0, 1) and deterministic G,
+
+E [⟨G, U⟩U]
+
+ab =
+dout
+X
+i=1
+din
+X
+j=1
+Gij E[UijUab] = Gab,
+12
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+so E [⟨G, U⟩U] = G.
+Vectorized view. Let z = vec(R) ∼N(0, Idoutr) and x = vec(M). Then E[(x⊤z)z] = E[zz⊤]x = Ix = x, which is the
+same identity reshaped to matrices.
+Lemma A.2 (Stein identity for matrix Gaussians). Let R ∈Rdout×r have i.i.d. N(0, 1) entries with joint density p(R) =
+Qdout
+a=1
+Qr
+b=1 ϕ(Rab), where ϕ(z) = (2π)−1/2e−z2/2. Let h : Rdoutr →R be C1 with E |h(R)| < ∞and E ∥∇Rh(R)∥F <
+∞. Assume moreover the following sub-Gaussian growth condition:
+(A) For each coordinate (a, b), writing U := {Rij : (i, j)̸ = (a, b)} and g(z; U) := h(R(−ab), z), there exist α ∈(0, 1
+2)
+and a nonnegative random variable C(U) with EC(U) < ∞such that, for all z ∈R,
+g(z; U)
+ +
+∂g(z; U)/∂z
+ ≤C(U) eαz2.
+Then
+E
+
+h(R) R
+
+= E
+
+∇Rh(R)
+
+,
+(27)
+where the expectation is taken entrywise and ∇Rh is the matrix of partial derivatives of h with respect to the entries of R.
+Proof. Fix (a, b) and let Z := Rab ∼N(0, 1), independent of U := {Rij : (i, j)̸ = (a, b)}. Define g(z; U) :=
+h(R(−ab), z) with R(−ab)
+l
+the matrix of fixed other entries, we have h(R) = g(Z; U).
+Conditioning on U and using independence of Z and U,
+E
+
+h(R) Rab
+
+= EU
+h
+EZ
+
+g(Z; U) Z
+i
+= EU
+Z
+R
+g(z; U) z ϕ(z) dz
+
+.
+For fixed U and M > 0,
+Z M
+−M
+g(z; U) z ϕ(z) dz = −
+Z M
+−M
+g(z; U) ϕ′(z) dz = −
+
+g(z; U)ϕ(z)
+M
+−M +
+Z M
+−M
+g′(z; U) ϕ(z) dz,
+since ϕ′(z) = −zϕ(z). By (A), |g(z; U)ϕ(z)| ≤C(U)(2π)−1/2e−( 1
+2 −α)z2 →0 as |z| →∞, so the boundary term
+vanishes as M →∞. Dominated convergence (dominated by C(U)e−( 1
+2 −α)z2) yields
+Z
+R
+g(z; U) z ϕ(z) dz =
+Z
+R
+g′(z; U) ϕ(z) dz = EZ
+
+g′(Z; U)
+
+.
+By definition of g, g′(z; U) = ∂h(R)/∂Rab evaluated at the matrix with entry (a, b) equal to z and others fixed. Thus
+E
+
+h(R) Rab
+
+= E
+ ∂h
+∂Rab
+(R)
+
+.
+Stacking over all (a, b) gives (27).
+Theorem A.3 (Restate of Proposition5.1 and 5.2). Fix W and a batch B. Let Al ∈Rdin×r have orthonormal columns, and
+let Rl ∈Rdout×r have i.i.d. N(0, 1) entries, independently across l. Define ∆l := RlA⊤
+l , ∆:= {∆l}L
+l=1,
+fµ,A(W, B) := ER f(W + µ∆, B),
+ϕ(W, ∆; B) := f(W + µ∆, B) −f(W, B)
+µ
+.
+Assume L-smoothness of f(·, B). Then for each layer l:
+(a)
+∇Wlfµ,A(W, B) AlA⊤
+l
+= 1
+µ ER
+
+f(W + µ∆, B) RlA⊤
+l
+
+.
+(28)
+13
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+(b) Using ER = 0,
+∇Wlfµ,A(W, B) AlA⊤
+l
+= ER
+h
+ϕ(W, ∆; B, B) RlA⊤
+l
+i
+.
+(29)
+(c) There exist absolute constants cl < ∞(depending only on Gaussian moments and layer shapes) such that
+∇Wlfµ,A(W, B) AlA⊤
+l −
+ ∇Wlf(W, B)
+
+AlA⊤
+l
+
+F ≤cl L µ,
+(30)
+Averaging over B gives the population versions with f →F on both sides.
+Proof. (a) Let h(R) := f(W + µ∆, B) with ∆l = RlA⊤
+l . Varying Rl only, the differential is
+dh =
+
+∇Wlf(W + µ∆, B), µ dRlA⊤
+l
+
+= µ
+
+∇Wlf(W + µ∆, B)Al, dRl
+
+,
+hence
+∇Rlh(R) = µ ∇Wlf(W + µ∆, B) Al.
+Note that the L-Lipschitz gradient assumption implies at most quadratic growth of f, which satisfies Condition (A) required
+by Lemma A.2. Hence we have,
+ERl[h(R) Rl] = ERl[∇Rlh(R)] = µ ERl
+
+∇Wlf(W + µ∆, B) Al
+
+.
+Right-multiplying by A⊤
+l and dividing by µ,
+ER
+
+∇Wlf(W + µ∆, B) AlA⊤
+l
+
+= 1
+µ ER
+
+f(W + µ∆, B) RlA⊤
+l
+
+.
+By (24), we have:
+∇Wlfµ,A(W, B) = ER
+
+∇Wlf(W + µ∆, B)
+
+.
+Hence,
+∇Wlfµ,A(W, B)AlAT
+l = 1
+µ ER
+
+f(W + µ∆, B) RlA⊤
+l
+
+.
+which is exactly (28).
+(b) By ER = 0,
+1
+µ ER[f(W + µ∆, B) RlA⊤
+l ] = ER
+hf(W + µ∆, B) −f(W, B)
+µ
+RlA⊤
+l
+i
+,
+which yields (29).
+(c) By the L-smooth descent lemma, for h = ±µ∆,
+f(W+h, B) = f(W, B) + ⟨∇f(W, B), h⟩+ Rh,
+|Rh| ≤L
+2 ∥h∥2
+F .
+Hence
+ϕ(W, ∆; B, B) = ⟨∇f(W, B), ∆⟩+ rµ,
+|rµ| ≤L
+2 µ ∥∆∥2
+F .
+Plugging into (29),
+∇Wlfµ,A(W, B) AlA⊤
+l = ER
+
+⟨∇f(W, B), ∆⟩RlA⊤
+l
+
+|
+{z
+}
+(∗)
++ ER
+
+rµ RlA⊤
+l
+
+.
+Evaluate (∗). Decompose layerwise:
+⟨∇f(W, B), ∆⟩=
+L
+X
+i=1
+
+∇Wif(W, B), RiA⊤
+i
+
+=
+L
+X
+i=1
+
+∇Wif(W, B)Ai, Ri
+
+.
+14
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+Therefore
+(∗) =
+L
+X
+i=1
+ER
+
+⟨∇Wif(W, B)Ai, Ri⟩Rl
+
+A⊤
+l .
+For i̸ = l, independence and E[Rl] = 0 give zero. For i = l, apply Lemma A.1 with M = ∇Wlf(W, B)Al and R = Rl to
+obtain E[⟨M, Rl⟩Rl] = M, hence (∗) = ∇Wlf(W, B)AlA⊤
+l .
+Bound the remainder. Using ∥E[XY ]∥F ≤E[|X| ∥Y ∥F ] and Gaussian moment finiteness,
+ER
+
+rµ RlA⊤
+l
+
+F ≤L
+2 µ E
+
+∥∆∥2
+F ∥Rl∥F
+
+≤cL L µ.
+for some absolute constants cl. This yields (30). Averaging over B proves the population statements.
+A.1.3. ISOTROPIC GAUSSIAN SMOOTHING IDENTITY FOR MEZO
+Theorem A.4. ] Fix W and a batch B. For each layer l, let Ul ∈Rdout×din have i.i.d. N(0, 1) entries, independently
+across l, and define the full-direction block ∆l := Ul and ∆:= {∆l}L
+l=1. Define
+fµ,iso(W, B) := EU f(W + µ∆, B),
+ϕ(W, ∆; B, B) := f(W + µ∆, B) −f(W, B)
+µ
+.
+Assume L-smoothness of f(·, B). Then for each layer l:
+(a)
+∇Wlfµ,iso(W, B) = 1
+µ EU
+
+f(W + µ∆, B) Ul
+
+.
+(31)
+(b) By EU = 0,
+∇Wlfµ,iso(W, B) = EU
+h
+ϕ(W, ∆; B, B) Ul
+i
+.
+(32)
+(c) There exist absolute constants cl < ∞(depending only on Gaussian moments and layer shapes) such that
+∇Wlfµ,iso(W, B) −∇Wlf(W, B)
+
+F ≤cL L µ
+(33)
+Averaging over B yields the population versions with f →F on both sides.
+Proof. (a) By definition, we have:
+∇Wlfµ,iso(W, B) = EU
+
+∇Wlf(W + µ∆, B)
+
+.
+Let h(U) := f(W + µ∆, B) with ∆l = Ul. Varying Ul only,
+dh =
+
+∇Wlf(W + µ∆, B), µ dUl
+
+= µ
+
+∇Wlf(W + µ∆, B), dUl
+
+,
+so ∇Ulh(U) = µ ∇Wlf(W + µ∆, B).
+Applying Lemma A.2 to Ul gives
+EUl
+
+h(U) Ul
+
+= EUl
+
+∇Ulh(U)
+
+= µ EUl
+
+∇Wlf(W + µ∆, B)
+
+.
+Taking expectation over all blocks U and dividing by µ yields
+1
+µ EU
+
+f(W + µ∆, B) Ul
+
+= EU
+
+∇Wlf(W + µ∆, B)
+
+= ∇Wlfµ,iso(W, B),
+which is (31).
+15
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+(b) EU = 0 implies
+1
+µ EU
+
+f(W + µ∆, B) Ul
+
+= EU
+hf(W + µ∆, B) −f(W, B)
+µ
+Ul
+i
+,
+giving (32).
+(c) By the second-order Taylor bounds , for h = ±µ∆,
+f(W+h, B) = f(W, B) + ⟨∇f(W, B), h⟩+ Rh,
+|Rh| ≤L
+2 ∥h∥2
+F .
+Hence
+ϕ(W, ∆; B, B) = ⟨∇f(W, B), ∆⟩+ rµ,
+|rµ| ≤L
+2 µ ∥∆∥2
+F .
+Insert into (32):
+∇Wlfµ,iso(W, B) = EU
+
+⟨∇f(W, B), ∆⟩Ul
+
+|
+{z
+}
+(∗)
++ EU
+
+rµ Ul
+
+.
+For (∗), decompose layerwise:
+⟨∇f(W, B), ∆⟩=
+L
+X
+i=1
+⟨∇Wif(W, B), Ui⟩.
+Taking expectation, independence across blocks makes cross-terms vanish; for i = l, apply Lemma A.1 with G =
+∇Wlf(W, B) and U = Ul to get E[⟨G, Ul⟩Ul] = G. Thus (∗) = ∇Wlf(W, B). Finally,
+EU[rµ Ul]
+
+F ≤E|rµ| ∥Ul∥F ≤cl L µ.
+by finiteness of Gaussian moments, which proves (33). Averaging over B gives the population statements.
+A.1.4. CONSEQUENCES AND SPECIALIZATIONS
+AGZO.
+Let S(r)
+l
+= span(U (r)
+l
+) be the leading activation subspace and suppose Al is an orthonormal basis that (approxi-
+mately) spans S(r)
+l
+. By Lemma A.3,
+∇WlFµ,A(W) AlA⊤
+l
+=
+ ∇WlF(W)
+
+AlA⊤
+l
++ O(L µ).
+(34)
+In the ideal alignment case S(r)
+l
+= col(Hl), using row(∇WlF) ⊆col(Hl) we have ∇WlF(W) = ∇WlF(W) ΠS(r)
+l
+, so the
+only bias comes from smoothing.
+MEZO.
+By Lemma A.4,
+∇WlFµ,iso(W) = ∇WlF(W) + O(L µ)
+(35)
+Hence MEZO estimates the full (isotropically smoothed) gradient, and is unbiased for ∇F(W) as µ →0.
+A.2. Expected Cosine Similarity
+A.2.1. EXPECTED COSINE SIMILARITY FOR AGZO
+For simplification, we denote the true gradient as G ∈Rdout×din and the agzo approximated gradient as bG. Let A ∈Rdin×r
+have orthonormal columns (A⊤A = Ir) and let R ∈Rdout×r have i.i.d. N(0, 1) entries. In AGZO we perturb with
+∆= RA⊤.
+The AGZO estimator for layer ℓcan be written as
+b∇AGZO
+Wℓ
+(W; B) = ϕ(W, ∆(W, R); B) RℓA⊤
+ℓ,
+(36)
+where
+ϕ(W, ∆; B) = f(W + µ∆, B) −f(W, B)
+µ
+.
+(37)
+16
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+We assume the smoothing parameter tends to zero µ →0, where the central difference in (37) equals the directional
+derivative:
+ϕ = ⟨G, ∆⟩= ⟨G, RA⊤⟩.
+The estimate is
+bG0 = ϕ RA⊤.
+We use Frobenius inner product ⟨X, Y ⟩:= tr(X⊤Y ) and Frobenius norm ∥X∥F :=
+p
+⟨X, X⟩. Our target is the expectation
+(over R only)
+ER
+h
+cos
+  bG0, G
+i
+,
+cos( bG0, G) :=
+⟨bG0, G⟩
+∥bG0∥F ∥G∥F
+.
+Theorem A.5 (Copy of Theorem 5.4). Let bGAGZO
+0
+be the noiseless AGZO estimator constructed from ∆= RA⊤with
+R ∼N(0, Idout×r). Then
+ER
+
+cos
+  bGAGZO
+0
+, G
+
+= βdoutr
+∥GA∥F
+∥G∥F
+,
+(38)
+where
+βD := E
+
+|U1|
+
+,
+U = (U1, . . . , UD) ∼Unif(SD−1),
+(39)
+depends only on the product dimension doutr. Equivalently,
+βD =
+Γ
+  D
+2
+
+√π Γ
+  D+1
+2
+,
+(40)
+and for any D ≥2, βD satisfies the tight bounds:
+r
+2
+πD ≤βD ≤
+s
+2
+π(D −1).
+(41)
+Proof. Step 1 (numerator). Using ⟨X, Y ⟩= tr(X⊤Y ) and cyclicity of trace,
+⟨bG0, G⟩= tr
+ (ϕRA⊤)⊤G
+
+= ϕ tr
+ AR⊤G
+
+= ϕ tr
+ R⊤GA
+
+= ϕ ⟨R, GA⟩.
+By definition of ϕ,
+ϕ = ⟨G, RA⊤⟩= tr
+ G⊤RA⊤
+= tr
+ A⊤G⊤R
+
+= ⟨R, GA⟩.
+Hence
+⟨bG0, G⟩= ⟨R, GA⟩2.
+Step 2 (denominator). We have ∥bG0∥F = |ϕ| ∥RA⊤∥F . Since A⊤A = Ir,
+∥RA⊤∥2
+F = tr
+ (RA⊤)⊤(RA⊤)
+
+= tr
+ AR⊤RA⊤
+= tr
+ R⊤RA⊤A
+
+= tr(R⊤R) = ∥R∥2
+F .
+Therefore ∥RA⊤∥F = ∥R∥F and
+∥bG0∥F = |ϕ| ∥R∥F = |⟨R, GA⟩| ∥R∥F .
+Step 3 (cosine for a fixed R). Combining the two steps,
+cos
+  bG0, G
+
+=
+⟨bG0, G⟩
+∥bG0∥F ∥G∥F
+=
+⟨R, GA⟩2
+|⟨R, GA⟩| ∥R∥F ∥G∥F
+=
+|⟨R, GA⟩|
+∥R∥F ∥G∥F
+.
+Step 4 (vectorization and rotational reduction). Let r := vec(R) ∈Rd with d = doutr and note r ∼N(0, Id); also set
+k := vec(GA), so ⟨R, GA⟩= r⊤k and ∥R∥F = ∥r∥2. Thus
+cos
+  bG0, G
+
+=
+|r⊤k|
+∥r∥2 ∥G∥F
+= ∥k∥2
+∥G∥F
+· |r⊤ˆk|
+∥r∥2
+,
+ˆk :=
+k
+∥k∥2
+.
+17
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+By rotational invariance of r ∼N(0, Id), the distribution of
+r
+∥r∥2 is uniform on the unit sphere Sd−1. Hence
+ER
+"
+|r⊤ˆk|
+∥r∥2
+#
+= E
+
+|U1|
+
+=: βdoutr,
+where U = (U1, . . . , Umr) is uniform on Sdoutr−1. Therefore
+ER
+h
+cos
+  bG0, G
+i
+= ∥k∥2
+∥G∥F
+βdoutr = βdoutr
+∥GA∥F
+∥G∥F
+.
+Step 5 (closed form for βdoutr). The marginal density of U1 is
+fdoutr(t) = cdoutr (1 −t2)
+doutr−3
+2
+,
+t ∈[−1, 1],
+cdoutr =
+Γ( doutr
+2
+)
+√π Γ( doutr−1
+2
+).
+Then
+βdoutr = E|U1| = 2
+Z 1
+0
+t fdoutr(t) dt = 2cdoutr
+Z 1
+0
+t (1 −t2)
+doutr−3
+2
+dt.
+With the substitution u = t2 (so du = 2t dt), we get
+βdoutr = cdoutr
+Z 1
+0
+(1 −u)
+doutr−3
+2
+du = cdoutr ·
+2
+doutr −1 =
+Γ( doutr
+2
+)
+√π Γ( doutr+1
+2
+).
+For the bound of β, please see lemma A.7.
+Remark A.6 (Equivalent projector form). Since A⊤A = Ir,
+∥GA∥2
+F = tr
+ A⊤G⊤GA
+
+= tr
+ G⊤G AA⊤
+= ∥G AA⊤∥2
+F .
+Thus the main factor can also be written as ∥GAA⊤∥F /∥G∥F , i.e. the fraction of gradient energy captured by the r-
+dimensional subspace spanned by the columns of A.
+Lemma A.7. For every integer D ≥2, the sequence {βD} is strictly decreasing in D and satisfies
+r
+2
+πD ≤βD ≤
+s
+2
+π(D −1).
+(42)
+Proof. By Gautschi’s inequality (Gautschi, 1959) with s = 1
+2 applied at u −1
+2 (so u > 1
+2):
+q
+u −1
+2
+< Γ(u + 1
+2)
+Γ(u)
+.
+Wendel’s inequality (Wendel, 1948) states that for u > 0 and s ∈(0, 1),
+Γ(u + s)
+us Γ(u)
+≤1.
+Set s = 1
+2 and multiply by u1/2:
+Γ(u + 1
+2)
+Γ(u)
+≤√u
+(u > 0).
+Combining:
+r
+u −1
+2 < Γ(u + 1
+2)
+Γ(u)
+< √u.
+Substituting u = D
+2 and multiplied by √π, we get:
+r
+π(D −1)
+2
+< 1
+β D
+<
+r
+πD
+2
+By reversing we complete the proof.
+18
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+A.3. AGZO defeat MEZO in cosine similarity
+We compare the noiseless expectations from theorem 5.4 and corollary 5.5:
+ER
+h
+cos
+  bGAGZO
+0
+, G
+i
+= βdoutr
+∥GPA∥F
+∥G∥F
+,
+ER
+h
+cos
+  bGMEZO
+0
+, G
+i
+= βdoutdin,
+where A ∈Rdin×r is orthonormal (AGZO’s subspace), PA = AA⊤, and
+βD =
+Γ( D
+2 )
+√π Γ( D+1
+2 )
+(D ∈N).
+Define the energy–capture factor
+α(A; G) := ∥GPA∥F
+∥G∥F
+∈[0, 1].
+Then
+ER
+h
+cos( bGAGZO
+0
+, G)
+i
+> ER
+h
+cos( bGMEZO
+0
+, G)
+i
+⇐⇒
+α(A; G) > βdoutdin
+βdoutr
+.
+(43)
+The threshold is the exact constant
+βdoutdin
+βdoutr
+= Γ( doutdin
+2
+)
+Γ( doutr
+2
+) · Γ( doutr+1
+2
+)
+Γ( doutdin+1
+2
+).
+By lemma A.7, we have
+βdoutdin
+βdoutr
+<
+q
+doutr
+2
+q
+doutdin
+2
+−1
+2
+=
+√doutr
+√doutdin −1.
+Hence AGZO beats MEZO if,
+α(A; G) >
+√doutr
+√doutdin −1
+or (by taking square)
+Pr
+i=1 Bii σ2
+i
+Ps
+i=1 Bii σ2
+i
+>
+r
+din −1/dout
+(44)
+We then have the following theorem to see (44) is valid if B is isotropic.
+Theorem A.8 (Copy of Theorem 5.6). Consider a layer with gradient factorization ∇WℓF(W) = QℓH⊤
+ℓand compact
+SVD Hℓ= UℓΣℓV ⊤
+ℓ
+of rank sℓ< din with singular values {σℓ,i}sℓ
+i=1. Let Aℓ= U (r)
+ℓ
+be the AGZO subspace and
+Bℓ= V ⊤
+ℓQ⊤
+ℓQℓVℓ. If the average of its first r diagonal entries is not less than the average of all diagonal entries, i.e.,
+1
+r
+r
+X
+i=1
+Bℓ,ii ≥
+1
+sℓ
+sℓ
+X
+i=1
+Bℓ,ii,
+(45)
+and that Hℓis low-rank, i.e., sℓ< din. Then
+Pr
+i=1 Bℓ,ii σ2
+ℓ,i
+Psℓ
+i=1 Bℓ,ii σ2
+ℓ,i
+>
+r
+sℓ
+≥
+r
+din −1/dout
+,
+(46)
+and hence, in the noiseless single-query setting,
+ER
+
+cos
+  bGAGZO
+0
+, Gℓ
+
+> ER
+
+cos
+  bGMEZO
+0
+, Gℓ
+
+.
+(47)
+Moreover, when the singular values {σℓ,i} are more heterogeneous (so that the leading directions carry more weighted
+energy), the gap in expected cosine similarity becomes larger.
+19
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+Proof. Here we omit the subscript ℓfor simplicity. Define
+D := 1
+r
+r
+X
+i=1
+Biiσ2
+i −1
+s
+s
+X
+i=1
+Biiσ2
+i = s −r
+rs
+r
+X
+i=1
+Biiσ2
+i −1
+s
+s
+X
+i=r+1
+Biiσ2
+i .
+Since σ1 > · · · > σs ≥0, we have for i ≤r that σ2
+i ≥σ2
+r, and for r < i ≤s that σ2
+i ≤σ2
+r+1. Hence
+D ≥s −r
+rs
+σ2
+r
+r
+X
+i=1
+Bii −1
+s σ2
+r+1
+s
+X
+i=r+1
+Bii.
+Add and subtract s−r
+rs σ2
+r+1
+Pr
+i=1 Bii to obtain
+D ≥1
+rs
+ 
+s
+r
+X
+i=1
+Bii −r
+s
+X
+i=1
+Bii
+!
+σ2
+r+1 + s −r
+rs
+ σ2
+r −σ2
+r+1
+
+r
+X
+i=1
+Bii.
+By the assumption,
+s
+r
+X
+i=1
+Bii −r
+s
+X
+i=1
+Bii = rs
+ 
+1
+r
+r
+X
+i=1
+Bii −1
+s
+s
+X
+i=1
+Bii
+!
+≥0.
+Moreover, σ2
+r −σ2
+r+1 > 0 and Bii ≥0. Therefore both terms on the right-hand side are nonnegative, which yields D ≥0,
+or equivalently,
+Pr
+i=1 Bii σ2
+i
+Ps
+i=1 Bii σ2
+i
+> r
+s ≥
+r
+din −1/dout
+.
+The second inequality is due to the fact that s < din and both s, din ∈N+ . Combining with equation (44) and (43), we can
+conclude that AGZO generally can get gradient estimation have larger cosine similarity with the true gradient than MEZO.
+B. Experimental Details
+B.1. Datasets
+We evaluate our method on a diverse set of natural language understanding and question-answering benchmarks. The
+datasets used in our experiments include:
+• SST-2 (Socher et al., 2013): A single-sentence classification task focusing on sentiment analysis of movie reviews.
+• DROP (Dua et al., 2019): A reading comprehension benchmark that requires discrete reasoning (e.g., sorting, counting,
+arithmetic) over paragraphs to answer questions. This dataset challenges the model’s ability to perform complex logical
+operations beyond simple span extraction.
+• SuperGLUE Benchmark Tasks (Wang et al., 2019): We select several challenging tasks requiring complex reasoning:
+– BoolQ (Clark et al., 2019): QA task with yes/no answers based on passages.
+– MultiRC (Khashabi et al., 2018): QA task requiring reasoning over multiple sentences.
+– RTE: Natural language inference task.
+– WiC (Pilehvar & Camacho-Collados, 2019): Word sense disambiguation task.
+– CB (De Marneffe et al., 2019): Few-shot multi-class entailment task.
+– COPA (Roemmele et al., 2011): Causal reasoning task.
+• SQuAD (Rajpurkar et al., 2016): A standard reading comprehension dataset based on Wikipedia articles.
+20
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+128
+256
+384
+512
+768
+1024
+1536
+2048
+Sequence length (tokens)
+0
+4
+8
+12
+16
+20
+24
+Peak GPU memory (GB)
+10.82
+10.84
+10.96
+12.24
+15.40
+18.62
+3.56
+3.57
+3.62
+3.99
+4.99
+5.99
+8.00
+9.69
+3.54
+3.57
+3.62
+3.98
+4.98
+5.98
+7.98
+9.67
+3.54
+3.57
+3.62
+3.98
+4.98
+5.98
+7.98
+9.67
+Fixed batch size = 4
+SGD
+AGZO
+MEZO
+LOZO
+OOM
+OOM
+(a) Fixed batch size = 4, varying sequence length.
+1
+2
+4
+8
+16
+32
+64
+Batch size
+Peak GPU memory (GB)
+10.81
+10.82
+10.84
+11.66
+16.80
+3.56
+3.56
+3.57
+3.80
+5.42
+8.67
+15.15
+3.54
+3.54
+3.57
+3.79
+5.41
+8.64
+15.11
+3.54
+3.54
+3.57
+3.79
+5.41
+8.65
+15.11
+Fixed seq len = 256
+SGD
+AGZO
+MEZO
+LOZO
+OOM
+OOM
+(b) Fixed sequence length = 256, varying batch size.
+Figure 4. Peak GPU memory usage when fine-tuning Pangu-1B on DROP.
+B.2. Implementation and Hyperparameters
+All zeroth-order optimization methods (AGZO, MeZO, and LOZO) are implemented using the same codebase to ensure
+a fair comparison. For all ZO experiments, we perform fine-tuning for a total of 20,000 steps. This fixed budget allows
+us to directly compare the convergence speed and final performance of different estimators under identical computational
+constraints. We set the smoothing parameter (perturbation scale) µ = 10−7 for all methods (AGZO, MeZO, and LOZO)
+on Qwen3 models and µ = 10−4 on the Pangu model. This value was chosen to minimize discretization error while
+maintaining numerical stability.
+For AGZO, we set the subspace rank rℓ= 1 for all linear layers, a design choice driven by both signal quality and memory
+efficiency. As shown in our spectral analysis (Figure 1), the singular values of activation matrices decay rapidly; thus, a
+rank-1 setting concentrates the finite-difference perturbation along the single most dominant direction of the activation
+landscape. This maximizes the signal-to-noise ratio of the gradient estimate by avoiding the exploration of low-energy
+directions that contribute little to the true gradient. Furthermore, this rank-1 basis minimizes the memory overhead for
+storing the subspace information (Aℓ), ensuring the peak memory footprint remains nearly identical to that of standard
+inference.
+B.3. Additional Experiments on Pangu-1B
+In this section, we provide supplementary experimental details for the openPangu-embedded-1B model (Chen et al.,
+2025a). While the main text (Section 6) reports the standard GPU fine-tuning performance, here we focus on (1) specific
+implementation details regarding low-precision (BF16) optimization, (2) cross-platform verification on Ascend NPUs, and
+(3) memory footprint analysis specific to this architecture.
+Precision and Hyperparameters (BF16).
+Unlike the Qwen experiments where models are loaded in FP32, we conduct
+Pangu experiments using BF16 precision to simulate resource-constrained edge scenarios. Since FP32 has significantly
+higher mantissa precision than BF16, zeroth-order optimization requires a larger perturbation magnitude to overcome
+numerical noise. Accordingly, we adjust the perturbation parameter to µ = 1 × 10−4 for Pangu (compared to 10−7 for FP32
+models).
+Peak Memory Footprint on Pangu-1B.
+We empirically validate the memory efficiency of AGZO on the Pangu architecture
+by measuring the peak GPU memory footprint during fine-tuning on the DROP task with Testbed One. As shown in Figure 4a,
+when fixing the batch size at 4 and scaling the sequence length, the First-Order (FO) baseline encounters Out-Of-Memory
+(OOM) errors at a sequence length of 1,536. In contrast, AGZO maintains a strictly linear scaling, consuming only 9.69
+GB even at a context length of 2,048. Similarly, with a fixed sequence length of 256 (Figure 4b), SGD triggers OOM at a
+batch size of 32, whereas AGZO remains operative up to a batch size of 64. This confirms that the memory advantages of
+AGZO observed on Qwen models (Section 6.4) generalize to different architectures, with the activation-guided subspace
+construction introducing negligible memory overhead.
+B.4. Additional Experiments on Qwen3-8B and OpenMathReasoning
+To further evaluate whether the gains of AGZO persist beyond the model scales and tasks reported in the main text, we
+conduct additional experiments on Qwen3-8B. We also include OpenMathReasoning as a reasoning-oriented benchmark to
+21
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+Table 5. Additional Qwen3-8B results.
+Method
+OpenMath
+SST-2
+COPA
+CB
+AGZO
+0.640
+0.932
+0.820
+0.928
+MeZO
+0.560
+0.916
+0.800
+0.910
+LOZO
+0.580
+0.907
+0.790
+0.910
+Table 6. Comparison with LoRA on Qwen3-0.6B.
+Method
+SST-2
+COPA
+CB
+BoolQ
+MultiRC
+AGZO
+0.877
+0.740
+0.892
+0.724
+0.756
+LoRA
+0.834
+0.740
+0.817
+0.684
+0.771
+Table 7. Throughput comparison on Qwen3-0.6B, measured in steps per
+second.
+Method
+SST-2
+COPA
+MultiRC
+SQuAD
+WiC
+AGZO
+1.328
+1.517
+0.386
+0.733
+1.373
+LOZO
+1.488
+2.054
+0.505
+0.783
+1.386
+MeZO
+1.238
+2.302
+0.497
+0.775
+1.455
+Table 8. Cosine-similarity diagnostic on GPT2-small /
+SST-2.
+Method
+Cosine similarity
+AGZO, exact SVD
+0.0124
+AGZO, power iteration K = 1
+0.0082
+AGZO, power iteration K = 3
+0.0123
+AGZO, power iteration K = 5
+0.0124
+MeZO
+0.0015
+LOZO
+0.0014
+complement the classification and QA tasks considered in the main experiments. The results are reported in Table 5.
+The results show that AGZO continues to improve over MeZO and LOZO on Qwen3-8B. The improvement on OpenMath-
+Reasoning suggests that the benefit of activation-guided perturbations is not limited to lightweight classification tasks. At
+the same time, these results should be interpreted as additional evidence at a larger model scale rather than an exhaustive
+evaluation of all large-model regimes.
+These results provide additional evidence that the gains of AGZO are not specific to Qwen3 or Pangu models. AGZO
+improves over both dense isotropic perturbations and data-independent low-rank perturbations on this additional model
+family.
+B.5. Comparison with LoRA
+We additionally compare AGZO with LoRA on Qwen3-0.6B. LoRA and ZO fine-tuning represent two different memory-
+efficient adaptation paradigms. LoRA reduces the number of trainable parameters by introducing low-rank adapter modules
+and trains these adapters with backpropagation. In contrast, ZO fine-tuning avoids backpropagation and updates the original
+model parameters using only forward evaluations. Therefore, LoRA and AGZO should be viewed as parallel and potentially
+complementary approaches, rather than methods that directly replace each other.
+Table 6 reports the comparison. This experiment is intended to provide practical context, not to claim that AGZO universally
+dominates parameter-efficient fine-tuning methods.
+AGZO is competitive with LoRA in this setting, obtaining stronger results on SST-2, CB, and BoolQ, matching LoRA on
+COPA, and underperforming LoRA on MultiRC. These results suggest that activation-guided ZO fine-tuning can provide a
+viable forward-only alternative in memory-constrained settings, while LoRA remains an important and complementary
+parameter-efficient fine-tuning approach.
+B.6. Runtime and Throughput
+AGZO introduces additional computation because it extracts activation-informed subspaces during the forward pass. This
+overhead mainly comes from power iteration and orthonormalization for the activation matrices. To quantify the practical
+cost, we report throughput in steps per second on Qwen3-0.6B in Table 7.
+The results show that AGZO’s throughput remains in the same practical regime as the other ZO baselines. Thus, AGZO
+should be understood as trading a moderate amount of additional computation for improved update quality while retaining
+the forward-only memory profile.
+22
+
+
+AGZO: Activation-Guided Zeroth-Order Optimization for LLM Fine-Tuning
+Table 9. Rank ablation on Qwen3-0.6B / SST-2.
+Rank r
+1
+4
+16
+Test accuracy
+0.877
+0.870
+0.863
+B.7. Rank Ablation
+The main experiments use rank r = 1 for all linear layers. This choice may seem conservative because higher-rank activation
+subspaces can capture more projected gradient energy. However, actual ZO optimization does not directly use the projection
+of the true gradient. Instead, it samples a stochastic perturbation direction inside the chosen subspace. Increasing the
+rank enlarges the activation subspace and may capture more gradient energy, but it also increases the effective sampling
+dimension of the single-query estimator, which can weaken the instantaneous directional quality of a sampled perturbation.
+To examine this trade-off, we conduct a rank ablation on Qwen3-0.6B fine-tuned on SST-2. The results are reported in
+Table 9.
+The results support r = 1 as an effective operating point in our single-query setting. It concentrates exploration along the
+dominant activation direction while minimizing memory and computational overhead. Adaptive layer-wise rank selection
+remains an interesting direction for future work.
+B.8. Power-Iteration Ablation and Low-Rank Baseline Diagnostic
+AGZO uses power iteration to approximate the leading activation subspace. We evaluate the effect of the number of
+power-iteration steps K and compare against exact SVD on GPT2-small / SST-2. We also include MeZO and LOZO in the
+same diagnostic to distinguish activation-guided low-rank perturbations from data-independent low-rank perturbations.
+The diagnostic shows that K = 3 closely matches the exact-SVD version, while K = 1 is less accurate. The comparison
+with LOZO also indicates that the gain is not merely due to imposing a low-rank perturbation structure. LOZO is low-rank
+but data-independent, whereas AGZO uses the activation-informed subspace. This supports the interpretation that activation
+guidance is the key source of the improved directional fidelity.
+23

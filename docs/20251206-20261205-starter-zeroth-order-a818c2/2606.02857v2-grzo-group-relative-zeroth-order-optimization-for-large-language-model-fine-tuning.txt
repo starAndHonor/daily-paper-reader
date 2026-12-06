@@ -1,0 +1,3811 @@
+GRZO: Group-Relative Zeroth-Order Optimization
+for Large Language Model Fine-Tuning
+Liyan Tan
+Yequan Zhao
+Yifan Yang
+Ruijie Zhang
+Xinling Yu
+Zheng Zhang
+University of California, Santa Barbara
+{liyan_tan, yequan_zhao, yifanyang, ruijiezhang, xyu644}@ucsb.edu
+zhengzhang@ece.ucsb.edu
+Abstract
+Zeroth-order (ZO) optimization is a memory-
+efficient alternative to backpropagation for fine-
+tuning large language models, but its deploy-
+ment is limited by the high variance of gradi-
+ent estimation. We propose GRZO, a Group-
+Relative Zeroth-Order optimizer that draws
+one pseudo-independent perturbation per mini-
+batch example and aggregates the per-example
+losses through group-relative normalization,
+raising the effective gradient-direction count
+from one to the batch size at no additional
+forward cost while preserving inference-level
+memory. We prove that GRZO is directionally
+unbiased with variance shrinking proportion-
+ally to the batch size, yielding a tighter noncon-
+vex convergence bound than MeZO. Across
+RoBERTa-large, Llama3-8B, and OPT-13B
+over multiple tasks, GRZO improves average
+accuracy on Llama3-8B by +3.0 over MeZO
+while staying within 0.5% of the forward-only
+inference memory floor; as a drop-in replace-
+ment for the MeZO core, it lifts sparse, low-
+rank, and quantized ZO variants by +4.9 on
+average.
+1
+Introduction
+Fine-tuning large language models (LLMs) for
+downstream tasks remains essential, yet first-
+order fine-tuning is expensive: backpropagation
+requires storing activations, gradients, and opti-
+mizer states, and these costs grow linearly with
+model scale. Memory-efficient methods such as
+LoRA (Hu et al., 2022), Adapter (Houlsby et al.,
+2019), Prefix-Tuning (Li and Liang, 2021), Prompt-
+Tuning (Lester et al., 2021), GaLore (Zhao et al.,
+2024), CoLA (Liu et al., 2025b), and LaX (Zhang
+et al., 2025a) reduce certain memory footprints but
+still rely on backpropagation, inheriting most of
+its activation-storage cost. Moreover, many practi-
+cal objectives—accuracy, F1, reward signals—are
+non-differentiable and lie outside the first-order
+pipeline; the same barrier arises beyond language
+modeling, for instance in analog/RF circuit de-
+sign, where the objective is returned by a simulator
+that exposes no usable gradient (Tan et al., 2026).
+These considerations motivate zeroth-order (ZO)
+fine-tuning as a forward-only alternative.
+The canonical ZO method for LLM fine-tuning
+is MeZO (Malladi et al., 2023a), a two-point
+estimator that approximates the gradient from
+the loss difference between two perturbed for-
+ward passes.
+Malladi et al. (2023a) report up
+to a 12× memory reduction over SGD (Amari,
+1993) and AdamW (Loshchilov and Hutter, 2019)
+fine-tuning, keeping training memory near infer-
+ence levels while remaining compatible with non-
+differentiable objectives. The catch is that MeZO
+uses a single random perturbation direction per
+step; the variance of this estimator grows with
+model dimension, producing slow descent and brit-
+tle optimization once the backbone reaches the
+multi-billion-parameter range.
+A growing literature addresses this variance
+by reducing the dimension via low-rank (Chen
+et al., 2025) or sparse (Liu et al., 2025a; Zhang
+et al., 2025b) perturbations; in LLM fine-tuning,
+however, the loss landscape exhibits low effec-
+tive rank (Aghajanyan et al., 2021; Malladi et al.,
+2023b), so the convergence rate can be indepen-
+dent of the parameter count. Another direction
+designs lower-variance ZO gradient estimators via
+control variates (Gautam et al., 2024), Hessian cur-
+vature (Zhao et al., 2025a), or minimum-variance
+two-point estimators (Ma and Huang, 2025).
+Both families buy variance reduction at a cost—a
+narrowed update space, extra forward passes, or ex-
+tra persistent memory—eroding the inference-level
+efficiency that motivated ZO in the first place. We
+identify a third, long-overlooked axis for variance
+reduction: the mini-batch itself. Existing ZO meth-
+ods reuse a single perturbation direction across all
+B examples of a step, even though the loss is evalu-
+ated per example. Drawing B pseudo-independent
+arXiv:2606.02857v2  [cs.LG]  29 Aug 2026
+
+
+0
+500
+1k
+Per-step time (ms)  
+MeZO
+S-MeZO
+LOZO
+GRZO
+790
+1028
+932
+973
+0
+10
+20
+Peak GPU memory (GB)  
+17.7
+24.6
+17.8
+17.8
+60
+80
+Accuracy (%)  
+74.4
+73.4
+72.1
+81.6
+(a) Efficiency and accuracy comparison.
+0
+5k
+10k
+15k
+20k
+Training Steps
+0.4
+0.5
+0.6
+0.7
+Training Loss
+MeZO
+S-MeZO
+LOZO
+GRZO
+0
+4k
+8k
+12k
+Runtime (s)
+MeZO
+S-MeZO
+LOZO
+GRZO
+(b) Loss convergence.
+Figure 1: GRZO at a glance on RTE (Llama3-8B). Left: highest accuracy (81.6%) at inference-level peak memory
+(17.82 GB, +0.5% over the forward-only floor) for a 23% per-step time premium over MeZO. Right: fastest
+convergence in both training steps and wall-clock time.
+directions instead—one per example—would, by
+standard Monte Carlo, reduce the SPSA (simultane-
+ous perturbation stochastic approximation) (Spall,
+2002) estimator’s variance by a factor of 1/B at no
+additional forward cost, no parameter-space restric-
+tion, and no extra persistent memory. Realizing
+this axis efficiently, while preserving MeZO’s two-
+forward-pass budget and inference-level memory
+footprint, is the central design problem of this pa-
+per.
+We propose GRZO (Group-Relative Zeroth-
+Order Optimization), which realizes this axis by
+drawing B pseudo-independent perturbations via
+Flipout-style sign factorization (Wen et al., 2018)
+and aggregating the resulting per-example loss dif-
+ferences through GRPO-style group-relative nor-
+malization (Shao et al., 2024), all within a single
+two-forward-pass step. Figure 1 summarizes the re-
+sulting accuracy, memory, and convergence profile
+on RTE. Our contributions are:
+• Algorithm. A ZO optimizer that turns the mini-
+batch into pseudo-independent perturbation di-
+rections while preserving MeZO’s two-forward-
+pass budget and inference-level memory.
+• Theory.
+We show the directional unbiased-
+ness and batch-size-scaled variance reduction of
+GRZO, yielding a strictly tighter nonconvex con-
+vergence bound than single-direction ZO.
+• Experimental results. We show that GRZO out-
+performs MeZO across models and tasks, and its
+sparse, low-rank, and quantized variants on most
+tasks. We further show that GRZO is comple-
+mentary to sparse, low-rank, and quantized ZO
+variants and that they can be combined to achieve
+further performance benefit.
+A mechanism-by-mechanism comparison of repre-
+sentative ZO methods is in Table 4 (Appendix C);
+these approaches are largely orthogonal to GRZO
+and compose with it.
+2
+Background and Related Work
+2.1
+Zeroth-Order (ZO) Optimization
+Zeroth-order (ZO) optimization (Nesterov and
+Spokoiny, 2017; Ghadimi and Lan, 2013) adjusts
+model parameters θ ∈RD using only forward
+queries of the loss L(θ), avoiding the memory over-
+head caused by activation and gradient buffers in
+backpropagation. A ZO optimizer still performs
+gradient-descent update θt ←θt−1 −α g, but it
+approximates the gradient g via N forward passes
+g ≈b∇θL(θ) =
+N
+X
+i=1
+1
+Nµ [L(θ + µξi) −L(θ)] ξi,
+(1)
+with {ξi}N
+i=1 drawn i.i.d. from an isotropic distribu-
+tion ρ(ξ) (e.g., N(0, I) or Rademacher) and µ > 0
+a small sampling radius. The estimator b∇θL is
+unbiased w.r.t. the gradient of the smoothed sur-
+rogate fµ(θ) := Eξ∼ρ[L(θ + µξ)], but biased
+w.r.t. the true gradient ∇θL (Berahas et al., 2022),
+and its variance carries a dimension-dependent fac-
+tor O(D/N) at µ = O(1/
+√
+N) (Liu et al., 2020;
+Duchi et al., 2015; Gao and Sener, 2022).
+MeZO, one of the most popular ZO optimiz-
+ers for LLM fine-tuning, is the N=1 two-sided
+instantiation of Eq. (1): a seed-regenerated direc-
+tion ξ ∈RD drives two symmetric forward passes
+ℓ± = L(θ ± µξ; B), and parameters are updated
+in place along −α(ℓ+ −ℓ−)ξ/2µ without materi-
+alizing the perturbation tensor. Two knobs govern
+the estimator’s quality: the parameter dimension
+D over which its variance scales, and the SPSA
+construction itself. The ZO fine-tuning literature
+addresses these knobs separately.
+
+
+MeZO
+Mini-batch
+(B examples)
+GRZO
+Per-Example Perturbations
+Construction
+Group relative 
+normalization
+!𝑔∝$
+!"#
+$
+𝛿!
+𝑠+ 𝜖∙zi
+Gradient 
+estimation
+!𝑔∝𝛿) z 
+⨀
+⨂
++1
++1
+−1
+…
+−1
++1
+−1
+…
++1
+−1
++1
+…
+… 
+s!
+r!
+U
++1
++1
+−1
+…
++1
++1
+−1
+…
++1
++1
+−1
+…
+… 
+… 
+Shared 😕
+Independent 
+(var ↓) 😄
+… 
+𝑥#
+𝑥*
+𝑥$
+… 
+𝑥#
+𝑥*
+𝑥$
+Comparison
+Mini-batch
+(B examples)
+Same 
+forward 
+budget
+MeZO
+1 effective 
+direction
+High !𝑔
+variance
+GRZO
+B effective 
+direction
+Low !𝑔
+variance
+Figure 2: Side-by-side pipeline comparison of MeZO (left) and GRZO (right). By constructing pseudo-independent
+perturbations and group-relative normalization, GRZO achieves B effective perturbation directions and 1/B gradient
+variance under the same forward-pass budget compared to MeZO.
+2.2
+Reducing the Effective Dimension
+One family of approaches shrinks the update
+space to mitigate the O(D) variance scaling.
+DeepZero (Chen et al., 2024) and Sparse-
+MeZO (Liu et al., 2025a) restrict updates to a spar-
+sity mask, and MaZO (Zhang et al., 2025b) extends
+masking to multi-task fine-tuning; Low-rank meth-
+ods reparameterize the perturbation through low-
+rank matrices (Chen et al., 2025) or tensors (Zhao
+et al., 2023; Yang et al., 2024). These methods
+exploit the low effective rank of LLM fine-tuning
+at the cost of full-parameter expressivity. Along
+an orthogonal axis, QuZO (Zhou et al., 2025) and
+Poor-Man’s Training (Zhao et al., 2025b) reduce
+memory via low-bit forward passes without alter-
+ing the SPSA estimator.
+2.3
+Improving the Estimator Construction
+A second family of research keeps the full-
+parameter update space and injects additional in-
+formation into the estimator. MeZO-SVRG (Gau-
+tam et al., 2024) pairs each probe with a periodic
+full-batch reference for an SVRG-style control vari-
+ate, at the cost of doubled persistent memory; Hi-
+ZOO (Zhao et al., 2025a) adds a diagonal-Hessian
+preconditioner estimated from one extra forward
+pass per step; FZOO (Dang et al., 2026) sam-
+ples N parallel directions for 1/N-scale variance
+reduction at N+1 forwards per step; subspace-
+orthogonalization (Lang et al., 2026) decorrelates
+the direction sequence across steps; and Ma and
+Huang (2025) revisit minimum-variance two-point
+estimator design; SharpZO (Yang et al., 2025)
+extends the forward-only paradigm to sharpness-
+aware VLM prompt tuning. In every case, the
+variance reduction is achieved with extra forwards,
+extra persistent memory, or both.
+3
+Method
+Both ZO families reviewed in Section 2 reduce
+variance at a cost: shrinking the effective param-
+eter dimension sacrifices full-parameter expres-
+sivity, while enriching the SPSA estimator adds
+forward passes or persistent memory. GRZO in-
+stead turns the mini-batch dimension itself into
+the variance-reduction lever: a single two-forward-
+pass step yields B pseudo-independent gradient
+directions, preserving the inference-level memory
+and two-forward-pass envelope of MeZO. Sec-
+tion 3.1 constructs the per-example perturbation
+directions via a sign factorization of a shared base
+perturbation; Section 3.2 then converts the result-
+ing B per-example loss signals into group-relative
+weights inspired by GRPO advantages. Figure 2
+contrasts the resulting pipeline with MeZO.
+3.1
+Per-Example Perturbations via
+Structured Injection
+GRZO
+constructs
+per-example
+perturbations
+through a sign factorization originally proposed
+for Bayesian weight sampling (Wen et al., 2018).
+For a linear layer with weight W ∈Rdout×din,
+we first generate a shared base perturbation ma-
+trix U ∈Rdout×din in each step from a symmetric
+isotropic distribution (e.g., N(0, 1) or Rademacher
+entries). Then for each data sample in {xi, yi}B
+i=1,
+we modulate U with per-example sign vectors
+ri ∈{±1}dout and si ∈{±1}din (independent
+
+
+Rademacher pairs) to obtain
+∆Wi = U ⊙(ris⊤
+i ),
+(2)
+where ⊙denotes the element-wise (Hadamard)
+product.
+This construction yields B pseudo-
+independent per-example perturbations from a sin-
+gle shared base U, without materializing B sepa-
+rate weight copies; see Figure 2 for the pipeline and
+Appendix B for the vectorized form. The overhead
+is a small constant per linear layer (one extra matrix
+multiplication plus elementwise sign modulations).
+Lemma 1 (Isotropy and conditional decorrela-
+tion). Let zi := vec(∆Wi) = vec(U ⊙(ris⊤
+i ))
+with U and {(ri, si)}B
+i=1 as defined above. Then
+E[ziz⊤
+i ] = Idoutdin marginally and E[ziz⊤
+j | U] =
+0 for i̸ = j. Drawing an independent base U(ℓ)
+and independent sign pairs per layer, the concate-
+nation zi = (z(1)
+i , . . . , z(L)
+i
+) ∈RD over all L
+perturbed blocks inherits both properties on RD,
+where D is the total number of perturbed parame-
+ters (Appendix J.6.1).
+3.2
+Group-Relative Aggregation for
+Zeroth-Order Updates
+Given the per-example perturbations ∆Wi in
+Eq. (2) and a perturbation scale σ > 0, exam-
+ple i contributes the two-sided perturbed losses
+ℓ±
+i = L(θ ± σ∆Wi; xi, yi) and the perturbation-
+induced loss difference
+δi := ℓ+
+i −ℓ−
+i .
+(3)
+GRZO converts
+{δi}B
+i=1
+into advantage-like
+weights via group-relative normalization. We com-
+pute the within-batch standard deviation
+s =
+v
+u
+u
+t 1
+B
+B
+X
+i=1
+ δi −¯δ
+2 with ¯δ = 1
+B
+B
+X
+i=1
+δi, (4)
+and define the group-relative weights
+ai =
+δi
+s + ϵ.
+(5)
+Here ϵ > 0 is a small constant to ensure numerical
+stability. These weights are scale-invariant under
+rescaling of {δi}, decoupling the update from loss-
+magnitude drift; two-sided differences also give
+E[δi] = 0 by the zi ↔−zi symmetry, so the
+numerator needs no explicit mean-centering. The
+update direction is
+bg =
+1
+2σB
+B
+X
+i=1
+ai zi,
+(6)
+where zi is the per-example perturbation direc-
+tion from the preceding Section 3.1; full pseu-
+docode is in Algorithm 1 (Appendix A). The con-
+ditional decorrelation in Lemma 1 eliminates the
+cross-example covariance terms in Var(ˆg) given
+the shared base U; the residual fluctuation of U
+itself is not removed by per-example averaging
+and is accounted for separately in Theorem 2 (Ap-
+pendix J.6).
+4
+Theoretical Analysis
+The construction in Section 3 promises B pseudo-
+independent gradient directions per step at no extra
+forward cost. We now make this precise. Let D
+denote the total number of perturbed parameters
+and let zi ∈RD be the concatenation of example
+i’s per-block Flipout perturbations (Lemma 1). All
+statements below are for this joint perturbation: a
+single loss difference δi probes every block at once,
+so the estimator restricted to one block still carries
+the perturbations and gradients of all other blocks
+and cannot be analyzed in isolation (Appendix J.8).
+We first analyze the canonical estimator
+ˆgcan =
+1
+2σB
+PB
+i=1 δi zi,
+(7)
+and then quantify the finite-B effect of the group-
+relative normalization that turns (7) into the GRZO
+estimator (6). Proofs are in Appendix J.
+Theorem 1 (Unbiasedness). Under standard
+smoothness assumptions, E[ˆgcan | θ] = ∇Fσ(θ) +
+O(σ2), where Fσ(θ) = Ez[F(θ + σz)] and the
+O(σ2) term is the standard ZO smoothing bias,
+exactly zero for Gaussian base noise.
+Theorem 2 (Variance Bound). Let m4 = E[U4
+jk].
+Under the assumptions of Appendix J.6,
+Var
+ ˆgcan
+
+≤D −1
+B
+ ∥∇F∥2 + ν2
++ (m4 −1)
+
+∥∇F∥2 + ν2
+B
+
++ O(ρ2σ4D4).
+Which term shrinks with B.
+The first term is
+the per-example estimation noise: the B condition-
+ally decorrelated directions of Lemma 1 average it
+down by 1/B. The second term is the fluctuation
+of the shared base U, which every example sees
+identically and which per-example averaging there-
+fore cannot remove. For Rademacher base noise
+m4=1 and this term vanishes identically, leaving
+the pure 1/B law; for Gaussian noise m4=3 and it
+is a batch-independent floor. Its share of the bound
+is O(B/D)—below 10−8 for an 8B backbone at
+
+
+B=16—so it is numerically irrelevant at LLM
+scale, but it is a second reason, beyond the memory
+argument of Section 5.4, to take Rademacher as the
+default.
+Proposition 1 (Effect of group-relative normaliza-
+tion). Let κδ = E[δ4
+i ]/(E[δ2
+i ])2, s2
+⋆= E[s2], c⋆=
+1/(s⋆+ ϵ), and let deff = ∥∇F∥4/ P
+k(∂kF)4 be
+the participation ratio of the gradient. Then
+std(s)
+s⋆
+≤
+r
+κδ −1
+4B
++ O
+ d−1/2
+eff
+
+,
+and consequently, with ∆= O(B−1 + d−1
+eff ),
+E[⟨∇Fσ, ˆgGRZO⟩] = c⋆(1 + ∆)∥∇Fσ∥2 + O(σ2)
+and Var(ˆgGRZO) ≤c2
+⋆(1 + ∆) Var(ˆgcan).
+The scalar 1/(s + ϵ) is random and correlated
+with ˆgcan, so it cannot simply be absorbed into the
+learning rate. Proposition 1 states what it does in-
+stead: it concentrates around c⋆at rate O(B−1/2)
+and perturbs both the descent direction and the vari-
+ance by a relative O(1/B), changing constants but
+neither the 1/B scaling of Theorem 2 nor the rate
+below. This correction grows as B shrinks, which
+is the mechanism behind the small-batch instability
+of Appendix G; the constant ϵ > 0 additionally
+caps 1/(s + ϵ) ≤1/ϵ and rules out tail blow-up.
+Assumption 1. Fσ is L-smooth and lower bounded
+by F ⋆
+σ; per-example gradients satisfy E∥∇ℓ(θ; ξ)−
+∇F(θ)∥2 ≤ν2; and η ≤min{ 1
+2L,
+1
+8Lκ} with κ =
+D−1
+B
++ m4 −1.
+Theorem 3 (Nonconvex Convergence). Under As-
+sumption 1, GRZO iterations satisfy
+1
+T
+T−1
+X
+t=0
+E
+∇Fσ(θt)
+2 ≤8
+ Fσ(θ0) −F ⋆
+σ
+
+ηT
++ 4Lη β,
+(8)
+where β
+=
+D+m4−2
+B
+ν2 + 2κc2
+biasσ4D2 +
+O(ρ2σ4D4). (Proof: Theorem 4, Appendix J.8.)
+Comparison with MeZO.
+At the same batch
+size, MeZO draws a single direction z and eval-
+uates the batch-mean loss, so its estimator is
+⟨¯g, z⟩z with ¯g = 1
+B
+P
+i gi, giving Var(ˆgMeZO) ≈
+(D+m4−2)(∥∇F∥2 +ν2/B). MeZO therefore al-
+ready averages the data noise over the mini-batch;
+what GRZO additionally averages is the directional
+noise. Writing r = ν2/∥∇F∥2, the ratio of the two
+bounds at the Rademacher default (m4=1, where
+the shared-base term vanishes) is
+Var(ˆgMeZO)
+Var(ˆgcan)
+≈B + r
+1 + r
+= cB+(1−c) =: Beff,
+(9)
+where c = 1/(1 + r) is the mean pairwise co-
+sine between per-example gradients. This gives the
+informal “B effective directions” of Section 3 a
+measurable meaning: Beff = B when per-example
+gradients are perfectly aligned (c=1) and degrades
+to 1 when they are mutually orthogonal (c=0), with
+c estimable directly from per-example gradients on
+the target model; Appendix H measures both c
+and the resulting alignment with the exact back-
+propagation gradient. With η ∝1/
+√
+T, (8) then
+improves MeZO’s stationarity bound by √Beff:
+GRZO reaches an ϵ-stationary point in Beff× fewer
+steps at exactly the same two forward passes per
+step, without extra perturbation queries. Proposi-
+tion 1 additionally requires B large enough for s
+to concentrate, consistent with the B ≥16 recom-
+mendation of Section 5.4.
+5
+Experiments
+We consider two architectural families. Masked
+language models such as BERT (Devlin et al.,
+2019) and RoBERTa (Liu et al., 2019) learn bidi-
+rectional representations under a masked-token ob-
+jective; auto-regressive language models such as
+Llama (Grattafiori et al., 2024) and OPT (Zhang
+et al., 2022) predict the next token. We bench-
+mark GRZO under full-parameter fine-tuning
+(Section 5.1), report memory and per-step time
+on Llama3-8B (Section 5.2), show GRZO com-
+poses with parameter-efficient ZO variants such as
+Sparse-MeZO, LOZO, and QuZO (Section 5.3),
+and ablate the components of GRZO (Section 5.4).
+Setup. We compare against first-order baselines
+(Adam (Kingma and Ba, 2015), LoRA (Hu et al.,
+2022)) and zeroth-order baselines (MeZO (Malladi
+et al., 2023a), FZOO (Dang et al., 2026)) on clas-
+sification tasks from GLUE (Wang et al., 2018)
+(SST-2) and SuperGLUE (Wang et al., 2019) (RTE,
+CB, BoolQ, WiC, MultiRC, COPA), and QA tasks
+SQuAD (Rajpurkar et al., 2016) and DROP (Dua
+et al., 2019). On the autoregressive models all
+methods train for 20k steps at batch size 16 in
+FP16; ZO methods use perturbation scale σ=10−3.
+For RoBERTa-large we follow the k=512 few-shot
+protocol of Malladi et al. (2023a), including its
+batch size of 64. Hyperparameter details are in
+Appendix D.
+5.1
+Accuracy and Convergence
+Masked Language Models.
+We evaluate GRZO
+on RoBERTa-large (350M) under the k=512 few-
+
+
+Table 1: Results on RoBERTa-large (350M, k=512). FO
+methods are marked with orange bullets. Among ZO
+methods, the highest accuracy is highlighted in bold.
+Method
+Sentiment
+NLI
+Topic
+SST-2 SST-5 SNLI MNLI RTE TREC
+Zero-shot
+79.0
+35.5
+50.2
+48.8
+51.4
+32.0
+• LP(FO)
+91.3
+51.7
+80.9
+71.5
+73.1
+89.4
+• FT(FO)
+91.9
+47.5
+77.5
+70.0
+66.4
+85.0
+MeZO
+92.8
+53.2
+83.0
+78.3
+78.6
+94.3
+FZOO
+93.0
+54.2
+84.6
+79.9
+78.1
+95.6
+GRZO
+93.3
+54.8
+85.4
+79.1
+79.0
+94.7
+shot setting. Table 1 shows GRZO outperforms
+MeZO on all six tasks and FZOO on four of six,
+with the largest gains over FZOO on RTE (+0.9)
+and SNLI (+0.8). Averaged across tasks, GRZO
+reaches 81.1, vs. 80.9 for FZOO and 80.0 for
+MeZO.
+Auto-Regressive Language Models.
+We expand
+to Llama3-8B and OPT-13B on the same Super-
+GLUE+QA suite. Table 2 shows GRZO is the
+best ZO method on 8/9 Llama3-8B tasks (aver-
+age 78.6 vs. 76.5 FZOO and 75.6 MeZO, +2.0
+under the same two-forward-pass budget) and 6/9
+OPT-13B tasks (average 70.5 vs. 70.0 FZOO and
+67.9 MeZO). The largest gains over FZOO ap-
+pear on tasks requiring deeper understanding: +3.4
+CB, +5.0 RTE, +7.6 DROP on Llama3-8B; +4.1
+DROP, +1.2 RTE, +1.0 COPA on OPT-13B.
+Convergence and Wall-Clock Efficiency.
+Fig-
+ure 3 plots training-loss curves on Llama3-8B
+(RTE, MultiRC) and OPT-13B (SQuAD, DROP)
+against both training steps and wall-clock seconds.
+GRZO descends faster than FZOO and MeZO
+across all four panels and reaches a lower final
+loss on Llama-RTE, Llama-MultiRC, and OPT-
+SQuAD; on Llama-MultiRC in particular, GRZO
+matches the final loss of FZOO in roughly half
+the wall-clock time. MeZO fails to descend on
+OPT-DROP and makes no measurable progress on
+Llama-RTE or Llama-MultiRC.
+5.2
+Memory and Time Analysis
+GRZO holds inference-level memory at a modest
+per-step time cost. Figure 5 reports a production
+profile on Llama3-8B; Figure 4 extends the mem-
+ory picture across model sizes.
+Memory.
+We take the forward-only inference
+peak as the reference point, since no forward-only
+optimizer can go below it; on Llama3-8B (RTE,
+fp16, B=16) it is 17.74 GB, which already in-
+cludes activations and workspace on top of the
+16.0 GB of weights. Fig. 5a shows that vanilla
+GRZO peaks at 17.82 GB, i.e. +0.08 GB or 0.5%
+above this floor, so extracting B per-example di-
+rections costs essentially nothing in memory. A
+memory-optimal in-place MeZO also sits at the
+floor (17.74 GB, +0.00 GB): GRZO does not use
+less memory than MeZO, it obtains B directions
+instead of one at the same footprint.
+We pro-
+file MeZO with a fully in-place perturb–restore–
+update implementation so that it attains its true
+inference-level optimum. The picture carries over
+to the combined variants (Section 5.3): the GRZO
+family stays within 0.7% of the floor wherever
+the paired variant does, and where a variant adds
+its own scratch storage—Sparse and quantized
+perturbations—GRZO is the cheaper of the pair
+by 0.3 and 1.5 GB, the latter within the fake-
+quant regime discussed in Appendix E. Figure 4
+shows that GRZO tracks the inference footprint
+across OPT 1.3B–30B, staying 6–8× below full
+fine-tuning.
+Per-Step Time.
+Figure 5b decomposes the per-
+step wall-clock cost. A fully in-place MeZO com-
+pletes in 790 ms; GRZO fuses the per-example
+perturbation into the forward via per-Linear pre-
+hooks, making this fused forward ∼27% slower
+than MeZO’s forward-plus-in-place-perturbation
+(712 vs. 561 ms). The update shrinks from 229 to
+82 ms via sign-vector products, and GRZO totals
+973 ms (+23% over MeZO). The added forward
+work is one GEMM per Linear layer of the same
+shape as that layer’s own matmul, plus two ele-
+mentwise sign products; since both scale with the
+layer’s own cost, the relative overhead is largely in-
+variant to batch size, hidden dimension, and model
+size. This per-step cost is more than offset by the
+variance reduction (factor of 1/Beff, Theorem 2),
+which translates into proportionally fewer optimiza-
+tion steps to a target loss (Figure 3). The same
+trade applies to combined variants; full per-method
+breakdowns are in Appendix E.
+Why B Directions Are Memory-Free.
+The
+question is not why GRZO is cheaper than MeZO—
+at their memory optima both sit at the inference
+floor—but why moving from one perturbation di-
+rection to B does not multiply the footprint. Two
+mechanisms are responsible. First, GRZO never
+materializes a perturbed weight tensor: each layer’s
+
+
+Table 2: Results on Llama3-8B across SuperGLUE and QA tasks. FO methods are marked with orange bullets.
+Among ZO methods, the highest accuracy is highlighted in bold.
+Method
+SuperGLUE (Classification)
+QA
+SST-2
+RTE
+CB
+BoolQ
+WiC
+MultiRC
+COPA
+SQuAD
+DROP
+Llama3-8B
+• Adam (FO)
+96.0
+92.0
+92.0
+86.6
+72.6
+84.7
+89
+90.4
+59.4
+• LoRA (FO)
+95.0
+80.9
+73.2
+86.4
+70.7
+82.4
+89
+89.4
+58.2
+MeZO
+92.2
+74.4
+69.6
+76.7
+57.8
+77.6
+88.0
+86.7
+57.1
+FZOO
+93.0
+76.6
+68.6
+81.2
+59.4
+77.6
+89.0
+86.0
+57.4
+GRZO (Ours)
+93.4
+81.6
+72.0
+81.4
+59.8
+78.6
+89.0
+86.2
+65.0
+OPT-13B
+• Adam (FO)
+95.3
+80.9
+94.6
+83.5
+66.3
+76.2
+88
+89.5
+31.3
+• LoRA (FO)
+94.8
+78.3
+69.6
+80.2
+64.3
+69.4
+89
+88.0
+30.9
+MeZO
+91.4
+66.1
+66.0
+67.6
+59.4
+57.3
+88.0
+84.7
+30.9
+FZOO
+93.8
+76.8
+69.6
+72.2
+59.4
+57.6
+87.0
+84.8
+28.7
+GRZO (Ours)
+93.4
+78.0
+70.2
+70.4
+58.6
+57.8
+88.0
+85.2
+32.8
+0
+20k
+40k
+60k
+Runtime (s)
+0.4
+0.5
+0.6
+0.7
+Training Loss
+Llama3-8B MultiRC
+0
+5k
+10k
+15k
+20k
+Training Steps
+0.4
+0.5
+0.6
+0.7
+Llama3-8B RTE
+0
+10k
+20k
+30k
+Runtime (s)
+2
+3
+4
+5
+6
+OPT-13B DROP
+0
+5k
+10k
+15k
+20k
+Training Steps
+0.4
+0.6
+0.8
+1.0
+OPT-13B SQuAD
+MeZO
+FZOO
+GRZO
+Figure 3: Training-loss curves on Llama3-8B (RTE, MultiRC) and OPT-13B (SQuAD, DROP) plotted against
+training steps and wall-clock time.
+1.3B
+2.7B
+6.7B
+13B
+30B
+#Parameters
+100
+101
+102
+103
+GPU Memory (GB)
+6x
+6x
+8x
+8x
+7x
+Zero-shot
+ICL
+FT
+FT (prefix)
+MeZO
+GRZO
+Figure 4: Peak GPU memory (GB) vs. model size for
+OPT (1.3B–30B). GRZO tracks the forward-only infer-
+ence footprint across scales, so the B per-example di-
+rections are obtained without departing from inference-
+level memory.
+perturbed weight is built transiently inside a for-
+ward pre-hook and freed before the next layer runs,
+so at most one layer’s worth of perturbation is live
+at any moment, independent of depth. Second, the
+sign factorization ∆Wi = U⊙(ris⊤
+i ) compresses
+all per-example variation into ±1 sign vectors of
+size B(dout+din) per layer, so the B-direction esti-
+mator carries the same per-layer state as a single-
+direction one. The residual +0.08 GB is exactly
+these sign vectors and the transient per-layer buffer.
+5.3
+Combination with ZO Variants
+GRZO as a drop-in base for other ZO variants.
+We frame GRZO not only as a stronger ZO esti-
+mator than MeZO, but as a base on which existing
+MeZO variants—sparse (Sparse-MeZO), low-rank
+(LOZO), and quantized (QuZO) perturbations—
+can be dropped in for further gains. GRZO in-
+tervenes only at the MeZO core, swapping the
+single-direction perturbation and scalar update
+for multi-directional per-example perturbation and
+group-relative normalization; sparsity, low-rank,
+and quantization act on orthogonal axes of the per-
+turbation and remain complementary to GRZO.
+Table 3 shows the composition is Pareto-
+favorable along two directions. First, every GRZO-
+combined variant outperforms its baseline on every
+shared task (the sole exception is LO-GRZO at
+−0.6 F1 on SQuAD); the most striking case is Qu-
+GRZO on DROP, where 52.3 →63.9 F1 (+11.6)
+
+
+0
+5
+10
+15
+20
+Peak GPU memory per step (GB) 
+MeZO
+GRZO
+Inference floor
+17.74 GB
+Inference floor
+17.82 GB  (+0.08)
+Inference floor
+Over floor
+(a) Peak GPU memory breakdown.
+0
+200
+400
+600
+800
+1000
+Runtime per step (ms) 
+MeZO
+GRZO
+243
+318
+229
+790
+712
+50
+82
+129
+973
+MeZO FWD
+Flipout FWD
+MeZO Perturb
+Flipout Perturb
+Update
+Other
+(b) Per-step time breakdown.
+Figure 5: Production profile on Llama3-8B (RTE, fp16, B=16, 4×A100, mean over 20 steps × 4 ranks). Left:
+peak GPU memory per step, split into the forward-only inference floor and the overhead above it. Right: per-step
+time decomposition.
+Table 3: GRZO with orthogonal ZO baselines on Llama3-8B. Parentheses: (∆vs. paired baseline / ∆vs. vanilla
+GRZO). Best per task in bold. QuZO and Qu-GRZO both use 8-bit quantization for weights and perturbations.
+Method
+SuperGLUE (Classification)
+QA (F1)
+BoolQ
+RTE
+COPA
+SQuAD
+DROP
+ZO variants baselines
+Sparse-MeZO (Liu et al., 2025a)
+80.5
+73.4
+83.0
+87.5
+48.4
+LOZO (Chen et al., 2025)
+79.4
+72.1
+84.0
+89.0
+65.4
+QuZO (int8) (Zhou et al., 2025)
+76.8
+75.2
+87.0
+80.6
+52.3
+Vanilla GRZO
+GRZO
+81.4
+81.6
+89.0
+86.2
+65.0
+GRZO combined with orthogonal ZO variants
+Sparse-GRZO
+85.1 (+4.6/+3.7) 79.4 (+6.0/-2.2) 88.0 (+5.0/-1.0) 89.0 (+1.5/+2.8) 59.3 (+10.9/-5.7)
+LO-GRZO
+84.4 (+5.0/+3.0) 75.1 (+3.0/-6.5) 90.0 (+6.0/+1.0) 88.4 (-0.6/+2.2)
+65.5 (+0.1/+0.5)
+Qu-GRZO (int8)
+79.3 (+2.5/-2.1) 80.5 (+5.3/-1.1) 91.0 (+4.0/+2.0) 88.6 (+8.0/+2.4) 63.9 (+11.6/-1.1)
+0
+5k
+10k
+15k
+20k
+Training Steps
+0.2
+0.4
+0.6
+0.8
+1.0
+Training Loss
+Llama3-8B-SQuAD
+GRZO
+Sparse-GRZO
+Qu-GRZO
+LO-GRZO
+0
+5k
+10k
+15k
+20k
+Training Steps
+0.5
+1.0
+1.5
+2.0
+2.5
+3.0
+Training Loss
+Llama3-8B-DROP
+GRZO
+Sparse-GRZO
+Qu-GRZO
+LO-GRZO
+0
+5k
+10k
+15k
+20k
+Training Steps
+0.3
+0.4
+0.5
+0.6
+0.7
+Training Loss
+Llama3-8B-BoolQ
+GRZO
+Sparse-GRZO
+Qu-GRZO
+LO-GRZO
+Figure 6: Training loss curves on Llama3-8B comparing vanilla GRZO with the three GRZO-combined variants.
+brings the low-bit baseline within 1.1 F1 of vanilla
+GRZO (65.0). The quantized pairing benefits twice:
+on top of the 1/B variance reduction, low-bit for-
+ward passes inflate the scale of the loss differences,
+and a MeZO-style update—being proportional to
+δ—absorbs that inflation as an uncontrolled in-
+crease in effective step size, whereas the group-
+relative weights divide by an s inflated by the same
+factor and are therefore unaffected (Section 3.2).
+The gain thus reflects GRZO’s scale invariance
+rather than any special interaction with quantiza-
+tion; Appendix I measures both effects. Second, the
+combinations also beat vanilla GRZO on 8 of 15
+task–variant cells, consistently so on SQuAD and
+most reliably for LO-GRZO, showing that these
+ZO variants complement, rather than compete with,
+GRZO. Fig. 6 confirms both effects in the training
+dynamics; two per-variant comparison examples on
+SQuAD and BoolQ are in Figure 8 (Appendix F).
+The standard ZO taxonomy—sparsity, low-rank,
+quantization, and variance reduction—thus reads as
+independent axes that can be stacked, with GRZO
+supplying the variance-reduction axis that has no
+native solution at MeZO’s forward budget.
+Efficiency Benefit of the GRZO Core.
+Swap-
+ping the MeZO core for GRZO inside any ZO vari-
+ant improves not only convergence quality but also
+
+
+0
+5k
+10k
+15k
+20k
+0.2
+0.4
+0.6
+0.8
+Training Loss
+w/ PE, w/ GN
+w/ PE, w/o GN
+w/o PE, w/o GN
+0
+5k
+10k
+15k
+20k
+1.5
+2.0
+2.5
+3.0
+Rademacher
+Gaussian
+Training Steps
+Figure 7: Left: GRZO components on SST-2. Right:
+Perturbation ablation on DROP.
+resource efficiency. Across the three fp16 vari-
+ant pairings (vanilla, LOZO, Sparse), GRZO+X is
+memory-neutral relative to MeZO+X—+0.08 GB
+on vanilla and LOZO, and 0.33 GB lower on
+Sparse—so the B per-example directions come at
+no memory premium. GRZO+X is 6–23% slower
+per step than MeZO+X—each forward fuses the
+per-example perturbation—but the variance reduc-
+tion greatly reduces the number of optimization
+steps to a target loss (Figure 6). We exclude QuZO
+and Qu-GRZO from this efficiency claim because
+our fp16 implementations measure fake-quant over-
+head rather than the low-bit deployment regime tar-
+geted by Zhou et al. (2025); per-method numbers
+and a full discussion are in Appendix E.
+5.4
+Ablation Study
+Two ablations isolate GRZO’s design:
+which
+component—per-example (PE) perturbation vs.
+group-relative normalization (GN)—drives conver-
+gence, and whether the choice of perturbation noise
+distribution materially affects performance.
+Component Ablation.
+Figure 7 (left) compares
+full GRZO, GRZO without GN, and GRZO with-
+out both PE and GN (a MeZO-style estimator) on
+SST-2. Removing GN alone slows descent on this
+task; further removing PE degrades it more, show-
+ing the two components are complementary—PE
+enables efficient batched estimation, GN stabilizes
+the gradient signal. GRZO beats FZOO by +0.4 on
+SST-2 (+2.0 on Llama3-8B average; Section 5.1),
+ruling out a normalization-only explanation.
+Perturbation Type.
+Figure 7 (right) compares
+Gaussian and Rademacher perturbations on DROP;
+the two loss curves are nearly indistinguishable,
+confirming robustness to the choice of base distri-
+bution. We default to Rademacher for its lower
+memory overhead and because it is the choice for
+which the shared-base variance term of Theorem 2
+vanishes exactly (m4=1).
+Batch Size Sensitivity.
+Figure 9 (Appendix G)
+shows B=4 diverges and B=8 is unstable, while
+B≥16 converges smoothly. This matches Propo-
+sition 1: group-relative normalization perturbs the
+estimator by a relative O(1/B), which is negligible
+at B≥16 but no longer so once B falls to 4. We
+therefore recommend B ≥16.
+6
+Conclusion
+We have presented GRZO, a zeroth-order optimizer
+that treats the mini-batch as a source of perturbation
+directions rather than only loss-averaging samples.
+By combining pseudo-independent per-example
+perturbations with group-relative normalization,
+GRZO extracts a gradient direction from every
+mini-batch example under MeZO’s two-forward-
+pass budget, greatly mitigating the variance bot-
+tleneck of single-direction ZO methods. We have
+provided theoretical guarantees on directional unbi-
+asedness, variance reduction, and nonconvex con-
+vergence. Extensive experiments on multiple mod-
+els have shown that GRZO outperforms state-of-
+the-art ZO baselines on the large majority of tasks
+at inference-level memory, and serves as a drop-in
+replacement for the MeZO core that composes with
+sparsity, low-rank, and quantization variants. Ex-
+tending GRZO to further MeZO variants and full
+pre-training of large-scale models remains open.
+Limitations
+GRZO’s main per-step cost comes from running
+two perturbed forwards (ℓ+ and ℓ−) to form a direc-
+tionally unbiased two-sided estimate. A one-sided
+variant comparing a single perturbed forward to an
+unperturbed forward would be faster than MeZO
+but at the cost of a biased gradient estimate and
+slower descent; building a low-bias one-sided de-
+sign is open future work.
+Our empirical study covers four ZO fami-
+lies (vanilla, Sparse-MeZO, LOZO, QuZO) up
+to 13B parameters.
+Other MeZO variants—
+curvature-preconditioned (HiZOO), control-variate
+(MeZO-SVRG), and subspace-orthogonalization—
+and 70B+ scaling are the most immediate empiri-
+cal extensions: the GRZO core swap is mechani-
+cally straightforward in each case, but the variance-
+versus-stability trade-off and downstream quality
+at those settings remain to be verified.
+
+
+Ethical Considerations
+This work uses publicly available pre-trained mod-
+els and benchmarks for research purposes, follows
+their respective licenses and terms of use, and does
+not involve the collection or release of personally
+identifiable information. We do not foresee specific
+ethical concerns beyond the general risks associ-
+ated with large language models. In particular,
+GRZO may inherit biases, hallucinations, or mis-
+leading patterns from the underlying models and
+data. We therefore do not recommend deploying it
+as a standalone decision-making system, especially
+in high-stakes settings. Any practical use should
+include human oversight and task-specific safety
+evaluation.
+References
+Armen Aghajanyan, Sonal Gupta, and Luke Zettle-
+moyer. 2021. Intrinsic dimensionality explains the
+effectiveness of language model fine-tuning. In Pro-
+ceedings of the 59th annual meeting of the associa-
+tion for computational linguistics and the 11th inter-
+national joint conference on natural language pro-
+cessing (volume 1: long papers), pages 7319–7328.
+Shun-ichi Amari. 1993. Backpropagation and stochas-
+tic gradient descent method. Neurocomputing, 5(4-
+5):185–196.
+Albert S Berahas, Liyuan Cao, Krzysztof Choroman-
+ski, and Katya Scheinberg. 2022. A theoretical and
+empirical comparison of gradient approximations in
+derivative-free optimization. Foundations of Compu-
+tational Mathematics, 22(2):507–560.
+Aochuan Chen, Yimeng Zhang, Jinghan Jia, James Dif-
+fenderfer, Konstantinos Parasyris, Jiancheng Liu, Yi-
+hua Zhang, Zheng Zhang, Bhavya Kailkhura, and
+Sijia Liu. 2024. DeepZero: Scaling up zeroth-order
+optimization for deep model training. In Interna-
+tional Conference on Learning Representations, vol-
+ume 2024, pages 50185–50206.
+Yiming Chen, Yuan Zhang, Liyuan Cao, Kun Yuan, and
+Zaiwen Wen. 2025. Enhancing zeroth-order fine-
+tuning for language models with low-rank structures.
+In International Conference on Learning Representa-
+tions, volume 2025, pages 62581–62607.
+Sizhe Dang, Yangyang Guo, Yanjun Zhao, Haishan Ye,
+Xiaodong Zheng, Guang Dai, and Ivor W. Tsang.
+2026. FZOO: Fast zeroth-order optimizer for fine-
+tuning large language models towards Adam-scale
+speed. In International Conference on Learning Rep-
+resentations.
+Jacob Devlin, Ming-Wei Chang, Kenton Lee, and
+Kristina Toutanova. 2019. BERT: Pre-training of
+deep bidirectional transformers for language under-
+standing. In Proceedings of the 2019 conference
+of the North American chapter of the association
+for computational linguistics: human language tech-
+nologies, volume 1 (long and short papers), pages
+4171–4186.
+Dheeru Dua, Yizhong Wang, Pradeep Dasigi, Gabriel
+Stanovsky, Sameer Singh, and Matt Gardner. 2019.
+DROP: A reading comprehension benchmark requir-
+ing discrete reasoning over paragraphs. In Proceed-
+ings of the 2019 Conference of the North American
+Chapter of the Association for Computational Lin-
+guistics: Human Language Technologies, Volume 1
+(Long and Short Papers), pages 2368–2378.
+John C Duchi, Michael I Jordan, Martin J Wainwright,
+and Andre Wibisono. 2015. Optimal rates for zero-
+order convex optimization: The power of two func-
+tion evaluations. IEEE Transactions on Information
+Theory, 61(5):2788–2806.
+Katelyn Gao and Ozan Sener. 2022. Generalizing gaus-
+sian smoothing for random search. In International
+Conference on Machine Learning, pages 7077–7101.
+PMLR.
+Tanmay
+Gautam,
+Youngsuk
+Park,
+Hao
+Zhou,
+Parameswaran Raman, and Wooseok Ha. 2024.
+Variance-reduced zeroth-order methods for fine-
+tuning language models. In Proceedings of the 41st
+International Conference on Machine Learning,
+volume 235 of Proceedings of Machine Learning
+Research, pages 15180–15208. PMLR.
+Saeed Ghadimi and Guanghui Lan. 2013.
+Stochas-
+tic first- and zeroth-order methods for nonconvex
+stochastic programming. SIAM journal on optimiza-
+tion, 23(4):2341–2368.
+Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri,
+Abhinav Pandey, Abhishek Kadian, Ahmad Al-
+Dahle, Aiesha Letman, Akhil Mathur, Alan Schelten,
+Alex Vaughan, and 1 others. 2024. The Llama 3 herd
+of models. arXiv preprint arXiv:2407.21783.
+Neil Houlsby, Andrei Giurgiu, Stanislaw Jastrzebski,
+Bruna Morrone, Quentin De Laroussilhe, Andrea
+Gesmundo, Mona Attariyan, and Sylvain Gelly. 2019.
+Parameter-efficient transfer learning for NLP.
+In
+International conference on machine learning, pages
+2790–2799. PMLR.
+Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan
+Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and
+Weizhu Chen. 2022. LoRA: Low-Rank adaptation of
+large language models. In International Conference
+on Learning Representations.
+Diederik P. Kingma and Jimmy Ba. 2015. Adam: A
+method for stochastic optimization. In International
+Conference on Learning Representations.
+Yicheng Lang, Changsheng Wang, Yihua Zhang,
+Mingyi Hong, Zheng Zhang, Wotao Yin, and Sijia
+Liu. 2026. Powering up zeroth-order training via
+
+
+subspace gradient orthogonalization. arXiv preprint
+arXiv:2602.17155.
+Brian Lester, Rami Al-Rfou, and Noah Constant. 2021.
+The power of scale for parameter-efficient prompt
+tuning. In Proceedings of the 2021 conference on
+empirical methods in natural language processing,
+pages 3045–3059.
+Xiang Lisa Li and Percy Liang. 2021. Prefix-tuning:
+Optimizing continuous prompts for generation. In
+Proceedings of the 59th Annual Meeting of the Asso-
+ciation for Computational Linguistics and the 11th
+International Joint Conference on Natural Language
+Processing (Volume 1: Long Papers), pages 4582–
+4597.
+Sijia Liu, Pin-Yu Chen, Bhavya Kailkhura, Gaoyuan
+Zhang, Alfred O Hero III, and Pramod K Varshney.
+2020. A primer on zeroth-order optimization in sig-
+nal processing and machine learning: Principals, re-
+cent advances, and applications. IEEE Signal Pro-
+cessing Magazine, 37(5):43–54.
+Yinhan Liu, Myle Ott, Naman Goyal, Jingfei Du, Man-
+dar Joshi, Danqi Chen, Omer Levy, Mike Lewis,
+Luke Zettlemoyer, and Veselin Stoyanov. 2019.
+RoBERTa: A robustly optimized BERT pretraining
+approach. arXiv preprint arXiv:1907.11692.
+Yong Liu, Zirui Zhu, Chaoyu Gong, Minhao Cheng,
+Cho-Jui Hsieh, and Yang You. 2025a. Sparse MeZO:
+Less parameters for better performance in zeroth-
+order LLM fine-tuning. In Advances in Neural Infor-
+mation Processing Systems.
+Ziyue Liu, Ruijie Zhang, Zhengyang Wang, Mingsong
+Yan, Zi Yang, Paul D Hovland, Bogdan Nicolae,
+Franck Cappello, Sui Tang, and Zheng Zhang. 2025b.
+CoLA: Compute-efficient pre-training of LLMs via
+low-rank activation. In Proceedings of the 2025 Con-
+ference on Empirical Methods in Natural Language
+Processing, pages 4627–4645.
+Ilya Loshchilov and Frank Hutter. 2019. Decoupled
+weight decay regularization. In International Confer-
+ence on Learning Representations.
+Shaocong Ma and Heng Huang. 2025. Revisiting zeroth-
+order optimization: Minimum-variance two-point es-
+timators and directionally aligned perturbations. In
+International Conference on Learning Representa-
+tions, volume 2025, pages 13267–13293.
+Sadhika Malladi, Tianyu Gao, Eshaan Nichani, Alex
+Damian, Jason D Lee, Danqi Chen, and Sanjeev
+Arora. 2023a. Fine-tuning language models with
+just forward passes. Advances in Neural Information
+Processing Systems, 36:53038–53075.
+Sadhika Malladi, Alexander Wettig, Dingli Yu, Danqi
+Chen, and Sanjeev Arora. 2023b. A kernel-based
+view of language model fine-tuning. In International
+Conference on Machine Learning, pages 23610–
+23641. PMLR.
+Yurii Nesterov and Vladimir Spokoiny. 2017.
+Ran-
+dom gradient-free minimization of convex func-
+tions. Foundations of Computational Mathematics,
+17(2):527–566.
+Pranav Rajpurkar, Jian Zhang, Konstantin Lopyrev, and
+Percy Liang. 2016. SQuAD: 100,000+ questions for
+machine comprehension of text. In Proceedings of
+the 2016 conference on empirical methods in natural
+language processing, pages 2383–2392.
+Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu,
+Junxiao Song, Xiao Bi, Haowei Zhang, Mingchuan
+Zhang, YK Li, Yang Wu, and 1 others. 2024.
+DeepSeekMath: Pushing the limits of mathematical
+reasoning in open language models. arXiv preprint
+arXiv:2402.03300.
+James C Spall. 2002. Multivariate stochastic approx-
+imation using a simultaneous perturbation gradient
+approximation. IEEE transactions on automatic con-
+trol, 37(3):332–341.
+Liyan Tan,
+Yequan Zhao,
+Jinming Lu,
+Ben F.
+Jamroz, Ari Feldman, and Zheng Zhang. 2026.
+ZOAF: Towards efficient zeroth-order optimiza-
+tion for analog/RF circuit design. arXiv preprint
+arXiv:2606.02869.
+Alex Wang, Yada Pruksachatkun, Nikita Nangia, Aman-
+preet Singh, Julian Michael, Felix Hill, Omer Levy,
+and Samuel Bowman. 2019. SuperGLUE: A stick-
+ier benchmark for general-purpose language under-
+standing systems. Advances in neural information
+processing systems, 32.
+Alex Wang, Amanpreet Singh, Julian Michael, Felix
+Hill, Omer Levy, and Samuel Bowman. 2018. GLUE:
+A multi-task benchmark and analysis platform for nat-
+ural language understanding. In Proceedings of the
+2018 EMNLP Workshop BlackboxNLP: Analyzing
+and Interpreting Neural Networks for NLP, pages
+353–355.
+Yeming Wen, Paul Vicol, Jimmy Ba, Dustin Tran, and
+Roger Grosse. 2018.
+Flipout: Efficient pseudo-
+independent weight perturbations on mini-batches.
+In International Conference on Learning Representa-
+tions.
+Yifan Yang, Zhen Zhang, Rupak Vignesh Swaminathan,
+Jing Liu, Nathan Susanj, and Zheng Zhang. 2025.
+SharpZO: Hybrid sharpness-aware vision language
+model prompt tuning via forward-only passes. Ad-
+vances in Neural Information Processing Systems,
+38:143695–143721.
+Yifan Yang, Kai Zhen, Ershad Banijamali, Athana-
+sios Mouchtaris, and Zheng Zhang. 2024. AdaZeta:
+Adaptive zeroth-order tensor-train adaption for
+memory-efficient large language models fine-tuning.
+In Proceedings of the 2024 Conference on Empiri-
+cal Methods in Natural Language Processing, pages
+977–995.
+
+
+Ruijie Ray Zhang, Ziyue Alvin Liu, Zhengyang Wang,
+and Zheng Zhang. 2025a. LaX: Boosting low-rank
+training of foundation models via latent crossing. Ad-
+vances in Neural Information Processing Systems,
+38:142920–142948.
+Susan Zhang, Stephen Roller, Naman Goyal, Mikel
+Artetxe, Moya Chen, Shuohui Chen, Christopher De-
+wan, Mona Diab, Xian Li, Xi Victoria Lin, and 1
+others. 2022. OPT: Open Pre-trained transformer
+language models. arXiv preprint arXiv:2205.01068.
+Zhen Zhang, Yifan Yang, Kai Zhen, Nathan Susanj,
+Athanasios Mouchtaris, Siegfried Kunzmann, and
+Zheng Zhang. 2025b. MaZO: Masked zeroth-order
+optimization for multi-task fine-tuning of large lan-
+guage models. In Proceedings of the 2025 Confer-
+ence on Empirical Methods in Natural Language
+Processing, pages 18537–18554.
+Jiawei Zhao, Zhenyu Zhang, Beidi Chen, Zhangyang
+Wang, Anima Anandkumar, and Yuandong Tian.
+2024. GaLore: Memory-efficient LLM training by
+gradient low-rank projection. In International Con-
+ference on Machine Learning.
+Yanjun Zhao, Sizhe Dang, Haishan Ye, Guang Dai,
+Yi Qian, and Ivor W. Tsang. 2025a. Second-order
+fine-tuning without pain for LLMs: A Hessian in-
+formed zeroth-order optimizer. In International Con-
+ference on Learning Representations.
+Yequan Zhao, Hai Li, Ian Young, and Zheng Zhang.
+2025b. Poor man’s training on MCUs: A memory-
+efficient quantized back-propagation-free approach.
+ACM Transactions on Design Automation of Elec-
+tronic Systems, 30(5):1–33.
+Yequan Zhao, Xinling Yu, Zhixiong Chen, Ziyue
+Liu, Sijia Liu, and Zheng Zhang. 2023.
+Tensor-
+compressed
+back-propagation-free
+training
+for
+(physics-informed) neural networks. arXiv preprint
+arXiv:2308.09858.
+Jiajun Zhou, Yifan Yang, Kai Zhen, Ziyue Liu, Yequan
+Zhao, Ershad Banijamali, Athanasios Mouchtaris,
+Ngai Wong, and Zheng Zhang. 2025. QuZO: Quan-
+tized zeroth-order fine-tuning for large language mod-
+els. In Proceedings of the 2025 Conference on Empir-
+ical Methods in Natural Language Processing, pages
+5341–5359.
+
+
+A
+GRZO Algorithm
+Algorithm 1 gives the per-step pseudocode for
+GRZO, fusing the per-example sign-factorized per-
+turbation construction with group-relative normal-
+ization.
+The same random seeds are used for
+the perturbation in the forward pass and the seed-
+regenerated weight update, so the per-example per-
+turbations P(ℓ)
+i
+never have to be materialized be-
+tween the two phases.
+B
+Additional Background on MeZO and
+Flipout
+B.1
+MeZO as In-Place Two-Point
+Zeroth-Order Optimization
+MeZO (Malladi et al., 2023a) adapts the classi-
+cal two-point SPSA estimator to LLM fine-tuning
+with inference-level memory by perturbing param-
+eters in place and regenerating the same noise di-
+rection from a random seed. Given parameters
+θ ∈RD, mini-batch B, perturbation scale σ, and
+seed-generated direction z(s), it evaluates
+bg(θ; B) = L(θ + σz; B) −L(θ −σz; B)
+2σ
+z,
+(10)
+or equivalently the projected scalar
+gproj = ℓ+ −ℓ−
+2σ
+,
+ℓ+ = L(θ + σz(s); B),
+ℓ−= L(θ −σz(s); B),
+(11)
+followed by the in-place update θ
+←
+θ −
+η gproj z(s). This design avoids storing activations
+or full perturbation tensors, but because each step
+uses only one direction, reducing estimator vari-
+ance by averaging more directions increases for-
+ward cost linearly.
+B.2
+Flipout for Pseudo-Independent
+Per-Example Perturbations
+Flipout (Wen et al., 2018) addresses the inefficiency
+of sharing one weight perturbation across an entire
+mini-batch. For a linear layer with weight matrix
+W ∈Rdout×din, it samples a shared base perturba-
+tion U and constructs an effective perturbation for
+example i as
+∆Wi = U ⊙(ris⊤
+i ),
+(12)
+where ri ∈{±1}dout and si ∈{±1}din are indepen-
+dent sign vectors. Stacking a mini-batch of activa-
+tions into X, and the sign vectors into matrices R
+and S, yields the vectorized form
+Y = ϕ
+ XW +
+ (X ⊙S)U
+
+⊙R
+
+,
+(13)
+which avoids materializing B separately perturbed
+weight matrices while still producing pseudo-
+independent example-level perturbations. GRZO
+uses this construction to obtain B perturbation-
+induced loss signals within the same two-forward-
+pass budget used by MeZO.
+C
+Comparison of ZO Fine-Tuning
+Methods
+Table 4 compares representative zeroth-order fine-
+tuning methods across four dimensions:
+per-
+step forward-pass count, extra memory relative
+to MeZO, variance reduction mechanism, and
+whether backpropagation is required.
+D
+Detailed Experimental Settings
+Hardware.
+All experiments are conducted on
+servers equipped with 8× NVIDIA A100 (40 GB)
+or 8× NVIDIA A6000 (48 GB) GPUs.
+Each
+Llama3-8B or OPT-13B fine-tuning run on a single
+task takes approximately 4–8 hours of wall-clock
+time on one such node, and longer for the quantized
+variants.
+Aggregation.
+All accuracy and loss numbers re-
+ported in this paper are means across 3 runs (differ-
+ent random seeds) per task-method configuration.
+Implementation.
+All experiments use PyTorch
+with the Hugging Face transformers library
+and standard model checkpoints (roberta-large,
+meta-llama/Llama-3-8B,
+facebook/opt-13b).
+LoRA adapters are implemented via the peft li-
+brary; AdamW is from torch.optim. F1 scorers
+for SQuAD and DROP follow the official scripts
+from the respective dataset releases.
+RoBERTa-large.
+We follow the experimental
+protocol of Malladi et al. (2023a) exactly, includ-
+ing data sampling, evaluation splits, and prompt
+templates. Each task uses k=512 labeled examples
+per class.
+Llama3-8B and OPT-13B.
+Each task is trained
+on 1,000 examples (200 for CB, 350 for COPA),
+with a held-out development set of 500 examples
+used for learning rate selection and a test set of
+up to 1,000 examples. We train for 20,000 steps
+with a linear warmup over 500 steps and a constant
+learning rate thereafter. The batch size is 16 and
+
+
+Algorithm 1 GRZO (Group-Relative Zeroth-Order Optimization)
+Require: Parameters θ = {W(ℓ)}; scale σ; batch size B; steps T; learning rates {ηt}; ϵ > 0
+1: for t = 1, . . . , T do
+2:
+Sample Bt; draw per-example sign vectors {(r(ℓ)
+i , s(ℓ)
+i )} and layer seeds {seed(ℓ)}
+3:
+for each layer ℓdo
+▷Fused forward: two forward passes, per-example perturbations
+4:
+Regenerate U(ℓ) from seed(ℓ);
+P(ℓ)
+i
+←((Xi ⊙S(ℓ)
+i ) U(ℓ)) ⊙R(ℓ)
+i
+5:
+Xi ←CONCAT
+ ϕ(XiW(ℓ)+σP(ℓ)
+i ), ϕ(XiW(ℓ)−σP(ℓ)
+i )
+
+6:
+end for
+7:
+δi ←ℓ+
+i −ℓ−
+i
+for all i = 1, . . . , B
+▷Group-relative normalization
+8:
+s ←
+q
+1
+B
+P
+i(δi−¯δ)2 with ¯δ = 1
+B
+P
+i δi;
+ai ←δi/(s+ϵ)
+9:
+for each layer ℓdo
+▷Seed-regenerated weight update
+10:
+Regenerate U(ℓ) from seed(ℓ);
+¯M(ℓ) ←1
+B
+P
+i ai r(ℓ)
+i (s(ℓ)
+i )⊤
+11:
+W(ℓ) ←W(ℓ) −ηt
+2σ U(ℓ) ⊙¯M(ℓ)
+12:
+end for
+13: end for
+Method
+Fwd passes/step
+Extra memory vs. infer-
+ence
+Variance reduction
+BP-free Update space
+MeZO
+(Malladi
+et al., 2023a)
+2
+none (inference level)∗
+—
+✓
+Full param
+HiZOO (Zhao et al.,
+2025a)†
+3
+fp32 diagonal Hessian
+Curvature precondition-
+ing
+✓
+Full param
+MeZO-SVRG (Gau-
+tam et al., 2024)‡
+2+
+periodic
+sweep
+reference copy + full-batch
+est.
+SVRG control variates
+✓
+Full param
+FZOO (Dang et al.,
+2026)§
+N+1 (one-sided) activations from N parallel
+fwds
+N indep. directions
+✓
+Full param
+Sparse-MeZO (Liu
+et al., 2025a)
+2
+mask + mutation
+Reduced update dimen-
+sion
+✓
+Sparse subset
+LOZO (Chen et al.,
+2025)
+2
+inherits MeZO mutation
+Low-rank subspace con-
+straint
+✓
+Low-rank
+LoRA + Adam (Hu
+et al., 2022)
+2 (fwd+bwd)
+full-net activations + Adam
+state on adapter
+—
+×
+Low-rank
+adapter
+GRZO (ours)
+2
+none (inference level)∗∗
+B pseudo-indep. direc-
+tions per step
+✓
+Full param
+Table 4: Comparison of representative ZO fine-tuning methods, listing the qualitative source of each method’s extra
+memory; quantitative measurements appear in Appendix E. ∗We profile MeZO with a fully in-place perturb–restore–
+update implementation, which reaches the inference floor. †HiZOO uses one extra forward per step and stores an
+fp32 diagonal Hessian. ‡MeZO-SVRG additionally performs periodic full-dataset sweeps. §Parallel FZOO runs
+N perturbed forwards concurrently; a sequential variant trades activation memory for N× wall-clock. ∗∗GRZO
+applies perturbations via forward pre-hooks, so at most one layer’s perturbation is live at a time; it reaches the same
+inference floor while providing B directions rather than one.
+we use FP16 precision. The perturbation scale is
+σ=10−3. Learning rates for GRZO are selected
+from {1e-7, 3e-7, 5e-7} based on development set
+accuracy; baseline settings follow their respective
+sources (Malladi et al., 2023a; Dang et al., 2026).
+Perturbed Parameters.
+We apply full-parameter
+zeroth-order fine-tuning: all learnable parame-
+ters are perturbed, including linear projection
+weights (sign-factorized), embedding matrices
+(sparse row-wise perturbation indexed by ac-
+tive tokens), and normalization layer parameters
+(LayerNorm/RMSNorm). This matches the full-
+parameter MeZO setting.
+Prompts and Task Formulation.
+We adopt
+the same prompt templates as Malladi et al.
+(2023a). For multiple-choice tasks (CB, COPA,
+WiC, BoolQ, MultiRC), inference uses candidate
+log-likelihood scoring: each candidate is appended
+to the prompt and the candidate with the highest
+mean per-token log-likelihood is selected. During
+
+
+training, we apply teacher forcing on the correct
+candidate only, computing the loss solely on candi-
+date tokens while excluding prompt tokens.
+Hyperparameters.
+Tables 5 and 6 summarize
+the hyperparameter settings for all methods. For all
+methods, learning rates are selected by grid search
+on the development set; the best value per task
+is reported. Adam and LoRA use AdamW with
+β1=0.9, β2=0.999.
+Adam (FO) and LoRA (FO) hyperparameters
+follow Malladi et al. (2023a) and prior work.
+E
+Detailed Time and Memory Breakdown
+This appendix tabulates the per-step wall-clock de-
+composition and peak GPU memory measurements
+that underlie Section 5.2 and Figure 5. All num-
+bers are from the same production profile: Llama-
+3-8B (fp16), RTE, batch size B=16, 4×A100-
+40GB, mean of 80 samples (20 steps × 4 ranks).
+In Table 7, Forward sums the per-step forward
+passes (two standard for MeZO-family; two fused-
+perturbation for GRZO-family); Perturb/Setup
+covers perturbation handling (three in-place oper-
+ations for MeZO-family; per-Linear sign-vector
+and base-noise setup for GRZO-family); Update is
+the weight-update step; Other is the residual (loss
+reduce + HF Trainer/DDP overhead).
+Observations.
+Two patterns dominate.
+First,
+MeZO-family in-place perturbation cost scales
+steeply with the variant’s per-parameter work—
+LOZO (1.32×), Sparse-MeZO (1.64×), QuZO
+(3.78×) over plain MeZO—because each variant
+traverses all ∼8B parameters during perturb, re-
+store, and update. GRZO removes this scaling
+by representing each per-example perturbation as
+B(dout+din) int-8 sign vectors per layer rather
+than a per-parameter modification; consequently
+the GRZO-family update step is uniformly 82 ms
+across all four pairings, and combined-variant per-
+turb/setup cost is ≤270 ms. Second, on mem-
+ory, what separates the rows of Table 8 is the
+variant’s own scratch storage, not the choice of
+ZO core: vanilla and LO-GRZO sit within 0.7%
+of the inference floor, whereas Sparse-GRZO and
+Qu-GRZO carry the sparse mask and quantization
+buffers of their paired variant. Pairwise, GRZO
+costs +0.08 GB over MeZO on the vanilla and
+LOZO pairings and is 0.33 and 1.52 GB cheaper
+on the Sparse and quantized pairings, where avoid-
+ing a mutated weight copy alongside the variant’s
+own buffers pays off.
+What the B Directions Cost.
+Implemented at
+their respective optima, MeZO and GRZO both
+reach the inference floor, so the question Table 8
+answers is not which core is cheaper but what the
+extra B−1 directions cost: +0.08 GB, or 0.5%.
+Two mechanisms hold it there. Each layer’s per-
+turbed weight is constructed transiently inside a
+forward pre-hook and freed before the next layer
+runs, so at most one layer’s perturbation is live
+at any moment regardless of depth; and the sign
+factorization compresses all per-example variation
+into B(dout+din) int-8 sign vectors per layer, so the
+per-layer state of the B-direction estimator matches
+that of a single-direction one. Neither term scales
+with B× the parameter count, which is what a
+naive B-direction estimator would pay. The LOZO
+pairing reproduces this exactly: +0.04 GB for
+LOZO and +0.12 GB for LO-GRZO over the floor,
+again +0.08 GB for the extra directions. Sparse
+and quantized pairings are instead dominated by the
+variant’s own per-parameter scratch storage, which
+is common to both families rather than attributable
+to the ZO core.
+Caveat:
+FZOO
+Variant
+Ambiguity.
+FZOO (Dang et al., 2026) admits both se-
+quential and batched-parallel perturbation variants
+with substantially different wall-clock and memory
+profiles (the latter trading O(N) activation mem-
+ory for near-MeZO wall-clock). Reporting either
+single number would mischaracterize the method,
+and the choice is implementation-dependent rather
+than algorithmic. We therefore restrict the FZOO
+comparison to accuracy, which is independent of
+the parallel/sequential choice.
+Caveat: QuZO and Qu-GRZO Profile Numbers.
+The peak-memory and per-step wall-clock num-
+bers reported by Zhou et al. (2025) for QuZO (their
+Tables 4 and 5; Appendix C) come from a Cutlass
+INT8 kernel that stores weights in packed int4/int8
+format and dispatches GEMMs onto integer Ten-
+sor Core paths; this kernel is not part of the public
+release. The released code (qft mode) simulates
+low-bit fine-tuning by fake-quantizing weights in-
+side each forward pass while retaining fp16 stor-
+age and fp16 compute, and our QuZO and Qu-
+GRZO implementations follow the same paradigm.
+Profiling either method on A100 in fp16 therefore
+captures fake-quant overhead, not the weight foot-
+print and INT8-GEMM throughput that drive the
+
+
+Table 5: Hyperparameter settings for RoBERTa-large (k=512).
+Method
+Hyperparameter
+Value
+MeZO
+Batch size
+64
+Learning rate
+{1e−7, 5e−7, 1e−6}
+Perturbation σ
+1e−3
+Weight decay
+0
+FZOO
+Batch size
+64
+Learning rate
+{1e−5, 1e−4, 5e−4}
+Perturbation σ
+1e−3
+Weight decay
+0
+GRZO (Ours)
+Batch size
+64
+Learning rate
+{1e−6, 1e−5, 5e−5}
+Perturbation σ
+1e−3
+Weight decay
+0
+Table 6: Hyperparameter settings for Llama3-8B and OPT-13B.
+Method
+Hyperparameter
+Llama3-8B
+OPT-13B
+MeZO
+Batch size
+16
+16
+Learning rate
+{1e−7, 1e−6, 1e−5}
+{1e−7, 1e−6, 1e−5}
+Perturbation σ
+1e−3
+1e−3
+Weight decay
+0
+0
+Training steps
+20,000
+20,000
+FZOO
+Batch size
+16
+16
+Learning rate
+{1e−5, 5e−5, 1e−4}
+{1e−5, 5e−5, 1e−4}
+Perturbation σ
+1e−3
+1e−3
+Weight decay
+0
+0
+Training steps
+20,000
+20,000
+GRZO (Ours)
+Batch size
+16
+16
+Learning rate
+{1e−7, 3e−7, 5e−7}
+{1e−7, 3e−7, 5e−7}
+Perturbation σ
+1e−3
+1e−3
+Weight decay
+0
+0
+Training steps
+20,000
+20,000
+Table 7: Per-step wall-clock breakdown (ms) across all profiled methods. Totals are production measurements;
+column definitions are given in the text above.
+Method
+Forward
+Perturb/Setup
+Update
+Other
+Total
+MeZO family (in-place perturbation, two forward passes)
+MeZO
+243
+318
+229
+0.1
+790
+LOZO
+243
+421
+268
+0.1
+932
+Sparse-MeZO
+216
+520
+292
+0.1
+1028
+QuZO
+243
+1203
+538
+0.1
+1984
+GRZO family (fused per-example perturbation, two forward passes)
+GRZO
+712
+50
+82
+129
+973
+LO-GRZO
+713
+61
+82
+134
+990
+Sparse-GRZO
+702
+170
+82
+235
+1189
+Qu-GRZO
+709
+208
+82
+1567
+2566
+deployment numbers of Zhou et al. (2025); the
+QuZO and Qu-GRZO rows in Tables 7–8 should
+be read as fake-quant simulation, not as compara-
+ble to QuZO’s Table 5. We therefore omit QuZO
+and Qu-GRZO from the cross-variant memory and
+time claim in Section 5.3. Their accuracy entries in
+Table 3 apply paper Algorithm 1 with identical W8
+weight and perturbation quantization to both meth-
+
+
+Table 8: Peak GPU memory per step (GB), same setup as Table 7. The forward-only inference peak is 17.74 GB;
+Over floor = peak −inference floor, in GB and as a percentage. MeZO-family methods are profiled with fully
+in-place implementations.
+Method
+Peak (GB)
+Over floor
+GB
+%
+Forward-only inference
+17.74
+—
+—
+MeZO family
+MeZO
+17.74
++0.00
+0.0
+LOZO
+17.78
++0.04
+0.2
+Sparse-MeZO
+24.64
++6.90
+38.9
+QuZO
+20.66
++2.92
+16.5
+GRZO family
+GRZO
+17.82
++0.08
+0.5
+LO-GRZO
+17.86
++0.12
+0.7
+Sparse-GRZO
+24.31
++6.57
+37.0
+Qu-GRZO
+19.14
++1.40
+7.9
+0
+5k
+10k
+15k
+20k
+Training Steps
+0.2
+0.4
+0.6
+0.8
+1.0
+Training Loss
+Llama3-8B-SQuAD
+Sparse-MeZO
+GRZO
+Sparse-GRZO
+0
+5k
+10k
+15k
+20k
+Training Steps
+0.4
+0.6
+0.8
+1.0
+Llama3-8B-SQuAD
+LOZO
+GRZO
+LO-GRZO
+0
+5k
+10k
+15k
+20k
+Training Steps
+0.4
+0.6
+0.8
+1.0
+Llama3-8B-SQuAD
+QuZO
+GRZO
+Qu-GRZO
+0
+5k
+10k
+15k
+20k
+Training Steps
+0.4
+0.5
+0.6
+0.7
+Training Loss
+Llama3-8B-BoolQ
+Sparse-MeZO
+GRZO
+Sparse-GRZO
+0
+5k
+10k
+15k
+20k
+Training Steps
+0.4
+0.5
+0.6
+0.7
+Llama3-8B-BoolQ
+LOZO
+GRZO
+LO-GRZO
+0
+5k
+10k
+15k
+20k
+Training Steps
+0.4
+0.5
+0.6
+0.7
+Llama3-8B-BoolQ
+QuZO
+GRZO
+Qu-GRZO
+Figure 8: Per-variant GRZO+X vs MeZO+X training-loss curves on Llama3-8B. Left: SQuAD. Right: BoolQ.
+ods and remain apples-to-apples. Within the fake-
+quant regime on A100, Qu-GRZO is still empiri-
+cally more memory-efficient than QuZO (though
+29% slower per step, the largest per-step premium
+of the four pairings); this memory advantage stems
+from forward-hook streaming rather than storage
+precision, and would persist or amplify on true
+low-bit hardware.
+F
+GRZO-combined Variants
+Convergence Examples
+Figure 8 shows per-task training-dynamics views
+of GRZO+X versus its paired MeZO variants and
+vanilla GRZO baseline on SQuAD and BoolQ
+(Llama3-8B).
+G
+Batch Size Sensitivity
+Figure 9 shows training loss curves for GRZO
+across batch sizes B ∈{4, 8, 16, 32} on two tasks:
+SST-2 (Llama3-8B) and COPA (OPT-13B). The
+results corroborate the theoretical prediction in Sec-
+tion 5.4: the group-relative normalizer requires a
+stable within-batch loss standard deviation s to pro-
+duce reliable advantage weights, and this stability
+breaks down at very small batch sizes.
+H
+Alignment with the True Gradient
+We compare each single ZO gradient estimate
+against the exact backpropagation gradient on one
+pretrained Llama3-8B decoder block (218M pa-
+
+
+0
+5k
+10k
+15k
+20k
+0.2
+0.4
+0.6
+0.8
+1.0
+Training Loss
+BS=4
+BS=8
+BS=16
+BS=32
+0
+5k
+10k
+15k
+20k
+0.2
+0.4
+0.6
+0.8
+BS=4
+BS=8
+BS=16
+BS=32
+Training Steps
+Figure 9: Batch size sensitivity of GRZO. Left: Llama3-
+8B/SST-2. Right: OPT-13B/COPA. B=4 diverges;
+B=8 unstable; B≥16 converges stably.
+rameters), over 3,000 paired trials per batch size.
+Table 9 reports the cosine similarity between the es-
+timate and the true gradient. In 218M dimensions
+the absolute cosines are small for both methods, but
+GRZO’s grows with B while MeZO’s is flat, which
+is the behaviour predicted by (9): MeZO draws one
+direction regardless of B, whereas GRZO draws
+one per example. On the same block, the mean
+pairwise cosine between per-example gradients is
+c = 0.83, which by (9) gives Beff ≈13 at B=16.
+Table 9: Cosine similarity to the exact backpropagation
+gradient on a Llama3-8B decoder block (218M param-
+eters), in units of 10−5, mean ± standard error over
+3,000 paired trials per B.
+B
+GRZO
+MeZO
+Ratio
+1
+5.280 ± 0.072
+5.420 ± 0.073
+0.97
+4
+11.87 ± 0.091
+5.330 ± 0.074
+2.23
+8
+17.21 ± 0.094
+5.329 ± 0.075
+3.23
+16
+24.51 ± 0.096
+5.346 ± 0.075
+4.58
+32
+34.80 ± 0.099
+5.339 ± 0.075
+6.52
+I
+Effect of Quantization on the
+Loss-Difference Scale
+To separate the effect of quantization on the loss
+differences from its effect on the update, we run
+a controlled MLP probe (B=16, 20k trials) with
+and without W4 weight quantization. Quantiza-
+tion raises the dispersion of the per-example loss
+differences from std(δ) = 0.0119 to 0.0493, a
+factor of 4.15. Table 10 reports how this propa-
+gates to the mean update norm for the MeZO esti-
+mator, the unnormalized canonical estimator, and
+GRZO. MeZO and the canonical estimator scale by
+4.13× and 4.15× respectively, matching the dis-
+persion increase; GRZO changes by 1.00×, since
+the group-relative weights ai = δi/(s + ϵ) divide
+by a within-batch standard deviation that is inflated
+by the same factor.
+Table 10: Mean update norm with and without W4
+weight quantization, on a controlled MLP probe (B=16,
+20k trials).
+Estimator
+No quant.
+W4
+Change
+MeZO
+66.6
+274.8
+4.13×
+Canonical (unnorm.)
+75.6
+313.9
+4.15×
+GRZO
+13.42
+13.44
+1.00×
+
+
+J
+Unbiasedness and Smoothing Bias of GRZO
+J.1
+Estimator Definition and Scope
+Joint Parameterization.
+GRZO perturbs all trainable blocks at every step, and each loss difference δi
+is produced by perturbing them simultaneously. The analysis is therefore carried out on the concatenated
+parameter vector rather than one block at a time; Appendix J.8 explains why a per-block treatment is
+unavailable. Let
+θ =
+ vec(W(1)), . . . , vec(W(L))
+
+∈RD,
+(14)
+with D = PL
+ℓ=1 D(ℓ)
+outD(ℓ)
+in the total number of perturbed parameters, and for each example i ∈{1, . . . , B}
+let
+zi =
+ z(1)
+i , . . . , z(L)
+i
+
+,
+z(ℓ)
+i
+= vec
+ U(ℓ)⊙(r(ℓ)
+i (s(ℓ)
+i )⊤)
+
+,
+(15)
+with an independent base U(ℓ) per block and independent Rademacher sign pairs (r(ℓ)
+i , s(ℓ)
+i ) per block and
+example. Writing u ∈RD for the concatenated base entries and vi ∈{±1}D for the concatenated sign
+pattern, (15) reads compactly as zi = u ⊙vi. Every result below uses only this form, so all statements
+hold verbatim for a single layer (L=1, D = DoutDin).
+The two-sided losses and their differences are
+ℓ±
+i := ℓ(θ ± σzi; ξi),
+δi := ℓ+
+i −ℓ−
+i .
+(16)
+Canonical Two-Sided ZO Estimator.
+The standard (canonical) two-sided estimator is
+bgcan(θ) :=
+1
+2σB
+B
+X
+i=1
+δi zi.
+(17)
+This serves as the theoretical baseline from which GRZO departs.
+GRZO Estimator (Group-Relative Normalization).
+GRZO computes the within-batch standard
+deviation
+s =
+v
+u
+u
+t 1
+B
+B
+X
+i=1
+(δi −¯δ)2,
+¯δ = 1
+B
+B
+X
+i=1
+δi,
+(18)
+defines group-relative weights ai := δi / (s + ϵ), and forms
+bgGRZO(θ) :=
+1
+2σB
+B
+X
+i=1
+ai zi.
+(19)
+The scaling by 1/(s + ϵ) makes the update invariant to the magnitude of {δi}, analogous to advantage
+normalization in GRPO (Shao et al., 2024). Because two-sided finite differences satisfy E[δi] = 0 by
+symmetry of zi ↔−zi, no explicit mean baseline is subtracted from the numerator.
+J.2
+Marginal Distribution of Flipout Perturbations
+We only need the marginal distribution of zi for unbiasedness. Let U have i.i.d. entries Ujk and let
+ri ∈{±1}Dout, si ∈{±1}Din be independent Rademacher vectors. Then each coordinate of zi is of the
+form
+(zi)(j,k) = Ujk · (ri)j · (si)k,
+(20)
+i.e., a sign flip of Ujk.
+Gaussian Base Noise (Exact).
+If Ujk ∼N(0, 1), then (zi)(j,k) ∼N(0, 1) as well, because multiplying
+a standard normal by an independent ±1 does not change its distribution. Hence zi ∼N(0, ID)
+marginally.
+
+
+Rademacher Base Noise (Isotropic, Symmetric).
+If Ujk ∼Rad(±1), then (zi)(j,k) ∼Rad(±1)
+marginally. In either case, zi is symmetric (zi
+d= −zi) and isotropic (E[zi] = 0, E[ziz⊤
+i ] = ID).
+J.3
+Unbiasedness w.r.t. a Smoothed Objective (Gaussian Case: Exact)
+In the Gaussian case, define the Gaussian-smoothed population objective
+Fσ(θ) := Eu∼N(0,ID)
+
+F(θ + σu)
+
+.
+(21)
+By Stein’s identity, we have
+∇Fσ(θ) = 1
+σ Eu
+
+F(θ + σu) u
+
+.
+(22)
+Using symmetry of the Gaussian, u d= −u, we obtain the antithetic form:
+∇Fσ(θ) = 1
+2σ Eu
+h F(θ + σu) −F(θ −σu)
+
+u
+i
+.
+(23)
+Now consider a single-example objective fi(θ) := Eξi[ℓ(θ; ξi)]. If zi ∼N(0, ID) marginally (Ap-
+pendix J.2), then applying (23) to fi yields
+Ezi
+fi(θ + σzi) −fi(θ −σzi)
+2σ
+zi
+
+= ∇fi,σ(θ),
+(24)
+where fi,σ is the Gaussian smoothing of fi.
+Taking expectation over the mini-batch sampling and averaging over i, linearity of expectation gives
+the unbiasedness of the canonical estimator:
+E
+bgcan(θ)
+
+= ∇Fσ(θ).
+(25)
+GRZO as Self-Normalized Estimator.
+GRZO applies a positive self-normalization to the canonical
+estimator. Since ai = δi/(s + ϵ), the estimator factors as
+bgGRZO(θ) =
+1
+s + ϵ ·
+1
+2σB
+B
+X
+i=1
+δi zi =
+1
+s + ϵ · bgcan(θ).
+(26)
+The scalar 1/(s + ϵ) depends on {zi}B
+i=1 through {δi}; it is therefore random and correlated with bgcan,
+and cannot be factored out of the expectation or absorbed into the learning rate by taking expectations.
+Equivalently, the GRZO update can be written as θt+1 = θt −˜ηt bgcan(θt) with a random effective step
+size ˜ηt := ηt/(st +ϵ), paralleling the FZOO (Dang et al., 2026) convergence framing. Rather than assume
+that s concentrates, we bound its finite-batch effect directly in Appendix J.6.6: with c⋆= 1/(s⋆+ ϵ),
+s2
+⋆= E[s2], Lemma 3 and Corollary 1 give
+E
+bgGRZO(θ)
+
+= c⋆
+ 1 + O(B−1+d−1
+eff )
+
+∇Fσ(θ) + O(σ2).
+(27)
+GRZO is thus direction-preserving up to an explicit finite-batch correction that vanishes as B grows, and
+the convergence analysis (Appendix J.7) runs on the effective step size ˜η = η c⋆with this correction
+carried through the constants.
+J.4
+Taylor Expansion View (General Symmetric Isotropic Directions)
+This subsection provides an alternative derivation via Taylor expansion, which applies to any symmetric
+isotropic direction distribution (including Rademacher).
+Assume f(θ) is three-times differentiable and its third derivative tensor is bounded:
+∥∇3f(θ)∥op ≤ρ,
+∀θ.
+(28)
+
+
+For a fixed direction z, a third-order Taylor expansion gives
+f(θ + σz) = f(θ) + σ⟨∇f(θ), z⟩+ σ2
+2 z⊤∇2f(θ) z + σ3
+6 ∇3f(θ)[z, z, z] + O(σ4∥z∥4),
+(29)
+f(θ −σz) = f(θ) −σ⟨∇f(θ), z⟩+ σ2
+2 z⊤∇2f(θ) z −σ3
+6 ∇3f(θ)[z, z, z] + O(σ4∥z∥4).
+(30)
+Subtracting,
+f(θ + σz) −f(θ −σz) = 2σ⟨∇f(θ), z⟩+ σ3
+3 ∇3f(θ)[z, z, z] + O(σ5∥z∥5).
+(31)
+Plugging (31) into the two-sided estimator for a single direction,
+f(θ + σz) −f(θ −σz)
+2σ
+z = ⟨∇f(θ), z⟩z + σ2
+6 ∇3f(θ)[z, z, z] z + O(σ4∥z∥6).
+(32)
+Taking expectation over a symmetric isotropic z with E[zz⊤] = I yields
+E
+
+⟨∇f(θ), z⟩z
+
+= E[zz⊤]∇f(θ) = ∇f(θ).
+(33)
+For the remainder, symmetry implies cancellation of odd moments and (28) implies
+E
+σ2
+6 ∇3f(θ)[z, z, z] z
+ ≤σ2
+6 ρ E∥z∥4 = O(σ2).
+(34)
+Therefore,
+E
+f(θ + σz) −f(θ −σz)
+2σ
+z
+
+= ∇f(θ) + O(σ2).
+(35)
+Averaging over examples yields E[bgcan(θ)] = ∇F(θ) + O(σ2).
+J.5
+Smoothing Bias: Smoothed vs. Original Gradient
+We bound ∥∇Fσ(θ) −∇F(θ)∥. Assume ∇2F is ρ-Lipschitz (equivalently, (28) holds for F). Then for
+any u,
+∇F(θ + σu) = ∇F(θ) + ∇2F(θ) σu + R(θ, u),
+∥R(θ, u)∥≤ρ
+2σ2∥u∥2.
+(36)
+Taking expectation over u ∼N(0, ID) (or any symmetric isotropic distribution), the linear term vanishes
+since E[u] = 0, giving
+∥∇Fσ(θ) −∇F(θ)∥= ∥Eu[∇F(θ + σu)] −∇F(θ)∥= ∥Eu[R(θ, u)]∥≤ρ
+2σ2 E∥u∥2.
+(37)
+For Gaussian u ∼N(0, ID), E∥u∥2 = D, hence
+∥∇Fσ(θ) −∇F(θ)∥≤ρ
+2σ2D.
+(38)
+Remark (Weaker Assumption).
+If we only assume F is L-smooth (i.e., ∇F is L-Lipschitz), then one
+can obtain the weaker bound ∥∇Fσ(θ) −∇F(θ)∥≤Lσ E∥u∥= O(σ
+√
+d) for Gaussian u.
+J.6
+Second Moment and Variance Bound of GRZO
+Setup.
+Let θ ∈RD be the concatenated parameter vector of Appendix J.1. For each flattened example
+i ∈{1, . . . , B}, define the Flipout perturbation zi = vec(∆Wi) with ∆Wi = U ⊙(ris⊤
+i ) as in (15).
+Consider the two-sided loss difference δi = ℓ(θ + σzi; ξi) −ℓ(θ −σzi; ξi) and the canonical estimator
+bg(θ) := bgcan(θ) =
+1
+2σB
+B
+X
+i=1
+δi zi.
+(39)
+
+
+Assumptions for This Subsection.
+We assume:
+(i) ℓ(·; ξ) is three-times differentiable and
+∥∇3ℓ(θ; ξ)∥op ≤ρ; (ii) the per-example gradients are bounded in second moment: E∥∇ℓ(θ; ξ)∥2 ≤
+∥∇F(θ)∥2 + ν2; (iii) the base noise has i.i.d. entries with E[U2
+jk] = 1 and fourth moment m4 := E[U4
+jk]
+(Gaussian: m4 = 3, Rademacher: m4 = 1).
+J.6.1
+Key Conditional Independence
+Let u = vec(U) ∈RD and define the sign vector vi = vec(ris⊤
+i ) ∈{±1}d. Then
+zi = u ⊙vi.
+(40)
+Since {(ri, si)}B
+i=1 are independent across i, the sign vectors {vi}B
+i=1 are independent across i. Therefore:
+Lemma 2 (Conditional independence and moments). Conditioned on U (equivalently, on u), the pertur-
+bations {zi}B
+i=1 are independent. Moreover,
+E[zi | U] = 0,
+E[ziz⊤
+i | U] = diag(u2) =: ΛU,
+E[ziz⊤
+j | U] = 0 (i̸ = j).
+Unconditionally, E[ziz⊤
+i ] = ID.
+Proof. Given U, each coordinate satisfies (zi)k = uk(vi)k with E[(vi)k] = 0 and E[(vi)k(vi)k′] = 0 for
+k̸ = k′ (factorized Rademacher signs). Independence across i follows from independence of {vi}. □
+J.6.2
+Taylor Reduction from Perturbation Products to Quadratic Forms
+Fix ξi and denote gi := ∇θℓ(θ; ξi). By the third-order Taylor expansion (see Appendix J.4), for each i
+there exists a remainder Ri such that
+δi = 2σ⟨gi, zi⟩+ Ri,
+|Ri| ≤ρ
+3σ3∥zi∥3.
+(41)
+Plugging into δizi gives the decomposition
+δizi = 2σ
+ ⟨gi, zi⟩zi
+
+|
+{z
+}
+:=qi
++ Rizi
+|{z}
+:=ei
+.
+(42)
+Hence
+bg(θ) = 1
+B
+B
+X
+i=1
+qi +
+1
+2σB
+B
+X
+i=1
+ei.
+(43)
+J.6.3
+Expanding the Estimator Second Moment: Diagonal and Cross Terms
+Conditioning convention.
+Throughout this subsubsection and the next, we compute second-moment
+expressions treating the per-example gradients gi = ∇θℓ(θ; ξi) as held fixed, i.e. all expectations are
+conditioned implicitly on {ξi}B
+i=1. The outer data expectation Eξ is applied at the final substitution step
+(59) via the standard bounded-variance bound P
+i Eξi∥gi∥2 ≤B(∥∇F(θ)∥2 + ν2) from assumption (ii).
+Inner conditional expectations E[· | U] average over the per-example sign vectors {vi} only; the outer
+expectations E[·] average additionally over U.
+We first analyze the leading term 1
+B
+P
+i qi. Using ∥P
+i ai∥2 = P
+i ∥ai∥2 + P
+i̸=j a⊤
+i aj,
+E
+
+1
+B
+B
+X
+i=1
+qi
+
+2
+= 1
+B2
+B
+X
+i=1
+E∥qi∥2 +
+1
+B2
+X
+i̸=j
+E
+
+q⊤
+i qj
+
+.
+(44)
+Diagonal Term.
+Condition on U and qi. Note that ∥zi∥2 = ∥u∥2 does not depend on vi. Moreover,
+qi = ⟨gi, zi⟩zi implies
+∥qi∥2 = (⟨gi, zi⟩)2∥zi∥2.
+Using Lemma 2 and E[(⟨gi, zi⟩)2 | U] = g⊤
+i ΛUgi = PD
+k=1 g2
+i,ku2
+k, we get
+E∥qi∥2 = E
+h
+∥u∥2 · g⊤
+i ΛUgi
+i
+=
+D
+X
+k=1
+g2
+i,k E
+
+∥u∥2u2
+k
+
+.
+(45)
+
+
+For i.i.d. coordinates with E[u2
+k] = 1 and E[u4
+k] = m4,
+E
+
+∥u∥2u2
+k
+
+= E[u4
+k] +
+X
+ℓ̸=k
+E[u2
+ℓ]E[u2
+k] = m4 + (D −1).
+(46)
+Thus
+E∥qi∥2 = (D −1 + m4) ∥gi∥2.
+(47)
+Cross Term (Second Moment).
+For i̸ = j, conditioned on U the vectors zi and zj are independent
+(Lemma 2), hence qi and qj are conditionally independent. Therefore
+E[q⊤
+i qj | U] = E[qi | U]⊤E[qj | U].
+(48)
+Moreover, E[qi | U] = E[⟨gi, zi⟩zi | U] = E[ziz⊤
+i
+| U]gi = ΛUgi. Thus, per the conditioning
+convention above (gradients gi held fixed in expectation),
+E[q⊤
+i qj] = E
+
+g⊤
+i Λ2
+Ugj
+
+=
+D
+X
+k=1
+gi,kgj,k E[u4
+k] = m4 ⟨gi, gj⟩.
+(49)
+Under i.i.d. data sampling, the subsequent outer data expectation gives Eξ[⟨gi, gj⟩] = ∥∇F(θ)∥2 for
+i̸ = j. Centering removes the part of this contribution proportional to ∥¯g∥2, but—because the B
+perturbations share one base U—not all of it: the residual reappears as the shared-base term (56) of
+Subsubsection J.6.4.
+Putting Diagonal + Cross Together.
+Combining (44), (47), and (49), we obtain
+E
+
+1
+B
+B
+X
+i=1
+qi
+
+2
+= D −1 + m4
+B2
+B
+X
+i=1
+∥gi∥2 + m4
+B2
+X
+i̸=j
+⟨gi, gj⟩
+= D −1
+B2
+B
+X
+i=1
+∥gi∥2 + m4
+B2
+
+B
+X
+i=1
+gi
+
+2
+.
+(50)
+J.6.4
+Variance via the Law of Total Variance
+The quantity above is a second moment. We now bound the variance of Q := 1
+B
+P
+i qi around its mean
+E[Q] = ¯g, where ¯g :=
+1
+B
+P
+i gi. Conditioning on the shared base U and applying the law of total
+variance,
+Var(Q) = E
+
+Var(Q | U)
+
+|
+{z
+}
+(I) per-example noise
++ Var
+ E[Q | U]
+
+|
+{z
+}
+(II) shared-base noise
+.
+(51)
+Both terms must be retained: conditioning on U removes the cross-example covariance, but the fluctuation
+of U itself is common to all B examples and is therefore not reduced by per-example averaging.
+Term (I): Per-Example Noise.
+Let ¯qi := qi −E[qi | U]. Conditioned on U, the {¯qi} are independent
+and zero-mean by Lemma 2, so for i̸ = j,
+E
+¯q⊤
+i ¯qj | U
+
+= 0,
+(52)
+and hence
+Var(Q | U) = 1
+B2
+B
+X
+i=1
+E
+
+∥¯qi∥2  U
+
+.
+(53)
+Taking the outer expectation over U and using (47) together with E∥E[qi | U]∥2 = E∥ΛUgi∥2 =
+m4∥gi∥2,
+E∥¯qi∥2 = E∥qi∥2 −E∥E[qi | U]∥2
+= (D −1 + m4)∥gi∥2 −m4∥gi∥2 = (D −1)∥gi∥2,
+(54)
+
+
+so that
+(I) = D −1
+B2
+B
+X
+i=1
+∥gi∥2.
+(55)
+This is the term that Flipout decorrelation reduces by a factor 1/B.
+Term (II): Shared-Base Noise.
+By Lemma 2, E[qi | U] = ΛUgi, so E[Q | U] = ΛU¯g with
+E[ΛU] = ID. Therefore
+(II) = E∥ΛU¯g∥2 −∥¯g∥2 =
+D
+X
+k=1
+¯g2
+k
+ E[u4
+k] −1
+
+= (m4 −1) ∥¯g∥2.
+(56)
+Term (II) carries no 1/B factor: it depends on the mini-batch only through the mean gradient ¯g.
+Remark (Gaussian vs. Rademacher).
+For Rademacher base noise m4 = 1, term (II) vanishes identi-
+cally and Var(Q) is exactly the 1/B-scaled expression (55). For Gaussian base noise m4 = 3 and term
+(II) equals 2∥¯g∥2, a floor that persists as B →∞. The degenerate case D = 1 separates the two terms
+unambiguously: (55) is then identically zero, whereas for Gaussian base noise the estimator reduces to
+¯g u2 with variance 2¯g2, which is exactly (56). Retaining term (II) is thus necessary rather than merely
+conservative.
+J.6.5
+Remainder Control and Final Bound with Explicit Dimensions
+We now incorporate the Taylor remainder ei = Rizi from (42). Using |Ri| ≤ρ
+3σ3∥zi∥3, we have
+∥ei∥2 ≤ρ2
+9 σ6∥zi∥8.
+(57)
+Hence
+E
+
+1
+2σB
+B
+X
+i=1
+ei
+
+2
+≤
+1
+4σ2B
+B
+X
+i=1
+E∥ei∥2 ≤
+1
+4σ2 · ρ2
+9 σ6 E∥z∥8 = O
+ ρ2σ4 E∥z∥8
+.
+(58)
+For Rademacher U (hence ∥z∥2 = ∥u∥2 = D deterministically), E∥z∥8 = D4. For Gaussian U, ∥u∥2 is
+χ2(D) and E∥z∥8 = E∥u∥8 = O(D4). Thus the remainder contributes O
+ ρ2σ4D4
+.
+Final Variance Bound with Explicit Dimensions.
+Writing bg = 1
+B
+P
+i qi+
+1
+2σB
+P
+i ei via (43), Young’s
+inequality ∥a+b∥2 ≤(1+τ)∥a∥2+(1+1/τ)∥b∥2 with any τ > 0, together with E∥X−EX∥2 ≤E∥X∥2,
+controls Var(bgcan) by (1 + τ) times the leading-term variance (51) plus (1 + 1/τ) times the remainder
+second moment (58). Choosing any fixed τ ∈(0, 1] (e.g. τ = 1) keeps the leading coefficient at O(1),
+and the resulting (1 + 1/τ) constant is absorbed into the O(ρ2σ4D4) remainder. Substituting terms (I)
+and (II) from (55) and (56) and taking the outer data expectation with Eξ
+P
+i ∥gi∥2 ≤B(∥∇F∥2 + ν2)
+and Eξ∥¯g∥2 = ∥∇F∥2 + ν2/B (assumption (ii) and i.i.d. sampling), we obtain the corrected bound
+Var
+ bgcan(θ)
+
+≤D −1
+B
+ ∥∇F(θ)∥2 + ν2
++ (m4 −1)
+
+∥∇F(θ)∥2 + ν2
+B
+
++ O
+ ρ2σ4D4
+.
+(59)
+The mini-batch data-sampling variance ν2/B contributed by Varξ(¯g) is dominated by (D −1)ν2/B for
+D ≥2 and is absorbed into the first term. This is Theorem 2 of the main body.
+
+
+Numerical Verification.
+Table 11 checks (59) against the empirical variance of the estimator on a
+linear objective, for which the Taylor remainder is exactly zero (2 × 105 trials per configuration). The
+corrected bound is tight in every configuration. The D=1 row isolates the shared-base term: the previous
+expression, which retained only (55), predicts zero variance, whereas the estimator reduces to ¯g u2 and
+is genuinely random. The Rademacher row shows that for m4=1 the correction is inactive and the two
+expressions coincide. The last column confirms the MeZO reference (87): at D=100 its variance is ≈101
+independently of B, while GRZO’s falls as 99/B + 2.
+Table 11: Empirical variance vs. the corrected bound (59) and the uncorrected expression (55), on a linear objective
+(ν2=0, ∥∇F∥2=1).
+D
+Base noise
+B
+Empirical
+Corrected
+Uncorrected
+MeZO
+1
+Gaussian
+any
+1.9988
+2.0000
+0.0000
+2.018
+100
+Gaussian
+16
+8.197
+8.1875
+6.1875
+100.99
+100
+Gaussian
+64
+3.550
+3.5469
+1.5469
+100.99
+100
+Rademacher
+64
+1.5469
+1.5469
+1.5469
+99.30
+J.6.6
+Finite-Batch Effect of Group-Relative Normalization
+The bound (59) is for the canonical estimator. The implemented estimator factors as
+bgGRZO(θ) =
+1
+2σB
+B
+X
+i=1
+δi
+s + ϵ zi =
+1
+s + ϵ · bgcan(θ).
+(60)
+The prefactor 1/(s + ϵ) is a single global scalar, but it is random and correlated with bgcan through the
+same {δi}, so it cannot be absorbed into the learning rate by taking expectations. We instead quantify its
+finite-B effect.
+Lemma 3 (Concentration of the group-relative scale). Assume the per-example loss differences have
+finite fourth moment and let κδ = E[δ4
+i ]/(E[δ2
+i ])2, s2
+⋆= E[s2], and let deff = ∥∇F∥4/ P
+k(∂kF)4 be the
+participation ratio of the gradient. Then
+std(s)
+s⋆
+≤
+r
+κδ −1
+4B
++ O
+ d−1/2
+eff
+
+.
+(61)
+Proof. Conditioned on U, the {δi} are i.i.d. with E[δi | U] = 0 by the zi ↔−zi symmetry, so Bs2 =
+P
+i δ2
+i −B¯δ2 is a sum of B i.i.d. terms up to an O(1/B) correction, giving Var(s2 | U)/(E[s2 | U])2 =
+(κδ −1)/B + O(B−2). The delta method applied to s =
+√
+s2 yields std(s)/E[s] = 1
+2 std(s2)/E[s2] +
+O(B−1), which is the first term. The second term is the fluctuation of the conditional scale across U:
+by (41), E[δ2
+i | U] = 4σ2g⊤
+i ΛUgi + O(σ4), and VarU(g⊤ΛUg) = (m4 −1) P
+k g4
+k, so its relative
+standard deviation is √m4 −1 d−1/2
+eff
+. □
+Corollary 1 (Normalization changes constants, not rates). Let c⋆= 1/(s⋆+ ϵ) and ∆= O(B−1 + d−1
+eff ).
+Then
+E
+
+⟨∇Fσ, bgGRZO⟩
+
+= c⋆(1 + ∆) ∥∇Fσ∥2 + O(σ2),
+Var
+ bgGRZO
+
+≤c2
+⋆(1 + ∆) Var
+ bgcan
+
+.
+Proof. Write X = ⟨∇Fσ, bgcan⟩and decompose the descent-relevant error as
+E
+h X
+s + ϵ
+i
+−c⋆E[X] = Cov
+
+1
+s + ϵ, X
+
++
+
+E
+h
+1
+s + ϵ
+i
+−c⋆
+
+E[X].
+(62)
+Cauchy–Schwarz bounds the first term by std(1/(s + ϵ)) std(X); Lemma 3 gives std(1/(s + ϵ))/c⋆=
+O(B−1/2 + d−1/2
+eff
+), and std(X)/E[X] = O(B−1/2) because bgcan averages B conditionally independent
+
+
+terms, so the product is a relative O(B−1 + d−1
+eff ). A second-order expansion of 1/(s + ϵ) around s⋆
+bounds the second term by Var(s)/(s⋆+ ϵ)3, of the same relative order. Finally 1/(s + ϵ) ≤1/ϵ bounds
+all moments of the prefactor, so no tail term is lost and the same rate transfers to the second moment. □
+Corollary 1 is the formal version of Proposition 1: group-relative normalization perturbs the constants of
+(59) by a relative O(1/B) but leaves the 1/B scaling—and hence the convergence rate of Appendix J.7—
+unchanged. Because the correction grows as B decreases, it also predicts the loss of stability at small
+batch sizes observed in Appendix G.
+J.7
+Nonconvex Convergence of GRZO
+Objective and Update.
+Let F(θ) = Eξ[ℓ(θ; ξ)] be the population objective and Fσ be the smoothed
+objective induced by the (Flipout) perturbation distribution, as defined in Appendix J.3 (Gaussian case) or
+in the Taylor-based view (Appendix J.4). We analyze the GRZO update with group-relative normalization:
+θt+1 = θt −η bgt,
+bgt =
+1
+2σB
+B
+X
+i=1
+at,i zt,i,
+(63)
+where δt,i = ℓ(θt + σzt,i; ξt,i) −ℓ(θt −σzt,i; ξt,i), ¯δt =
+1
+B
+P
+i δt,i, st =
+q
+1
+B
+P
+i(δt,i −¯δt)2, and
+at,i = δt,i/(st + ϵ).
+Assumptions.
+We assume: (A1) Fσ is lower bounded by F ⋆
+σ. (A2) Fσ is L-smooth: ∥∇Fσ(θ) −
+∇Fσ(θ′)∥≤L∥θ −θ′∥. (A3) Data noise: E∥∇ℓ(θ; ξ) −∇F(θ)∥2 ≤ν2. (A4) Direction preservation
+with an explicit finite-batch correction (from (27)):
+E
+bgt | θt
+
+= ct ∇Fσ(θt) + O(σ2),
+(64)
+where, by Corollary 1, ct = c⋆(θt)
+ 1 + O(B−1 + d−1
+eff )
+
+> 0 with c⋆= 1/(s⋆+ ϵ). For the remainder
+of this section we absorb ct into the effective step size ˜η := η ct and write η for it, so that E[bgt/ct |
+θt] = ∇Fσ(θt) + O(σ2). Unlike a concentration assumption, the relative correction O(B−1 + d−1
+eff ) is
+bounded in Corollary 1 and affects only the constants below. (A5) Second-moment / variance bound (from
+Appendix J.6): there exist explicit constants Avar(θt) such that
+E
+bgt −∇Fσ(θt)
+2 ≤Avar(θt),
+(65)
+with Avar(θt) depending on (B, Din, Dout) through D is the total perturbed dimension.
+J.7.1
+One-Step Descent via Smoothness
+By L-smoothness of Fσ, for any random direction u,
+Fσ(θt+1) ≤Fσ(θt) + ⟨∇Fσ(θt), θt+1 −θt⟩+ L
+2 ∥θt+1 −θt∥2.
+(66)
+Substitute θt+1 −θt = −ηbgt:
+Fσ(θt+1) ≤Fσ(θt) −η⟨∇Fσ(θt), bgt⟩+ Lη2
+2 ∥bgt∥2.
+(67)
+Take conditional expectation given θt. After absorbing the positive scalar ct into the effective step size as
+in (A4), we may write E[bgt | θt] = ∇Fσ(θt) + bt with ∥bt∥= O(σ2) (smoothing bias only).
+E
+
+Fσ(θt+1) | θt
+
+≤Fσ(θt) −η∥∇Fσ(θt)∥2 −η⟨∇Fσ(θt), bt⟩+ Lη2
+2 E
+
+∥bgt∥2 | θt
+
+.
+(68)
+By Cauchy–Schwarz and Young’s inequality, the smoothing-bias cross term satisfies
+|η⟨∇Fσ(θt), bt⟩| ≤
+η
+2∥∇Fσ(θt)∥2 + η
+2∥bt∥2 =
+η
+2∥∇Fσ(θt)∥2 + O(ησ4),
+
+
+absorbed into the leading −η∥∇Fσ∥2 term and the O(σ2) remainder. Therefore, with effective gradient
+coefficient η
+2:
+E
+
+Fσ(θt+1) | θt
+
+≤Fσ(θt) −η
+2∥∇Fσ(θt)∥2 + Lη2
+2 E
+
+∥bgt∥2 | θt
+
++ O(ησ4).
+(69)
+Next decompose the second moment:
+E
+
+∥bgt∥2 | θt
+
+= ∥∇Fσ(θt)∥2 + E
+
+∥bgt −∇Fσ(θt)∥2 | θt
+
+.
+(70)
+Plugging (70) and (65) into (69) gives
+E
+
+Fσ(θt+1) | θt
+
+≤Fσ(θt) −η
+2
+ 1 −Lη
+
+∥∇Fσ(θt)∥2 + Lη2
+2
+Avar(θt).
+(71)
+Assuming η ≤1/(2L), we have 1 −Lη ≥1
+2 and thus
+E
+
+Fσ(θt+1) | θt
+
+≤Fσ(θt) −η
+4∥∇Fσ(θt)∥2 + Lη2
+2
+Avar(θt).
+(72)
+J.7.2
+Handling Randomness: Data Noise + ZO Noise
+We now instantiate Avar(θt) using Appendix J.6.
+From (59) (Appendix J.6), collecting the per-example and shared-base contributions into
+κ := D −1
+B
++ m4 −1,
+(73)
+we have
+Avar(θt) ≤κ ∥∇F(θt)∥2 + D + m4 −2
+B
+ν2 + CZO(D, B, σ),
+(74)
+where CZO collects the finite-difference remainder (ZO noise) terms, e.g.,
+CZO(D, B, σ) = O
+ ρ2σ4D4
+.
+(75)
+For Rademacher base noise m4 = 1 and κ = (D −1)/B exactly; for Gaussian base noise κ additionally
+carries the batch-independent floor m4 −1 = 2.
+To express everything in terms of ∇Fσ(θt), we use the smoothing bias bound (Appendix J.5): assuming
+∥∇Fσ(θ) −∇F(θ)∥≤cbiasσ2D for all θ, we have
+∥∇F(θt)∥2 ≤2∥∇Fσ(θt)∥2 + 2c2
+biasσ4D2.
+(76)
+Plug (76) into (74):
+Avar(θt) ≤2κ
+|{z}
+:=α
+∥∇Fσ(θt)∥2 + 2κc2
+biasσ4D2 + D + m4 −2
+B
+ν2 + CZO
+|
+{z
+}
+:=β
+.
+(77)
+J.7.3
+Telescoping and Average Gradient Norm Bound
+Take full expectation of (72) and sum from t = 0 to T −1:
+E[Fσ(θT )] ≤Fσ(θ0) −η
+4
+T−1
+X
+t=0
+E∥∇Fσ(θt)∥2 + Lη2
+2
+T−1
+X
+t=0
+E
+
+Avar(θt)
+
+.
+(78)
+Using the bound (77) and rearranging gives
+η
+4
+T−1
+X
+t=0
+E∥∇Fσ(θt)∥2 ≤Fσ(θ0) −E[Fσ(θT )] + Lη2
+2
+T−1
+X
+t=0
+E
+
+α∥∇Fσ(θt)∥2 + β
+
+≤Fσ(θ0) −F ⋆
+σ + Lη2α
+2
+T−1
+X
+t=0
+E∥∇Fσ(θt)∥2 + Lη2T
+2
+β.
+(79)
+
+
+Move the gradient-sum term to the left:
+η
+4 −Lη2α
+2
+ T−1
+X
+t=0
+E∥∇Fσ(θt)∥2 ≤Fσ(θ0) −F ⋆
+σ + Lη2T
+2
+β.
+(80)
+Choose step size satisfying
+η ≤min
+ 1
+2L,
+1
+4Lα
+
+= min
+ 1
+2L,
+1
+8Lκ
+
+.
+(81)
+Remark 1 (Regime condition). Since κ ≈(D −1)/B whenever D ≫B—the regime of full-parameter
+LLM fine-tuning, where D is of order 109 and B = 16—the second term is the binding constraint, and
+the admissible step size grows linearly in B. This is the step-size counterpart of the variance reduction: a
+larger batch buys both a smaller variance and a larger stable step. The bound in (82) remains meaningful
+provided ηT →∞, i.e. T = ω(Lκ) steps.
+With 2Lηα ≤1
+2, we have 1 −2Lηα ≥1
+2, hence η
+4(1 −2Lηα) ≥η
+8, and (80) yields
+1
+T
+T−1
+X
+t=0
+E∥∇Fσ(θt)∥2 ≤8
+ Fσ(θ0) −F ⋆
+σ
+
+ηT
++ 4Lη β.
+(82)
+Making β explicit in (B, D, m4).
+From (77),
+β = D + m4 −2
+B
+ν2 + 2κ c2
+biasσ4D2 + O
+ ρ2σ4D4
+,
+(83)
+with κ as in (73) and D = P
+ℓD(ℓ)
+outD(ℓ)
+in . Plugging (83) into (82) gives an explicit bound that cleanly
+separates the data noise term ν2 and the ZO noise terms (proportional to σ4).
+GRZO Normalization Effect on Convergence.
+Direct algebra gives P
+i a2
+i = B
+ 1 + (¯δ/s)2 s/(s +
+ϵ)
+2, so 1
+B
+P
+i a2
+i ≈1 at typical batch sizes provided: (i) E[st] ≫ϵ (the within-batch SD dominates the
+numerical-stability constant, so s/(s+ϵ) ≈1); and (ii) the batch is large enough that E[(¯δ/s)2] = O(1/B)
+(for two-sided ZO, E[¯δ] = 0 by symmetry, so this follows from a standard O(1/
+√
+B) CLT-type estimate
+on ¯δ). Under (i)–(ii), the update is invariant to the magnitude of {δi}. Beyond this scale invariance, the
+randomness of the normalizer is what has to be controlled, and Corollary 1 does so: it perturbs ct and
+Avar by a relative O(B−1 + d−1
+eff ), which is absorbed into the constants α and β of (77) and leaves (82)
+unchanged in form. The correction is O(1/B), so it degrades gracefully rather than abruptly as the batch
+shrinks, matching the progressive loss of stability from B=16 to B=4 in Appendix G.
+J.8
+Why the Analysis Must Be Joint Across Blocks
+Appendices J–J.7 analyze the concatenated perturbation zi ∈RD directly. This subsection records why
+that is necessary: the corresponding per-block statement is false, so the network-level result cannot be
+obtained by proving a single-layer bound and summing it over layers.
+Block-Wise Parameterization.
+Let θ = (θ(1), . . . , θ(L)) with θ(ℓ) = vec(W(ℓ)) ∈Rdℓ, dℓ=
+D(ℓ)
+outD(ℓ)
+in , and D = P
+ℓdℓ. At each step, block ℓreceives an independent base U(ℓ)
+t
+and indepen-
+dent per-example sign pairs (r(ℓ)
+t,i , s(ℓ)
+t,i ), so that zt,i = (z(1)
+t,i , . . . , z(L)
+t,i ). By Lemma 2 applied block-wise
+together with independence across blocks, zt,i is symmetric with E[zt,i] = 0 and E[zt,iz⊤
+t,i] = ID. This is
+exactly the hypothesis used in Appendices J and J.6, so Theorems 1 and 2 apply verbatim with D the total
+perturbed dimension.
+
+
+The Estimator Does Not Decompose Across Blocks.
+The squared norm of a concatenated vector is
+the sum of its per-block squared norms, so the centered second moment does split as
+E
+bgt −E[bgt | θt]
+2 =
+L
+X
+ℓ=1
+E
+bg(ℓ)
+t
+−E[bg(ℓ)
+t
+| θt]
+2.
+(84)
+What does not follow is that each summand obeys the single-layer bound with dℓin place of D. GRZO
+produces one scalar δi per example by perturbing all blocks simultaneously: by (41),
+δi = 2σ
+L
+X
+m=1
+
+g(m)
+i
+, z(m)
+i
+
++ Ri,
+(85)
+so the block-ℓestimator bg(ℓ) ∝
+ P
+m⟨g(m)
+i
+, z(m)
+i
+⟩
+
+z(ℓ)
+i
+carries the perturbations and gradients of every
+other block. Substituting a single-layer bound into (84) discards these cross-block contributions. The
+failure is visible already at L=2 with d1=d2=1: a per-block bound would predict (dℓ−1) = 0, i.e. zero
+variance, whereas bg(1) = (g1z1 + g2z2)z1 has variance at least g2
+2 contributed by the second block alone.
+Network-Level Bound.
+Working jointly instead, (59) yields the network-level bound directly:
+E
+bgcan,t −E[bgcan,t | θt]
+2
+≤D −1
+B
+ ∥∇F(θt)∥2 + ν2
++ (m4 −1)
+
+∥∇F(θt)∥2 + ν2
+B
+
++ O
+ ρ2σ4D4
+.
+(86)
+Relative to the block-wise expression, the joint treatment replaces P
+ℓ(dℓ−1) = D −L by D −1 and
+adds the shared-base term of (56). It therefore changes the decomposition and the constants, but preserves
+the 1/B scaling of the leading term—and with it the comparison against MeZO and the convergence rate
+below.
+Theorem 4 (Network-level nonconvex convergence of GRZO). Let the full parameter vector be θ =
+(θ(1), . . . , θ(L)) ∈RD with block dimensions dℓ= D(ℓ)
+outD(ℓ)
+in and D = PL
+ℓ=1 dℓthe total perturbed
+dimension. Let F(θ) = Eξ[ℓ(θ; ξ)] be the population objective and Fσ be the smoothed objective induced
+by the joint Flipout perturbation distribution.
+Consider the GRZO update with group-relative normalization:
+let ¯δt
+=
+1
+B
+P
+i δt,i, st
+=
+q
+1
+B
+P
+i(δt,i −¯δt)2, at,i = δt,i/(st + ϵ), and
+θt+1 = θt −η bgt,
+bgt =
+1
+2σB
+B
+X
+i=1
+at,i zt,i,
+where B is the batch size and δt,i = ℓ(θt + σzt,i; ξt,i) −ℓ(θt −σzt,i; ξt,i). Assume:
+(A1) Fσ is lower bounded: Fσ(θ) ≥F ⋆
+σ for all θ.
+(A2) Fσ is L-smooth.
+(A3) Data noise: E∥∇ℓ(θ; ξ) −∇F(θ)∥2 ≤ν2.
+(A4) Direction preservation: with the step size rescaled by the positive scale ct = c⋆(θt)(1 +
+O(B−1+d−1
+eff )) of Corollary 1 (cf. (27)), E[bgt | θt] = ∇Fσ(θt) + O(σ2).
+(A5) Joint Flipout construction across blocks, so that the network-level variance admits the explicit bound
+(86):
+E
+bgt −E[bgt | θt]
+2 ≤κ ∥∇F(θt)∥2 + D+m4−2
+B
+ν2 + CZO,
+with κ = D−1
+B
++ m4 −1 as in (73) and CZO = O(ρ2σ4D4) collecting the finite-difference/Taylor
+remainder (with ρ bounding the third derivative).
+
+
+Assume additionally the smoothing-bias bound ∥∇Fσ(θ) −∇F(θ)∥≤cbiasσ2D for all θ. Define
+αnet := 2κ,
+βnet := D+m4−2
+B
+ν2 + 2κ c2
+biasσ4D2 + CZO.
+Choose a constant step size
+η ≤min
+ 1
+2L,
+1
+4Lαnet
+
+= min
+ 1
+2L,
+1
+8Lκ
+
+.
+Then for any T ≥1,
+1
+T
+T−1
+X
+t=0
+E
+∇Fσ(θt)
+2 ≤8
+ Fσ(θ0) −F ⋆
+σ
+
+ηT
++ 4Lη βnet.
+Equivalently, if R ∼Unif{0, . . . , T −1}, then
+E
+∇Fσ(θR)
+2 ≤8
+ Fσ(θ0) −F ⋆
+σ
+
+ηT
++ 4Lη βnet.
+GRZO Normalization and Effective Step Size.
+The group-relative weights at,i = δt,i/(st + ϵ) have ap-
+proximate unit empirical variance ( 1
+B
+P
+i a2
+t,i ≈1), and by Corollary 1 the randomness of the normalizer
+perturbs both (A4) and (A5) by a relative O(B−1 + d−1
+eff ). The bound therefore holds with the same η
+after absorbing the positive scale c⋆into the learning rate, with that correction carried in αnet and βnet.
+Remark (Scope of Theorem).
+The theorem covers the GRZO estimator with group-relative normal-
+ization bgt =
+1
+2σB
+P
+i at,i zt,i, at,i = δt,i/(st + ϵ), which is the estimator used throughout the paper. The
+variance bound itself (Theorem 2) is stated for the canonical estimator bgcan; Corollary 1 transfers it to
+the normalized estimator at the cost of a relative O(B−1 + d−1
+eff ) in the constants. The O(σ2) smoothing
+remainder in (A4) is the only residual bias.
+Remark (Comparison with MeZO).
+At the same batch size, MeZO draws a single direction z and
+evaluates the batch-mean loss, so its estimator is ⟨¯g, z⟩z and the derivation of Appendix J.6.4 with B=1
+and gi replaced by ¯g gives
+Var(bgMeZO) = (D + m4 −2) ∥¯g∥2 →(D+m4−2)
+
+∥∇F∥2 + ν2
+B
+
+(87)
+after the outer data expectation. MeZO therefore already averages the data noise over the mini-batch, and
+it is the directional noise that GRZO additionally averages; comparing against an O(D∥∇F∥2 + Dν2)
+bound would overstate the gain by attributing to MeZO a batch size of one. With r = ν2/∥∇F∥2, dividing
+(87) by (59) at the Rademacher default (m4=1) gives the ratio
+Var(bgMeZO)
+Var(bgcan)
+≈B + r
+1 + r
+= cB + (1 −c) =: Beff,
+(88)
+where c = 1/(1 + r) is the mean pairwise cosine between per-example gradients, since E⟨gi, gj⟩=
+∥∇F∥2 and E∥gi∥2 = ∥∇F∥2 + ν2 for i̸ = j. The reduction is thus B-fold when per-example gradients
+are aligned and degrades smoothly to no reduction when they are mutually orthogonal, which is the
+precise content of the Beff used in Section 4.
+
+
+K
+LLM Usage
+Large language models were used only as writing
+assistants for minor grammar and phrasing polish
+on author-drafted text. They played no role in re-
+search conception, experimental design, or interpre-
+tation of results. All technical content and claims
+are the authors’ own and were independently veri-
+fied.

@@ -1,0 +1,3519 @@
+Universally Empowering Zeroth-Order Optimization via Adaptive
+Layer-wise Sampling
+Fei Wang1,2, Li Shen3,5,*, Liang Ding4, Chao Xue2, Ye Liu1, Changxing Ding1,*
+1South China University of Technology, 2JD Explore Academy,
+3Shenzhen Campus of Sun Yat-sen University, 4University of Sydney,
+5Center for AI Theoretical Foundation and Systems, Shenzhen Loop Area Institute
+ft_feiw@mail.scut.edu.cn, chxding@scut.edu.cn
+Abstract
+Zeroth-Order optimization presents a promis-
+ing memory-efficient paradigm for fine-tuning
+Large Language Models by relying solely on
+forward passes. However, its practical adoption
+is severely constrained by slow wall-clock con-
+vergence and high estimation variance. In this
+work, we dissect the runtime characteristics of
+ZO algorithms and identify a critical system
+bottleneck where the generation of perturba-
+tions and parameter updates accounts for over
+40% of the training latency. We argue that the
+standard uniform exploration strategy is funda-
+mentally flawed as it fails to account for the
+heterogeneous sensitivity of layers in deep net-
+works, resulting in computationally wasteful
+blind searches. To address this structural mis-
+match, we propose AdaLeZO, an Adaptive
+Layer-wise ZO optimization framework. By
+formulating the layer selection process as a
+non-stationary Multi-Armed Bandit problem,
+AdaLeZO dynamically allocates the limited
+perturbation budget to the most sensitive param-
+eters. We further introduce an Inverse Probabil-
+ity Weighting mechanism based on sampling
+with replacement, which guarantees unbiased
+gradient estimation while effectively acting as
+a temporal denoiser to reduce variance. Exten-
+sive experiments on LLaMA and OPT models
+ranging from 6.7B to 30B parameters demon-
+strate that AdaLeZO achieves 1.7× to 3.0×
+wall-clock acceleration compared to state-of-
+the-art methods. Crucially, AdaLeZO functions
+as a universal plug-and-play module that seam-
+lessly enhances the efficiency of existing ZO
+optimizers without incurring additional mem-
+ory overhead. 1
+1
+Introduction
+Large Language Models (LLMs) (Bai et al., 2023;
+OpenAI et al., 2024; DeepSeek-AI et al., 2024;
+*Corresponding author.
+1The official implementation is available at https://
+github.com/WangFei-2019/UnifiedZO.
+Grattafiori et al., 2024; Cai et al., 2026) have
+demonstrated exceptional generalization capabili-
+ties across a broad spectrum of natural language
+processing tasks (Liang et al., 2024; Zhu et al.,
+2024).
+To adapt these general-purpose models
+to specialized downstream domains, Full Fine-
+Tuning (FFT) remains the gold standard for achiev-
+ing optimal performance (Rao et al., 2024, 2025).
+Nevertheless, FFT imposes prohibitive memory
+requirements as it necessitates the storage of op-
+timizer states and gradient histories (Kingma and
+Ba, 2015). While Parameter-Efficient Fine-Tuning
+methods (Zhao et al., 2024; Hu et al., 2022; Li
+and Liang, 2021), such as LoRA (Hu et al., 2022)
+and Prefix-Tuning (Li and Liang, 2021), signifi-
+cantly reduce the number of trainable parameters,
+they still rely on backpropagation. Consequently,
+these methods require the transient storage of mas-
+sive intermediate activations proportional to the
+network depth, which renders the fine-tuning of
+billion-scale models on consumer-grade hardware
+computationally infeasible.
+To circumvent the memory bottleneck intrinsic
+to backpropagation, Zeroth-Order (ZO) optimiza-
+tion has recently garnered renewed interest (Chen
+et al., 2024; Wang et al., 2024; Zhang et al., 2024).
+By estimating gradients through finite differences
+using only two forward passes, ZO methods such
+as MeZO (Malladi et al., 2023) successfully com-
+press the memory footprint of training to inference
+levels. Despite this breakthrough, standard ZO
+optimization is plagued by the “curse of dimen-
+sionality,” where the variance of gradient estimates
+scales linearly with the parameter size, leading to
+sluggish convergence and instability (Chen et al.,
+2025; Sun et al., 2025). Prior research has pri-
+marily focused on algorithmic refinements, such
+as introducing momentum or subspace constraints,
+to mitigate high variance (Chen et al., 2019; Jiang
+et al., 2024; Chen et al., 2025; Yu et al., 2025; Zhao
+et al., 2025). However, these approaches often over-
+arXiv:2604.18264v1  [cs.LG]  20 Apr 2026
+
+
+MODULE 1: Bandit State & Probabilities
+MODULE 2: Sampling, Forward & Perturbation
+MODULE 3: Update & Feedback
+Count: 1
+LLM Structure
+…
+Probability
+𝑝𝑖
+𝑝1
+𝑝2
+𝑝3
+𝑝𝐿
+(High)
+Count: 2
+(× 2 Hit)
+Adaptive Sampling 
+With REPLACEMENT
+(Sample 𝒌times)
+Frozen Layer
+Layer 3 (Active)
+Layer 1 (Active)
+Layer 5 (Active)
+Frozen Layer
+Frozen Layer
+Frozen Layer
+Frozen Layer
+……
+Generate Sparse
+Perturbation
+𝒛~𝒩(0,1)
+Forward (+)
+𝜽+ 𝜇𝒛
+Forward (-)
+𝜽−𝜇𝒛
+Loss 𝑙+
+Loss 𝑙−
+Projected Gradient Est.
+ො𝑔= 𝑙+ −𝑙−
+2𝜖
+Count-Aware Update Formula
+{
+IPW
+{
+Multiplicity
+Δ𝜽∝ො𝑔× 𝒛× 𝜂×
+1
+𝑘⋅𝑝𝑖
+× 𝑪𝒐𝒖𝒏𝒕𝒊
+Update Layer 5 (× Count 2)
+Update Layer 3 (× Count 1)
+MAB Feedback Loop
+(Update 𝑄𝑖, adjusts future 𝑝𝑖)
+Reward Calculation
+Step Reward = | ො𝑔|
+Update State
+EMA(𝑄𝑖) Reward | ො𝑔|
+Refresh 𝑝𝑖= 1 −𝛾× 𝑆𝑜𝑓𝑡𝑚𝑎𝑥
+𝑄𝑖
+𝜏
++
+𝛾
+𝐿
+MAB Controller
+State: 𝑝𝑖, 𝑄𝑖, 𝑁𝑖
+Adaptive Probability Distribution
+Figure 1: The AdaLeZO workflow. AdaLeZO overcomes the computational inefficiency of uniform ZO exploration
+by employing the MAB framework to allocate sparse perturbations to sensitive layers adaptively. Key modules
+include: (1) dynamic layer selection guided by real-time MAB statistics, (2) adaptive sampling with replacement
+to concentrate the perturbation budget on critical layers, and (3) a count-aware IPW update formula that ensures
+unbiased gradient estimation and enables efficient, feedback-driven optimization.
+look the significant wall-clock latency induced by
+high-dimensional operations.
+In this work, we revisit ZO optimization from
+two complementary perspectives to uncover the
+root causes of its inefficiency. From a systems per-
+spective, we observe that the operations required
+for perturbation generation and parameter updates
+incur a linear time complexity. Our breakdown
+analysis on an OPT-6.7B model reveals that these
+operations constitute nearly half of the per-step
+training time, creating a substantial linear bottle-
+neck that limits scalability. From an optimization
+perspective, we identify a phenomenon we term
+“Policy Blindness.” While gradient information in
+LLMs is heterogeneously distributed across lay-
+ers (Wang et al., 2025), standard ZO methods em-
+ploy isotropic exploration strategies that treat all
+parameters equally. This mismatch results in a
+squandering of computational resources on insensi-
+tive layers that contribute minimal learning signals.
+To address these dual challenges of computa-
+tional redundancy and optimization blindness, we
+propose Adaptive Layer-wise Zeroth-Order opti-
+mization (AdaLeZO). Unlike heuristic approaches
+that rely on static priors, AdaLeZO formalizes the
+optimization process as a layer selection problem
+within a Multi-Armed Bandit (MAB) framework.
+This formulation allows the optimizer to act as
+a temporal filter, which integrates noisy instanta-
+neous rewards to reveal the underlying sensitivity
+structure of the model. By dynamically concentrat-
+ing the perturbation budget on the most critical lay-
+ers, AdaLeZO achieves sparse and efficient updates.
+To ensure theoretical rigor, we design a gradient es-
+timator using Inverse Probability Weighting (IPW)
+with replacement. This estimator ensures unbiased-
+ness with respect to the full-parameter gradient
+while significantly reducing the estimation vari-
+ance through importance sampling. The overall
+workflow of AdaLeZO is depicted in Figure 1.
+We empirically validate the effectiveness of our
+framework on models ranging from 6.7B to 30B
+parameters, including the LLaMA-3.1. The re-
+sults demonstrate that AdaLeZO delivers substan-
+tial wall-clock speedups of 1.7× to 3.0× over base-
+line methods while maintaining or surpassing com-
+petitive accuracy. Furthermore, AdaLeZO exhibits
+strong versatility as a plug-and-play accelerator
+that consistently improves the performance of ad-
+vanced ZO variants, such as LoZO (Chen et al.,
+2025) and HiZOO (Zhao et al., 2025). In summary,
+our main contributions are as follows:
+1. We identify the linear cost of perturbation and
+update operations as a major bottleneck in the
+ZO optimizer and reveal the structural mis-
+match between uniform ZO exploration and
+the intrinsic layer-wise sparsity of gradients.
+2. We introduce AdaLeZO, a novel framework
+that leverages a multi-armed bandit strategy
+to adaptively allocate perturbations, enabling
+efficient sparse optimization with theoretical
+unbiasedness guarantees.
+
+
+3. Extensive experiments confirm that AdaLeZO
+provides significant wall-clock acceleration
+and universal compatibility with existing ZO
+algorithms, offering a scalable solution for
+memory-constrained LLM fine-tuning.
+2
+Related Work
+This section surveys the evolution of memory-
+efficient fine-tuning, focusing on the transition
+from parameter-efficient methods to ZO optimiza-
+tion and the integration of adaptive mechanisms.
+Zeroth-Order Optimization for LLMs.
+While
+Parameter-Efficient Fine-Tuning methods like
+LoRA (Hu et al., 2022) and Prefix-Tuning (Li and
+Liang, 2021) reduce trainable parameters, they re-
+main constrained by the “memory wall” due to the
+storage of intermediate activations for backprop-
+agation (Dettmers et al., 2023; Liu et al., 2022).
+ZO optimization has emerged as a powerful alter-
+native, enabling LLM fine-tuning with inference-
+level memory footprints by estimating gradients
+via forward pass differences (Malladi et al., 2023;
+Zhang et al., 2024; Chen et al., 2024). However,
+standard ZO methods (e.g., MeZO) suffer from the
+“curse of dimensionality,” where gradient estima-
+tion variance scales linearly with parameter size,
+leading to slow convergence (Liu et al., 2020). Al-
+though variants like Zo-Adamu (Jiang et al., 2024)
+and MeZO-SVRG (Gautam et al., 2024) introduce
+momentum or variance reduction to smooth the op-
+timization trajectory, they largely overlook the lin-
+ear wall-clock latency imposed by full-parameter
+perturbations. Recently, QuZO (Zhou et al., 2025)
+and MaZO (Zhang et al., 2025) have sought to
+further accelerate training via quantization, multi-
+task masking, or kernel transformations. How-
+ever, these methods primarily optimize the tem-
+poral dimension or numerical precision. In con-
+trast, AdaLeZO is orthogonally designed to op-
+timize the spatial dimension by sparsifying O(d)
+memory reads and writes, acting as a plug-and-play
+module that can synergize seamlessly with these
+advancements for simultaneous spatial-temporal
+acceleration.
+Subspace Exploration and Structural Priors.
+To mitigate the high variance of ZO estimates, a
+growing body of work exploits the intrinsic low-
+dimensional structure of LLMs. Methods such
+as LoZO (Chen et al., 2025), SubZero (Yu et al.,
+2025), and TeZO (Sun et al., 2025) constrain per-
+turbations to low-rank matrices or tensor decom-
+positions, effectively reducing the search space.
+Others, including HiZOO (Zhao et al., 2025) and
+LOREN (Seung et al., 2025), leverage approxi-
+mate second-order information or gradient priors
+to guide update directions. Despite the theoreti-
+cal appeal, these approaches often rely on static
+structural assumptions (e.g., fixed rank) or incur
+expensive auxiliary computations that negate wall-
+clock speedups. Unlike these, which impose rigid
+constraints, AdaLeZO focuses on dynamic struc-
+ture discovery, autonomously identifying sensitive
+layers during training without pre-defined priors.
+Adaptive Resource Allocation.
+Dynamic spar-
+sity has proven effective in post-training prun-
+ing (Frantar and Alistarh, 2023; Sun et al., 2024),
+where redundant weights are removed based on
+activation or Hessian sensitivity.
+In the con-
+text of First-Order (FO) fine-tuning, layer-wise
+and module-wise importance sampling techniques,
+such as LISA (Pan et al., 2024) and MISA (Liu
+et al., 2025), have demonstrated substantial effi-
+ciency gains. However, these methods fundamen-
+tally rely on exact FO gradients or intermediate
+activation caching to evaluate structural sensitiv-
+ity. Under strict ZO memory constraints, such FO
+priors are physically unavailable. In parallel, dy-
+namic sampling and MAB frameworks have been
+successfully applied to sequential decision-making
+tasks in NLP, such as data selection and hyperpa-
+rameter tuning (Bouneffouf and Feraud, 2025; Lin
+and Wang, 2023; Ceritli et al., 2024; Rao et al.,
+2026). AdaLeZO bridges these domains by in-
+tegrating MAB into continuous ZO optimization.
+Crucially, it executes adaptive layer-wise impor-
+tance sampling without FO priors, relying solely
+on highly noisy, forward-pass scalar loss feedback.
+By treating layer selection as a bandit problem,
+AdaLeZO realizes adaptive update sparsity: it dy-
+namically concentrates the perturbation budget on
+the most sensitive layers. This design resolves the
+“blindness” of uniform ZO exploration, ensuring
+theoretical unbiasedness while significantly reduc-
+ing computational overhead.
+3
+Rethinking Zeroth-Order Optimization
+Despite the memory efficiency of ZO optimization,
+its widespread adoption is hindered by slow con-
+vergence and high variance. To elucidate the root
+causes of the limitations, we dissect ZO algorithms
+through the lenses of optimization dynamics, sys-
+
+
+0
+5
+10
+15
+20
+25
+30
+Layer Index
+0.4
+0.5
+0.6
+0.7
+0.8
+0.9
+1.0
+Norm. Net Displacement
+Shallow
+Deep
+First-Order (Adam)
+Zeroth-Order (MeZO)
+(a) Layer-wise Net Displacement
+0
+200
+400
+600
+800
+1000
+Training Steps (Accumulated)
+0.2
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Pearson Correlation (r) with Adam
+Blindness Zone (No Structure Learned)
+Resource Alloc. (Energy)
+Effective Signal (Disp.)
+(b) Pearson Correlation between ZO and FO Gradient Norm
+Figure 2: Empirical demonstration of Policy Blindness. We contrast the optimization dynamics of MeZO against
+those of Adam on OPT-6.7B. (a) Layer-wise Net Displacement. While the Adam exhibits distinct layer-wise
+heterogeneity by prioritizing updates on shallow layers, MeZO maintains a uniform update profile. This indicates
+that standard ZO methods squander the computational budget on insensitive parameters. (b) Correlation Evolution.
+The Pearson correlation between MeZO’s cumulative updates and the Oracle gradient norm remains consistently
+low (r < 0.2). This confirms that isotropic perturbation fails to recover the intrinsic sensitivity structure of the
+model, resulting in a “blind’ random walk.
+tem latency, and signal fidelity. These empirical
+insights provide the motivational foundation for
+AdaLeZO.
+3.1
+Optimization Dynamics: Policy Blindness
+A fundamental inefficiency in current ZO meth-
+ods arises from a structural mismatch between
+the uniform exploration strategy and the hetero-
+geneous sensitivity of LLM layers. We term this
+phenomenon Policy Blindness. To quantify this,
+we compare the parameter evolution of a FO ora-
+cle (Adam (Kingma and Ba, 2015)) against MeZO
+using Layer-wise Net Displacement (|| P ∆θ||2)
+as a proxy for effective learning signals. As il-
+lustrated in Figure 2, the FO oracle exhibits dis-
+tinct layer-wise heterogeneity where shallow and
+middle layers accumulate significant updates while
+deeper layers remain relatively static (Clark et al.,
+2019; Aghajanyan et al., 2021).
+In stark con-
+trast, MeZO employs an isotropic perturbation strat-
+egy that distributes the computational budget uni-
+formly across the entire parameter space. This
+homogeneous allocation squanders resources on
+insensitive parameters that contribute negligibly to
+loss reduction, thereby injecting excessively high-
+dimensional noise that impedes convergence.
+3.2
+System Efficiency: Linear Bottleneck
+Beyond optimization inefficiency, full-parameter
+perturbations introduce a critical system bottle-
+neck. Runtime profiling on an OPT-6.7B model, as
+shown in Figure 3, reveals that perturbation gener-
+0.0
+0.2
+0.4
+0.6
+0.8
+Time / second
+ Perturbation 
+ Forward Pass 
+ Update 
+ Total: 0.911s 
+Runtime Breakdown of a Single MeZO Step
+34.6%
+0.316s
+53.3%
+0.486s
+12.0%
+0.110s
+Figure 3: Time breakdown of a single training step in
+MeZO. The operations for perturbation generation and
+parameter updates constitute approximately 46% of the
+total step time, comparable to the forward pass time.
+ation and parameter updates account for approxi-
+mately 46% of the total training time per step. This
+cost scales linearly with the parameter dimension
+d, rendering it a dominant factor for billion-scale
+models. Furthermore, classical ZO theory indi-
+cates that gradient estimation variance also scales
+with d (Nesterov and Spokoiny, 2017). These ob-
+servations suggest that restricting perturbations to
+a sparse subset of sensitive layers can simultane-
+ously eliminate this linear wall-clock overhead and
+reduce estimation variance, provided that the active
+layers are correctly identified.
+3.3
+Signal Fidelity: Validity of Feedback
+A prerequisite for adaptive layer selection is the ex-
+istence of a reliable signal within the noisy ZO esti-
+mates to guide the search. We investigate whether
+the magnitude of the ZO gradient estimate |ˆg|
+serves as a valid proxy for the true gradient norm
+∥∇L∥F . Our fidelity analysis in Figure 9 yields
+two key findings. First, at the micro-level, despite
+
+
+the high variance intrinsic to random projection,
+we observe a significant positive Spearman correla-
+tion (ρ ≈0.48) between the ZO estimate and the
+ground-truth gradient norm. Second, at the macro-
+level, binned analysis reveals a strictly monotonic
+relationship between the expected ZO magnitude
+and the true gradient norm. This statistical consis-
+tency implies that while individual ZO samples are
+noisy, their expectation faithfully preserves the rela-
+tive ranking of layer importance. Consequently, se-
+quential decision algorithms such as Multi-Armed
+Bandits can effectively exploit this property to re-
+cover the true sensitivity structure through temporal
+aggregation.
+4
+Methodology
+In this section, we first revisit the standard
+paradigm of ZO optimization for fine-tuning LLMs
+and analyze its inherent computational bottlenecks.
+Subsequently, we propose the AdaLeZO frame-
+work. We formulate layer-wise selection as a non-
+stationary MAB problem and introduce a sparse
+gradient estimator based on IPW with replacement,
+achieving efficient, sparse, and low-variance opti-
+mization.
+4.1
+Preliminaries: The Linear Bottleneck of
+ZO Optimization
+Consider an LLM parameterized by θ ∈Rd.
+Our objective is to optimize the loss function
+L(θ) = ED[f(θ; x, y)]. To circumvent the pro-
+hibitive memory cost of storing intermediate ac-
+tivations required by backpropagation, standard
+ZO methods, such as MeZO (Malladi et al., 2023),
+employ the Simultaneous Perturbation Stochastic
+Approximation (SPSA) algorithm to estimate gra-
+dients. At step t, the algorithm generates a random
+perturbation vector zt ∼N(0, Id) drawn from a
+standard normal distribution and computes the gra-
+dient estimate via two forward passes:
+ˆgZO
+t
+= L(θt + µzt) −L(θt −µzt)
+2µ
+zt,
+(1)
+where µ denotes the smoothing parameter (pertur-
+bation radius). The parameters are updated follow-
+ing θt+1 = θt −ηˆgZO
+t .
+Although MeZO successfully eliminates the
+memory bottleneck, Equation (1) reveals a fun-
+damental flaw regarding computational efficiency:
+zt is dense. Consequently, every optimization step
+necessitates sampling, adding, and updating all d
+parameters. As analyzed in Section 3.2, in the
+context of billion-scale models (d ≥7B), this full-
+parameter operation incurs a linear time complex-
+ity of O(d), accounting for over 40% of the total
+training time. Furthermore, applying uniform per-
+turbation across the entire high-dimensional param-
+eter space introduces significant estimation vari-
+ance, known as the “curse of dimensionality” (Liu
+et al., 2020; Nesterov and Spokoiny, 2017), which
+severely hampers convergence.
+4.2
+Adaptive Layer Selection via
+Multi-Armed Bandit
+To mitigate the aforementioned computational re-
+dundancy and high variance, AdaLeZO leverages
+the layer-wise heterogeneity of LLM gradients
+by modeling the selection of trainable layers as
+a Multi-Armed Bandit (MAB) problem. We parti-
+tion the model parameters into L groups (layers),
+denoted as {θ(1), . . . , θ(L)}. Our goal is to dynam-
+ically learn a sampling policy πt that allocates the
+limited perturbation budget to the layers most sen-
+sitive to the loss function.
+Reward Definition.
+We require a reward signal
+to quantify the contribution of a specific layer to
+the optimization process. We define the immediate
+reward Rt at step t as the magnitude of the esti-
+mated scalar gradient. Intuitively, if a perturbation
+induces a significant change in the loss, it indicates
+that the optimization direction lies in a steep re-
+gion of the loss landscape, thereby offering higher
+optimization value:
+Rt =
+
+L(θt + µzt) −L(θt −µzt)
+2µ
+ .
+(2)
+This scalar serves as a proxy for the effectiveness
+of the current step. As analyzed in Appendix F, the
+optimal sampling probability is proportional to the
+gradient norm, i.e., pt(l) ∝∥∇(l)L∥, validating Rt
+as an ideal proxy signal.
+Value Estimation (EMA).
+Since the sensitivity
+of layers varies dynamically during training (i.e.,
+the environment is non-stationary), we employ an
+Exponential Moving Average (EMA) to maintain
+the value estimate Qt(l) for each layer. For every
+layer l in the selected active set It at step t, the
+value is updated as:
+Qt+1(l) = (1 −α)Qt(l) + αRt,
+(3)
+where α is the learning rate factor. For unselected
+layers, Q remains unchanged. This design allows
+
+
+the algorithm to smooth out historical noise while
+rapidly adapting to the distribution shift in layer
+importance.
+Policy with Exploration-Exploitation.
+To bal-
+ance the exploitation of highly sensitive layers with
+the exploration of under-sampled ones, we com-
+pute the sampling probability distribution pt based
+on the current Qt values. For the l-th layer:
+pt(l) = (1−γ)·Softmax(Qt(l)/τ)
+|
+{z
+}
+Exploitation
++γ ·
+1
+L
+|{z}
+Exploration
+,
+(4)
+where τ is the temperature coefficient controlling
+distribution smoothness, and γ ∈[0, 1] is the mix-
+ing coefficient. The inclusion of the uniform distri-
+bution term 1
+L is critical; it guarantees a non-zero
+lower bound probability pt(l) ≥γ/L, preventing
+the permanent “starvation” of layers, which is a
+necessary condition for the unbiasedness of the
+subsequent estimator.
+4.3
+Sparse Gradient Estimation with IPW
+Based on the probability distribution pt, we design
+a sparse gradient estimator utilizing Sampling with
+Replacement and IPW.
+Sampling Mechanism.
+Unlike previous methods
+that employ sampling without replacement (Top-k),
+AdaLeZO performs K = max(1, ⌊ρL⌋) indepen-
+dent draws with replacement based on pt at step
+t, where ρ ∈(0, 1] is the sampling ratio. Let nt,l
+denote the number of times layer l is selected (mul-
+tiplicity). If nt,l > 0, the layer is marked as active,
+forming the set It = {l | nt,l > 0}.
+Sparse Perturbation.
+We generate Gaussian
+noise only for the active layers to construct a sparse
+perturbation vector ˜zt:
+˜z(l)
+t
+=
+(
+N(0, Idl)
+if l ∈It,
+0
+otherwise.
+(5)
+Since |It| ≤K ≪L, this operation significantly
+reduces the overhead of perturbation generation
+and parameter updates from O(d) to O(ρd).
+Count-Aware IPW Estimator.
+Directly using
+sparse perturbation introduces bias. To address
+this, we apply importance-sampling reweighting,
+incorporating the counting property of sampling
+with replacement, the AdaLeZO gradient estimate
+for layer l is defined as:
+ˆgAda,(l)
+t
+= ˆgscalar · wt,l · nt,l · ˜z(l)
+t ,
+(6)
+where the projected gradient scalar is ˆgscalar ≜
+L(θt+µ˜zt)−L(θt−µ˜zt)
+2µ
+, and the IPW weight is wt,l ≜
+min
+
+1
+Kpt(l), Cclip
+
+. In this formulation, the multi-
+plicity nt,l leverages the statistical nature of sam-
+pling with replacement, ensuring that important
+layers selected multiple times (nt,l > 1) receive
+larger update steps to automatically intensify opti-
+mization on sensitive parameters. Simultaneously,
+the IPW weight wt,l functions as a clipped in-
+verse probability weight which, as proved in Ap-
+pendix F, converges to an unbiased estimator of
+the full-parameter Gaussian smoothed gradient,
+i.e., E[ˆgAda
+t
+] = ∇Lµ(θt), as the clipping thresh-
+old Cclip →∞. Furthermore, regarding variance
+reduction, while standard IPW ensures unbiased-
+ness, extremely small sampling probabilities pt(l)
+can induce numerical instability; thus, the clipping
+threshold Cclip is introduced to establish a bias-
+variance trade-off that significantly reduces estima-
+tion variance in practical scenarios.
+The final parameter update is performed strictly
+on active layers: θ(l)
+t+1 = θ(l)
+t
+−ηˆgAda,(l)
+t
+. The
+complete algorithmic procedure is detailed in Algo-
+rithm 1. We further provide a rigorous theoretical
+proof in Appendix F demonstrating that AdaLeZO
+maintains a convergence rate of O(1/
+√
+T).
+5
+Experiments
+MeZO
+AdaLeZO
+LOZO
+AdaLoZO
+DiZO
+AdaDiZO
+HiZOO
+AdaHiZOO
+PseuZO
+AdaPZO
+0.00
+0.25
+0.50
+0.75
+1.00
+1.25
+1.50
+1.75
+2.00
+Wall-clock Time per Step (s)
+×1.70
+×1.59
+×1.71
+×2.03
+×2.97
+Forward Pass
+Perturbation
+Param Update
+Peak Memory
+0
+5
+10
+15
+20
+25
+30
+35
+40
+Peak Memory (GB)
+Figure 4: Breakdown of wall-clock time per training
+step and peak memory consumption across different ZO
+optimizations. The stacked bars represent the time cost
+of forward pass, perturbation generation, and parameter
+update, while the orange diamonds indicate peak mem-
+ory usage. Our proposed Ada- methods significantly
+compress the overhead of perturbation and updates.
+5.1
+Experimental Setup
+We evaluate AdaLeZO on LLaMA-2-7B (Touvron
+et al., 2023), LLaMA-3.1-8B (Grattafiori et al.,
+2024), and OPT 6.7B-30B (Zhang et al., 2022)
+models across 11 downstream tasks. We compare
+
+
+Table 1: Main Results on LLaMA Series. We compare AdaLeZO against the Zero-shot baseline and MeZO
+(Full-parameter ZO). The results are averaged over 3 random seeds. The best performance between ZO methods is
+marked in bold.
+Method
+Classification
+Multiple Choice
+Generation
+AVG.
+SST-2
+RTE
+CB
+BoolQ
+WSC
+WIC
+MultiRC
+Copa
+ReCoRD
+SQuAD
+DROP
+LLaMA-2-7B
+Zero-shot
+58.14
+63.18
+32.14
+70.60
+36.54
+50.16
+45.50
+78.00
+80.70
+55.47
+20.20
+53.69
+MeZO
+93.92±0.90
+63.66±2.08
+68.45±2.73
+78.60±0.52
+60.58±3.33
+61.91±3.70
+71.77±3.44
+84.33±1.53
+81.03±0.70
+88.64±0.63
+40.95±0.69
+72.17±1.84
+AdaLeZO
+94.00±0.13
+66.19±2.71
+69.05±2.73
+76.30±1.85
+60.26±3.89
+62.91±2.51
+70.43±2.97
+84.00±1.00
+81.40±0.82
+88.49±0.30
+41.98±1.27
+72.27±1.83
+LLaMA-3.1-8B
+Zero-shot
+59.75
+46.57
+44.64
+76.30
+50.78
+59.62
+62.30
+64.88
+83.70
+85.00
+28.46
+60.18
+MeZO
+93.81±0.41
+75.45±2.50
+70.24±1.03
+80.73±0.80
+62.18±1.11
+58.03±1.94
+74.87±1.35
+89.67±0.58
+83.90±1.00
+89.37±1.26
+60.78±1.23
+76.28±1.20
+AdaLeZO
+92.93±0.92
+71.24±5.26
+72.02±2.73
+81.20±0.96
+61.22±2.22
+59.51±0.80
+80.17±0.76
+90.33±0.58
+84.70±1.05
+89.74±0.78
+61.87±0.31
+76.81±1.49
+Table 2: Universal Effectiveness on OPT-6.7b. We report the accuracy (%) and standard deviation across three
+random seeds. We compare various ZO methods with their adaptive counterparts powered by our AdaLeZO
+framework. The best result in each pair (e.g., MeZO vs. AdaLeZO) is marked in bold.
+Method
+Classification
+Multiple Choice
+Generation
+AVG.
+SST-2
+RTE
+CB
+BoolQ
+WSC
+WIC
+MultiRC
+Copa
+ReCoRD
+SQuAD
+DROP
+Zero-shot
+61.24
+54.87
+50.00
+63.10
+37.50
+51.25
+44.50
+82.00
+76.00
+36.48
+17.70
+52.24
+ICL
+84.29
+65.70
+57.14
+70.40
+51.92
+53.61
+50.20
+81.00
+76.90
+74.30
+27.75
+63.02
+FT (Upper Bound)
+92.78
+78.34
+94.64
+73.90
+59.62
+51.25
+77.50
+80.00
+75.30
+85.28
+28.53
+72.47
+MeZO
+93.54±0.48
+65.46±2.08
+69.05±1.03
+67.13±0.31
+56.09±5.47
+58.78±1.10
+66.10±2.51
+81.33±1.53
+78.03±0.60
+81.52±1.43
+28.79±1.04
+67.80±1.60
+AdaLeZO
+93.58±0.23
+67.39±1.50
+70.24±2.73
+67.93±0.49
+55.45±4.74
+59.61±1.16
+63.13±1.67
+80.33±2.52
+79.07±0.49
+80.65±0.23
+29.19±0.99
+67.87±1.52
+LOZO
+93.69±0.61
+67.51±2.73
+69.64±1.79
+69.53±0.38
+50.64±11.23
+59.30±3.76
+59.87±1.50
+79.00±1.00
+78.83±0.55
+81.65±0.19
+29.49±2.51
+67.20±2.39
+AdaLoZO
+93.27±0.07
+66.19±1.27
+72.02±2.73
+67.33±0.45
+56.09±2.94
+62.07±0.87
+60.30±0.30
+80.67±0.58
+79.17±0.55
+78.03±1.59
+28.76±1.37
+67.63±1.16
+DiZO
+92.93±0.13
+67.03±1.63
+69.64±3.09
+68.77±2.79
+60.90±4.54
+62.00±1.31
+62.03±1.07
+78.33±2.31
+78.13±0.21
+80.38±1.34
+25.93±1.65
+67.83±1.83
+AdaDiZO
+93.04±0.63
+66.79±0.63
+69.05±1.03
+68.20±0.46
+59.30±3.09
+61.02±1.28
+62.97±0.75
+82.33±2.52
+78.57±0.21
+79.59±1.82
+29.24±1.45
+68.19±1.26
+HiZOO
+93.43±0.48
+65.46±2.40
+69.05±1.03
+68.03±1.46
+56.41±5.80
+59.25±1.10
+65.57±2.97
+82.00±2.00
+78.13±0.29
+81.96±1.35
+27.81±1.18
+67.92±1.82
+AdaHiZOO
+92.85±0.52
+64.86±1.85
+71.43±1.79
+67.17±1.27
+56.73±5.85
+60.24±1.31
+64.23±0.15
+80.33±0.58
+78.97±0.74
+80.12±1.88
+28.75±0.75
+67.79±1.52
+PseuZO
+93.77±0.07
+65.22±2.76
+71.43±1.79
+67.30±0.62
+56.09±11.27
+61.55±1.19
+59.67±1.55
+79.00±1.00
+78.47±0.50
+78.60±1.28
+26.08±2.30
+67.02±2.21
+AdaPZO
+93.00±0.40
+64.50±1.37
+71.43±0.00
+67.67±2.14
+55.13±5.80
+61.34±0.39
+60.23±0.50
+80.67±1.15
+78.47±0.64
+78.67±0.96
+28.57±0.90
+67.24±1.30
+against MeZO (Malladi et al., 2023), LoZO (Chen
+et al., 2025), DiZO (Tan et al., 2025), HiZOO (Zhao
+et al., 2025), and PseuZO (Yue et al., 2025). De-
+tailed hyperparameters and baselines are listed in
+Appendix A.
+5.2
+Efficiency Analysis: Breaking the Linear
+Barrier
+We analyze the core bottleneck in ZO optimiza-
+tion: the linear complexity of perturbation opera-
+tions. Figure 4 presents a comparative visualiza-
+tion of wall-clock latency and memory usage for
+AdaLeZO versus standard ZO baselines.
+Wall-Clock Acceleration. Standard MeZO suf-
+fers from structural inefficiency, with perturbation
+generation and parameter updates accounting for
+nearly half of each training step. By restricting
+these operations to a sparse set of active layers,
+AdaLeZO effectively removes this bottleneck. To
+rigorously ensure fairness, we evaluate the absolute
+hardware throughput on a single NVIDIA A100
+(40GB) GPU in BF16 precision. For OPT-6.7B
+(batch size 16, sequence length 256), AdaLeZO
+achieves a throughput of 7,728 tokens/sec, sig-
+nificantly surpassing MeZO’s 4,501 tokens/sec.
+This translates to a genuine 1.7× hardware-level
+speedup, confirming that the MAB bookkeeping
+overhead is negligible (≪1% of step time). Fur-
+thermore, when applied to PseuZO, the speedup
+reaches almost 3.0× by circumventing costly pro-
+jection steps. Detailed results in Table 7 show that
+perturbation overhead is reduced to less than 10%
+of step time.
+Memory Neutrality. Notably, AdaLeZO pre-
+serves the peak memory footprint of standard ZO
+methods, as the orange diamonds shown in Figure 4.
+In contrast to FO approaches that require substan-
+tial amounts of optimizer state, AdaLeZO operates
+entirely within inference-level memory constraints,
+ensuring compatibility with consumer hardware.
+As shown in Table 8, the efficiency improvements
+are consistent across sequence lengths, achieving
+up to 5.1× speedup on short-sequence tasks where
+perturbation overhead is most significant.
+5.3
+Main Results on LLaMA Series
+Table 1 presents the performance of MeZO and
+AdaLeZO on LLaMA-2-7B and LLaMA-3.1-8B
+
+
+0.2
+0.4
+0.6
+0.8
+1.0
+Sampling Ratio 
+91.5
+92.0
+92.5
+93.0
+93.5
+94.0
+94.5
+SST-2 Acc (%)
+73
+74
+75
+76
+77
+78
+BoolQ Acc (%)
+(a) Effect of Sampling Ratio ρ
+0.5
+1.0
+1.5
+2.0
+Temperature 
+93.0
+93.2
+93.4
+93.6
+93.8
+94.0
+94.2
+SST-2 Acc (%)
+70
+72
+74
+76
+78
+BoolQ Acc (%)
+(b) Effect of Temperature τ
+5
+10
+15
+20
+Clipping Threshold C
+86
+87
+88
+89
+90
+91
+92
+93
+94
+SST-2 Acc (%)
+66
+68
+70
+72
+74
+76
+BoolQ Acc (%)
+(c) Effect of IPW Clipping C
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Exploration Coeff 
+92.0
+92.5
+93.0
+93.5
+94.0
+94.5
+95.0
+SST-2 Acc (%)
+70
+71
+72
+73
+74
+75
+76
+BoolQ Acc (%)
+(d) Effect of Exploration γ
+Figure 5: Ablation Studies. We analyze the impact of four key hyperparameters on SST-2 (blue, left axis) and
+BoolQ (orange, right axis) performance. Error bars denote standard deviation across 3 seeds. Detail in Table 4.
+models. AdaLeZO demonstrates consistent superi-
+ority over the dense baseline.
+Superiority over Dense Updates. AdaLeZO
+achieves highly competitive performance against,
+and often surpasses, the full-parameter MeZO base-
+line. On challenging reasoning benchmarks such
+as DROP and SQuAD, AdaLeZO delivers notable
+improvements, including a gain of 1.03% on DROP
+with LLaMA-2. These results challenge the notion
+that updating more parameters necessarily leads
+to better outcomes, and demonstrate that adap-
+tive sparse updates can effectively suppress the
+detrimental noise associated with high-dimensional
+dense perturbations.
+Stability and Robustness. ZO optimization
+is often hindered by high variance.
+AdaLeZO
+achieves lower standard deviations compared to
+MeZO, indicating greater stability. This improve-
+ment stems from the count-aware IPW estimator,
+which, as detailed in Section 4, reduces estimation
+variance by focusing updates on frequently sam-
+pled, high-sensitivity layers.
+5.4
+Universality across ZO Optimizers
+A defining feature of AdaLeZO is its orthogonal-
+ity to existing ZO enhancements. We integrate
+AdaLeZO as a plug-and-play module into four
+representative baselines. As shown in Table 2,
+the AdaLeZO-enhanced variants (denoted as Ada-)
+consistently improve or maintain the accuracy of
+their base methods while providing the significant
+speedups discussed in Section 5.2. For instance,
+AdaHiZOO not only accelerates HiZOO by 2.0×
+but also improves average accuracy by 0.15% on
+OPT-6.7B. This universality confirms that adaptive
+layer-wise sparsity captures a fundamental prop-
+erty of the loss landscape that is complementary
+to subspace constraints (LoZO) or gradient priors
+(HiZOO). Additionally, we demonstrate the scal-
+ability of AdaLeZO on OPT-13B and OPT-30B
+models in Table 6, where it continues to outperform
+MeZO, validating its effectiveness for large-scale
+fine-tuning.
+5.5
+Ablation Study
+We conduct comprehensive ablation studies with
+the LLaMA-2-7b model to evaluate the contribu-
+tions of each AdaLeZO component and hyperpa-
+rameter sensitivity. Two representative tasks are
+selected: SST-2 (robust to noise) and BoolQ (sensi-
+tive to gradient estimation errors). Key results are
+shown in Figure 5.
+Necessity of Sparse Update
+Figure 5(a) shows
+the effect of sampling ratio ρ. Performance im-
+proves markedly as ρ increases from 0.1 to 0.2,
+suggesting that excessive sparsity may discard cru-
+cial gradient information. However, further increas-
+ing ρ to 0.4 or 1.0 (full-parameter MeZO) yields
+diminishing or negative returns. This supports our
+hypothesis: full-parameter perturbation is often
+suboptimal for zeroth-order optimization. Given
+the ZO error bound O(d/
+√
+T), estimation variance
+scales with dimension d. By reducing the update
+space to ρd, AdaLeZO lowers variance and intro-
+duces implicit regularization, outperforming dense
+baselines. Furthermore, to definitively isolate the
+optimization benefits of our MAB-driven policy
+from the wall-clock speedups of raw sparsity, we
+demonstrate in Appendix C that AdaLeZO con-
+sistently outperforms a uniform Random Sparse
+baseline (by 2.12% on average), proving the neces-
+sity of adaptive layer selection.
+Variance Reduction is Critical
+Figure 5(c) high-
+lights the sensitivity to the IPW clipping threshold
+C. At C = 1 (unweighted sparse updates), perfor-
+mance drops due to sampling bias. Conversely, a
+large C (≥12) increases estimator variance, caus-
+ing accuracy on BoolQ to collapse (from 74.37%
+to 69.97%), as extreme weights 1/(Kpl) amplify
+
+
+gradient variance. Setting C = 4 achieves an opti-
+mal balance between bias and variance, which is
+crucial for high-dimensional ZO optimization.
+Balancing Exploration and Exploitation
+Fig-
+ure 5(b) and (d) analyze the bandit strategy. A
+small temperature (τ = 0.1, nearly greedy) leads
+to premature convergence, while a large τ (= 2.0,
+nearly uniform) fails to exploit gradient sensitiv-
+ity; both underperform compared to τ = 0.6. The
+exploration coefficient γ is also essential: adding
+slight uniform exploration (γ = 0.1) boosts BoolQ
+performance by 2.4% over pure Softmax (γ = 0),
+confirming that preventing “layer starvation” is vi-
+tal for estimator coverage and convergence in non-
+stationary bandit settings.
+6
+Conclusion
+In this work, we identify the linear computational
+cost of perturbation and parameter updates as a
+fundamental bottleneck in zeroth-order (ZO) large
+language model (LLM) fine-tuning. To address this
+limitation, we introduce AdaLeZO, a novel frame-
+work that integrates multi-armed bandit (MAB)-
+driven adaptive layer selection with a count-aware
+inverse probability weighting (IPW) estimator, en-
+abling efficient, sparse, and unbiased gradient es-
+timation. By dynamically concentrating pertur-
+bations on the most sensitive layers, AdaLeZO
+effectively mitigates the curse of dimensionality
+and offers theoretical guarantees for convergence.
+Extensive experiments on both LLaMA and OPT
+models demonstrate that AdaLeZO achieves 1.7×
+to 5.1× wall-clock speedup over state-of-the-art
+baselines, without any loss in accuracy. Further-
+more, the plug-and-play design of AdaLeZO allows
+for seamless integration with existing ZO optimiz-
+ers, providing a unified and scalable solution for
+memory-efficient and rapid LLM fine-tuning.
+Limitations
+Although AdaLeZO delivers substantial improve-
+ments in wall-clock efficiency and convergence
+stability, several inherent limitations of the Zeroth-
+Order optimization paradigm remain.
+Performance Gap with First-Order Methods.
+AdaLeZO consistently surpasses standard zeroth-
+order baselines such as MeZO and narrows the gap
+with full fine-tuning. However, its performance
+does not fully reach that of first-order methods
+across all tasks. For example, in challenging rea-
+soning benchmarks such as DROP, the stochastic
+nature of gradient estimation, even when enhanced
+by variance reduction techniques, results in a pre-
+cision trade-off relative to backpropagation. Ad-
+dressing this gap continues to be a fundamental
+challenge for the zeroth-order optimization com-
+munity.
+Scope of Application.
+The present evaluation is
+limited to supervised fine-tuning of large language
+models within the field of natural language process-
+ing. The effectiveness of adaptive layer-wise sam-
+pling for other areas, including multimodal large
+language models and reinforcement learning from
+human feedback, has not yet been empirically vali-
+dated. Investigating these extensions represents an
+important direction for future research.
+Acknowledgements
+This work was supported by the National Key
+R&D Projects under Grant 2024YFC3307100; the
+National Natural Science Foundation of China
+under Grants 62076101, 62576364, and 62306118;
+the Guangdong Basic and Applied Basic Research
+Foundation under Grants 2024B1515020082,
+2023A1515010007,
+2026B1515020071,
+and
+2026A1515010725; the Guangdong Provincial
+Key Laboratory of Human Digital Twin under
+Grant 2022B1212010004; the Shenzhen Basic
+Research
+Project
+(Natural
+Science
+Founda-
+tion) Basic Research Key Project under Grant
+JCYJ20241202124430041;
+the
+Fundamental
+Research Funds for the Central Universities under
+Grant 2025ZYGXZR054; the TCL Young Scholars
+Program; and the 2024 Tencent AI Lab Rhino-Bird
+Focused Research Program.
+References
+Armen Aghajanyan, Sonal Gupta, and Luke Zettle-
+moyer. 2021. Intrinsic dimensionality explains the
+effectiveness of language model fine-tuning. In Pro-
+ceedings of the 59th annual meeting of the associa-
+tion for computational linguistics and the 11th inter-
+national joint conference on natural language pro-
+cessing (volume 1: long papers), pages 7319–7328.
+Jinze Bai, Shuai Bai, Yunfei Chu, Zeyu Cui, Kai Dang,
+Xiaodong Deng, Yang Fan, Wenbin Ge, Yu Han, Fei
+Huang, Binyuan Hui, Luo Ji, Mei Li, Junyang Lin,
+Runji Lin, Dayiheng Liu, Gao Liu, Chengqiang Lu,
+Keming Lu, and 29 others. 2023. Qwen technical
+report. arXiv preprint arXiv:2309.16609.
+
+
+Luisa Bentivogli, Peter Clark, Ido Dagan, and Danilo
+Giampiccolo. 2009. The fifth pascal recognizing
+textual entailment challenge. TAC, 7(8):1.
+Djallel Bouneffouf and Raphael Feraud. 2025. Multi-
+armed bandits meet large language models. arXiv
+preprint arXiv:2505.13355.
+Aichen Cai, Anmeng Zhang, Anyu Li, Bo Zhang, Bohua
+Cai, Chang Li, Changjian Jiang, Changkai Lu, Chao
+Xue, Chaocai Liang, Cheng Zhang, Dongkai Liu, Fei
+Wang, Guoqiang Huang, Haijian Ke, Han Lin, Hao
+Wang, Ji Miao, Jiacheng Zhang, and 50 others. 2026.
+Joyai-llm flash: Advancing mid-scale llms with token
+efficiency. arXiv preprint arXiv:2604.03044.
+Taha Ceritli, Savas Ozkan, Jeongwon Min, Eunchung
+Noh, Cho Jung Min, and Mete Ozay. 2024. A study
+of parameter efficient fine-tuning by learning to ef-
+ficiently fine-tune. In Findings of the Association
+for Computational Linguistics: EMNLP 2024, pages
+15819–15836.
+Aochuan Chen, Yimeng Zhang, Jinghan Jia, James Dif-
+fenderfer, Konstantinos Parasyris, Jiancheng Liu, Yi-
+hua Zhang, Zheng Zhang, Bhavya Kailkhura, and
+Sijia Liu. 2024. Deepzero: Scaling up zeroth-order
+optimization for deep model training. In The Twelfth
+International Conference on Learning Representa-
+tions.
+Xiangyi Chen, Sijia Liu, Kaidi Xu, Xingguo Li, Xue
+Lin, Mingyi Hong, and David Cox. 2019. Zo-adamm:
+Zeroth-order adaptive momentum method for black-
+box optimization. Advances in neural information
+processing systems, 32.
+Yiming Chen, Yuan Zhang, Liyuan Cao, Kun Yuan, and
+Zaiwen Wen. 2025. Enhancing zeroth-order fine-
+tuning for language models with low-rank structures.
+In The Thirteenth International Conference on Learn-
+ing Representations.
+Kevin Clark, Urvashi Khandelwal, Omer Levy, and
+Christopher D. Manning. 2019. What does BERT
+look at? an analysis of BERT’s attention. In Pro-
+ceedings of the 2019 ACL Workshop BlackboxNLP:
+Analyzing and Interpreting Neural Networks for NLP,
+pages 276–286. Association for Computational Lin-
+guistics.
+Marie-Catherine De Marneffe, Mandy Simons, and Ju-
+dith Tonhauser. 2019. The commitmentbank: Inves-
+tigating projection in naturally occurring discourse.
+In proceedings of Sinn und Bedeutung, volume 23,
+pages 107–124.
+DeepSeek-AI, :, Xiao Bi, Deli Chen, Guanting
+Chen, Shanhuang Chen, Damai Dai, Chengqi Deng,
+Honghui Ding, Kai Dong, Qiushi Du, Zhe Fu,
+Huazuo Gao, Kaige Gao, Wenjun Gao, Ruiqi Ge,
+Kang Guan, Daya Guo, Jianzhong Guo, and 69 oth-
+ers. 2024. Deepseek llm: Scaling open-source lan-
+guage models with longtermism.
+arXiv preprint
+arXiv:2401.02954.
+Tim Dettmers, Artidoro Pagnoni, Ari Holtzman, and
+Luke Zettlemoyer. 2023. Qlora: Efficient finetuning
+of quantized llms. Advances in neural information
+processing systems, 36:10088–10115.
+Dheeru Dua, Yizhong Wang, Pradeep Dasigi, Gabriel
+Stanovsky, Sameer Singh, and Matt Gardner. 2019.
+Drop: A reading comprehension benchmark requir-
+ing discrete reasoning over paragraphs. In Proceed-
+ings of the 2019 Conference of the North American
+Chapter of the Association for Computational Lin-
+guistics: Human Language Technologies, Volume 1
+(Long and Short Papers), pages 2368–2378.
+Elias Frantar and Dan Alistarh. 2023. Sparsegpt: Mas-
+sive language models can be accurately pruned in
+one-shot. In International conference on machine
+learning, pages 10323–10337. PMLR.
+Tanmay
+Gautam,
+Youngsuk
+Park,
+Hao
+Zhou,
+Parameswaran Raman, and Wooseok Ha. 2024.
+Variance-reduced zeroth-order methods for fine-
+tuning language models. In Proceedings of the 41st
+International Conference on Machine Learning,
+pages 15180–15208.
+Saeed Ghadimi and Guanghui Lan. 2013. Stochastic
+first-and zeroth-order methods for nonconvex stochas-
+tic programming.
+SIAM journal on optimization,
+23(4):2341–2368.
+Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri,
+Abhinav Pandey, Abhishek Kadian, Ahmad Al-
+Dahle, Aiesha Letman, Akhil Mathur, Alan Schel-
+ten, Alex Vaughan, Amy Yang, Angela Fan, Anirudh
+Goyal, Anthony Hartshorn, Aobo Yang, Archi Mi-
+tra, Archie Sravankumar, Artem Korenev, Arthur
+Hinsvark, and 542 others. 2024. The llama 3 herd of
+models. arXiv preprint arXiv:2407.21783.
+Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan
+Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and
+Weizhu Chen. 2022. LoRA: Low-rank adaptation of
+large language models. In International Conference
+on Learning Representations.
+Shuoran Jiang, Qingcai Chen, Youcheng Pan, Yang Xi-
+ang, Yukang Lin, Xiangping Wu, Chuanyi Liu, and
+Xiaobao Song. 2024. Zo-adamu optimizer: Adapt-
+ing perturbation by the momentum and uncertainty
+in zeroth-order optimization.
+In Proceedings of
+the AAAI Conference on Artificial Intelligence, vol-
+ume 38, pages 18363–18371.
+Daniel Khashabi, Snigdha Chaturvedi, Michael Roth,
+Shyam Upadhyay, and Dan Roth. 2018. Looking
+beyond the surface: A challenge set for reading com-
+prehension over multiple sentences. In Proceedings
+of the 2018 Conference of the North American Chap-
+ter of the Association for Computational Linguistics:
+Human Language Technologies, Volume 1 (Long Pa-
+pers), pages 252–262.
+Diederik P. Kingma and Jimmy Lei Ba. 2015. Adam: A
+method for stochastic optimization. In International
+Conference on Learning Representations, pages 1–
+13.
+
+
+Hector Levesque, Ernest Davis, and Leora Morgenstern.
+2012. The winograd schema challenge. In Thir-
+teenth international conference on the principles of
+knowledge representation and reasoning.
+Xiang Lisa Li and Percy Liang. 2021. Prefix-tuning:
+Optimizing continuous prompts for generation. In
+Proceedings of the 59th Annual Meeting of the Asso-
+ciation for Computational Linguistics and the 11th
+International Joint Conference on Natural Language
+Processing (Volume 1: Long Papers), pages 4582–
+4597.
+Xun Liang, Hanyu Wang, Yezhaohui Wang, Shichao
+Song, Jiawei Yang, Simin Niu, Jie Hu, Dan Liu,
+Shunyu Yao, Feiyu Xiong, and Zhiyu Li. 2024. Con-
+trollable text generation for large language models:
+A survey. arXiv preprint arXiv:2408.12599.
+Yiqi Lin and Ru Wang. 2023. Bandit-nas: Bandit sam-
+pling method for neural architecture search. In 2023
+International Joint Conference on Neural Networks
+(IJCNN), pages 1–8. IEEE.
+Sijia Liu, Jie Chen, Pin-Yu Chen, and Alfred Hero. 2018.
+Zeroth-order online alternating direction method of
+multipliers: Convergence analysis and applications.
+In International Conference on Artificial Intelligence
+and Statistics, pages 288–297. PMLR.
+Sijia Liu, Pin-Yu Chen, Bhavya Kailkhura, Gaoyuan
+Zhang, Alfred O Hero III, and Pramod K Varshney.
+2020. A primer on zeroth-order optimization in sig-
+nal processing and machine learning: Principals, re-
+cent advances, and applications. IEEE Signal Pro-
+cessing Magazine, 37(5):43–54.
+Xiao Liu, Kaixuan Ji, Yicheng Fu, Weng Tam, Zhengx-
+iao Du, Zhilin Yang, and Jie Tang. 2022. P-tuning:
+Prompt tuning can be comparable to fine-tuning
+across scales and tasks. In Proceedings of the 60th
+Annual Meeting of the Association for Computational
+Linguistics (Volume 2: Short Papers), pages 61–68.
+Yuxi Liu, Renjia Deng, Yutong He, Xue Wang, Tao
+Yao, and Kun Yuan. 2025. MISA: Memory-efficient
+LLMs optimization with module-wise importance
+sampling. In The Thirty-ninth Annual Conference on
+Neural Information Processing Systems.
+Sadhika Malladi, Tianyu Gao, Eshaan Nichani, Alex
+Damian, Jason D Lee, Danqi Chen, and Sanjeev
+Arora. 2023. Fine-tuning language models with just
+forward passes. Advances in Neural Information
+Processing Systems, 36:53038–53075.
+Yurii Nesterov and Vladimir Spokoiny. 2017.
+Ran-
+dom gradient-free minimization of convex func-
+tions. Foundations of Computational Mathematics,
+17(2):527–566.
+OpenAI, Josh Achiam, Steven Adler, Sandhini Agarwal,
+Lama Ahmad, Ilge Akkaya, Florencia Leoni Ale-
+man, Diogo Almeida, Janko Altenschmidt, Sam Alt-
+man, Shyamal Anadkat, Red Avila, Igor Babuschkin,
+Suchir Balaji, Valerie Balcom, Paul Baltescu, Haim-
+ing Bao, Mohammad Bavarian, Jeff Belgum, and
+262 others. 2024. Gpt-4 technical report. Preprint,
+arXiv:2303.08774.
+Rui Pan, Xiang Liu, Shizhe Diao, Renjie Pi, Jipeng
+Zhang, Chi Han, and Tong Zhang. 2024. LISA: Lay-
+erwise importance sampling for memory-efficient
+large language model fine-tuning.
+In The Thirty-
+eighth Annual Conference on Neural Information
+Processing Systems.
+Mohammad Taher Pilehvar and Jose Camacho-Collados.
+2019. Wic: the word-in-context dataset for evaluat-
+ing context-sensitive meaning representations. In
+Proceedings of the 2019 Conference of the North
+American Chapter of the Association for Computa-
+tional Linguistics: Human Language Technologies,
+Volume 1 (Long and Short Papers), pages 1267–1273.
+Pranav Rajpurkar, Jian Zhang, Konstantin Lopyrev, and
+Percy Liang. 2016. Squad: 100,000+ questions for
+machine comprehension of text. In Proceedings of
+the 2016 Conference on Empirical Methods in Natu-
+ral Language Processing, pages 2383–2392.
+Jun Rao, Zepeng Lin, Xuebo Liu, Xiaopeng Ke, Lian
+Lian, Dong Jin, Shengjun Cheng, Jun Yu, and Min
+Zhang. 2025. APT: Improving specialist LLM perfor-
+mance with weakness case acquisition and iterative
+preference training. In Findings of the Association
+for Computational Linguistics: ACL 2025, pages
+20958–20980, Vienna, Austria. Association for Com-
+putational Linguistics.
+Jun Rao, Xuebo Liu, Hexuan Deng, Zepeng Lin, Zix-
+iong Yu, Jiansheng Wei, Xiaojun Meng, and Min
+Zhang. 2026. Dynamic sampling that adapts: Self-
+aware iterative data persistent optimization for math-
+ematical reasoning. In Findings of the Association
+for Computational Linguistics: ACL 2026.
+Jun Rao, Xuebo Liu, Lian Lian, Shengjun Cheng,
+Yunjie Liao, and Min Zhang. 2024.
+CommonIT:
+Commonality-aware instruction tuning for large lan-
+guage models via data partitions. In EMNLP, pages
+10064–10083, Miami, Florida, USA. Association for
+Computational Linguistics.
+Jun Rao, Fei Wang, Liang Ding, Shuhan Qi, Yibing
+Zhan, Weifeng Liu, and Dacheng Tao. 2022. Where
+does the performance improvement come from - a
+reproducibility concern about image-text retrieval. In
+SIGIR.
+Melissa Roemmele, Cosmin Adrian Bejan, and An-
+drew S Gordon. 2011.
+Choice of plausible alter-
+natives: An evaluation of commonsense causal rea-
+soning. In 2011 AAAI Spring Symposium Series.
+Hyunseok Seung, Jaewoo Lee, and Hyunsuk Ko. 2025.
+Low-rank curvature for zeroth-order optimization in
+llm fine-tuning. arXiv preprint arXiv:2511.07971.
+Richard Socher, Alex Perelygin, Jean Wu, Jason
+Chuang, Christopher D Manning, Andrew Y Ng, and
+
+
+Christopher Potts. 2013. Recursive deep models for
+semantic compositionality over a sentiment treebank.
+In Proceedings of the 2013 conference on empiri-
+cal methods in natural language processing, pages
+1631–1642.
+Mingjie Sun, Zhuang Liu, Anna Bair, and J Zico Kolter.
+2024. A simple and effective pruning approach for
+large language models. In The Twelfth International
+Conference on Learning Representations.
+Yan Sun, Tiansheng Huang, Liang Ding, Li Shen,
+and Dacheng Tao. 2025. Tezo: Empowering the
+low-rankness on the temporal dimension in the
+zeroth-order optimization for fine-tuning llms. arXiv
+preprint arXiv:2501.19057.
+Qitao Tan, Jun Liu, Zheng Zhan, Caiwen Ding, Yanzhi
+Wang, Xiaolong Ma, Jaewoo Lee, Jin Lu, and Geng
+Yuan. 2025. Harmony in divergence: Towards fast,
+accurate, and memory-efficient zeroth-order LLM
+fine-tuning. In The Thirty-ninth Annual Conference
+on Neural Information Processing Systems.
+Hugo Touvron, Louis Martin, Kevin Stone, Peter Al-
+bert, Amjad Almahairi, Yasmine Babaei, Nikolay
+Bashlykov, Soumya Batra, Prajjwal Bhargava, Shruti
+Bhosale, Dan Bikel, Lukas Blecher, Cristian Canton
+Ferrer, Moya Chen, Guillem Cucurull, David Esiobu,
+Jude Fernandes, Jeremy Fu, Wenyin Fu, and 49 oth-
+ers. 2023. Llama 2: Open foundation and fine-tuned
+chat models. arXiv preprint arXiv:2307.09288.
+Alex Wang, Yada Pruksachatkun, Nikita Nangia, Aman-
+preet Singh, Julian Michael, Felix Hill, Omer Levy,
+and Samuel Bowman. 2019. Superglue: A stickier
+benchmark for general-purpose language understand-
+ing systems.
+In Advances in Neural Information
+Processing Systems, volume 32. Curran Associates,
+Inc.
+Fei Wang, Li Shen, Liang Ding, Chao Xue, Ye Liu,
+and Changxing Ding. 2024. Simultaneous computa-
+tion and memory efficient zeroth-order optimizer for
+fine-tuning large language models. arXiv preprint
+arXiv:2410.09823.
+Fei Wang, Li Shen, Liang Ding, Chao Xue, Ye Liu,
+and Changxing Ding. 2025. Layer as puzzle pieces:
+Compressing large language models through layer
+concatenation. In The Thirty-ninth Annual Confer-
+ence on Neural Information Processing Systems.
+Ziming Yu, Pan Zhou, Sike Wang, Jia Li, Mi Tian, and
+Hua Huang. 2025. Zeroth-order fine-tuning of llms in
+random subspaces. In Proceedings of the IEEE/CVF
+International Conference on Computer Vision, pages
+4475–4485.
+Pengyun Yue, Xuanlin Yang, Mingqing Xiao, and
+Zhouchen Lin. 2025. PseuZO: Pseudo-zeroth-order
+algorithm for training deep neural networks. In The
+Thirty-ninth Annual Conference on Neural Informa-
+tion Processing Systems.
+Sheng Zhang, Xiaodong Liu, Jingjing Liu, Jianfeng
+Gao, Kevin Duh, and Benjamin Van Durme. 2018.
+Record: Bridging the gap between human and ma-
+chine commonsense reading comprehension. arXiv
+preprint arXiv:1810.12885.
+Susan Zhang, Stephen Roller, Naman Goyal, Mikel
+Artetxe, Moya Chen, Shuohui Chen, Christopher De-
+wan, Mona Diab, Xian Li, Xi Victoria Lin, Todor Mi-
+haylov, Myle Ott, Sam Shleifer, Kurt Shuster, Daniel
+Simig, Punit Singh Koura, Anjali Sridhar, Tianlu
+Wang, and Luke Zettlemoyer. 2022. Opt: Open pre-
+trained transformer language models. arXiv preprint
+arXiv:2205.01068.
+Yihua Zhang, Pingzhi Li, Junyuan Hong, Jiaxiang Li,
+Yimeng Zhang, Wenqing Zheng, Pin-Yu Chen, Ja-
+son D. Lee, Wotao Yin, Mingyi Hong, Zhangyang
+Wang, Sijia Liu, and Tianlong Chen. 2024. Revisit-
+ing zeroth-order optimization for memory-efficient
+LLM fine-tuning: A benchmark. In Forty-first Inter-
+national Conference on Machine Learning.
+Zhen Zhang, Yifan Yang, Kai Zhen, Nathan Susanj,
+Athanasios Mouchtaris, Siegfried Kunzmann, and
+Zheng Zhang. 2025. Mazo: Masked zeroth-order
+optimization for multi-task fine-tuning of large lan-
+guage models. In Proceedings of the 2025 Confer-
+ence on Empirical Methods in Natural Language
+Processing, pages 18537–18554.
+Jiawei Zhao, Zhenyu Zhang, Beidi Chen, Zhangyang
+Wang, Anima Anandkumar, and Yuandong Tian.
+2024. Galore: Memory-efficient LLM training by
+gradient low-rank projection. In Forty-first Interna-
+tional Conference on Machine Learning.
+Yanjun Zhao, Sizhe Dang, Haishan Ye, Guang Dai,
+Yi Qian, and Ivor Tsang. 2025. Second-order fine-
+tuning without pain for LLMs: A hessian informed
+zeroth-order optimizer. In The Thirteenth Interna-
+tional Conference on Learning Representations.
+Jiajun Zhou, Yifan Yang, Kai Zhen, Ziyue Liu, Yequan
+Zhao, Ershad Banijamali, Athanasios Mouchtaris,
+Ngai Wong, and Zheng Zhang. 2025. QuZO: Quan-
+tized zeroth-order fine-tuning for large language mod-
+els. In Proceedings of the 2025 Conference on Em-
+pirical Methods in Natural Language Processing,
+pages 5341–5359, Suzhou, China. Association for
+Computational Linguistics.
+Wenhao Zhu, Hongyi Liu, Qingxiu Dong, Jingjing Xu,
+Shujian Huang, Lingpeng Kong, Jiajun Chen, and
+Lei Li. 2024. Multilingual machine translation with
+large language models: Empirical results and analy-
+sis. In Findings of the Association for Computational
+Linguistics: NAACL 2024, pages 2765–2781.
+
+
+Table 3: Hyperparameter Settings. We list the com-
+mon settings shared across all ZO methods and the spe-
+cific hyperparameters for each baseline and AdaLeZO.
+Category
+Hyperparameter
+Value
+Common Settings for All ZO Methods
+General
+Batch Size
+16
+Learning Rate
+{1, 5, 10} × 10−7
+Perturbation Scale µ
+1 × 10−3
+Method-Specific Settings
+LOZO
+Rank r
+2
+Interval v
+50
+HiZOO
+Estimate times n
+1
+Smooth scale α
+1 × 10−8
+DiZO
+Projection Update Cycle
+100
+Projection Iterations
+10
+Smoothing Scalar
+0.1
+Projection Step Size
+2
+Clip Range
+0.2
+PseuZO
+Sliding Window L
+14
+Cycles / Epochs
+2 / 10
+Descent Formula
+λ(t) = λmax
+1+10t
+AdaLeZO (Ours)
+Sampling Ratio ρ
+0.2
+Temperature τ
+0.6
+Exploration Coeff. γ
+{0, 0.1}
+EMA Factor α
+0.1
+Clipping Threshold C
+{4, 16}
+Fine-Tuning (Reference)
+FT (Adam)
+Batch Size
+8
+Learning Rate
+1 × 10−5
+Scheduler
+Linear
+A
+Experiments Detial
+A.1
+Baseline
+We
+conducted
+comparative
+evaluations
+of
+AdaLeZO against three baseline approaches: zero-
+shot, in-context learning (ICL), fine-tuning (FT),
+and MeZO (Malladi et al., 2023). The zero-shot
+approach assesses both pre-trained models without
+any fine-tuning, serving as a lower-bound perfor-
+mance baseline. Fine-tuning (FT) is referenced
+to indicate the performance of non-quantized
+models. To further investigate the generalizability
+of AdaLeZO, we also compared it with four state-
+of-the-art MeZO-based zero-order optimization
+methods: LoZO (Chen et al., 2025), DiZO (Tan
+et al., 2025), HiZOO (Zhao et al., 2025), and
+PseuZO (Yue et al., 2025).
+A.2
+Models, Dataset, and Metrics
+Our experiments encompass two prominent model
+families: the OPT (Zhang et al., 2022) family and
+the LLaMA (Touvron et al., 2023; Grattafiori et al.,
+2024) family. To ensure comprehensive coverage
+of model scales, we selected four models from the
+OPT (Zhang et al., 2022) family: OPT-6.7B, OPT-
+13B, and OPT-30B. For contemporary relevance,
+we included LLaMA-2-7B (Touvron et al., 2023)
+and LLaMA-3.1-8B (Grattafiori et al., 2024) from
+the LLaMA family.
+For downstream evaluation, we employed eleven
+tasks commonly used in ZO optimization liter-
+ature.
+These include seven classification tasks
+from the SuperGLUE (Wang et al., 2019) bench-
+mark: SST-2 (Socher et al., 2013), RTE (Ben-
+tivogli et al., 2009), CB (De Marneffe et al.,
+2019), BoolQ (Zhang et al., 2018), WIC (Pilehvar
+and Camacho-Collados, 2019), WSC (Levesque
+et al., 2012), and MultiRC (Khashabi et al.,
+2018); two multiple-choice tasks from SuperGLUE
+benchmark: Copa (Roemmele et al., 2011) and
+ReCoRD (Zhang et al., 2018); and two question-
+answering tasks: SQuAD (Rajpurkar et al., 2016)
+and DROP (Dua et al., 2019), which we treat as
+generation tasks. For classification and multiple-
+choice tasks, we report accuracy; for generation
+tasks, we report the F1 score.
+A.3
+Implementation
+For all ZO methods, we ensured fair comparison
+by adopting the optimal hyperparameter settings
+from their original publications and conducting a
+grid search over learning rates. Detailed hyperpa-
+rameter configurations are provided in Table 3. For
+AdaLeZO, we used the default parameters specified
+in Table 3 across all experiments, except in ablation
+studies where only the parameters under investiga-
+tion were modified. AdaLeZO employs the same
+learning rate as the baseline for comparison.
+During training, all models were fine-tuned for
+20,000 steps with checkpoints saved every 5,000
+steps. We selected the checkpoint with the lowest
+validation loss for final evaluation on the test set.
+For each task, we used 1,000 samples for train-
+ing and 500 for validation; when fewer than 1,000
+samples were available, we used 100 for validation
+and the remainder for training. All available test
+samples were used for evaluation. To ensure statis-
+tical reliability, we repeated each experiment with
+three different random seeds and report the average
+performance metric (Rao et al., 2022).
+B
+Additional Ablation Studies
+In this section, we provide a granular analysis of the
+hyperparameters governing the Multi-Armed Ban-
+dit (MAB) mechanism in AdaLeZO, specifically
+
+
+Table 4: Ablation Study on LLaMA-2-7b. We report
+the average accuracy and standard deviation across 3
+seeds. Default parameters are underlined. Bold indi-
+cates the best performance. This table validates the
+contribution of each component in our Bandit-based
+strategy.
+Ablation Component
+SST-2
+BoolQ
+(Parameter)
+Avg.
+Std.
+Avg.
+Std.
+Sampling Ratio ρ
+0.1
+91.59
+0.40
+74.43
+1.86
+0.2
+93.81
+0.41
+74.37
+1.52
+0.4
+93.65
+0.70
+77.20
+1.01
+1.0 (Full)
+93.77
+0.69
+76.53
+1.78
+Temperature τ
+0.1 (Greedy)
+93.16
+0.13
+75.03
+2.48
+0.6
+93.81
+0.41
+74.37
+1.52
+1.0
+93.46
+0.41
+75.20
+1.91
+2.0 (Uniform)
+93.73
+0.24
+73.77
+4.60
+Clipping Threshold C
+1
+86.70
+0.61
+71.93
+2.57
+4
+93.81
+0.41
+74.37
+1.52
+12
+94.00
+0.13
+69.97
+5.01
+16
+94.00
+0.13
+69.97
+5.01
+Exploration γ
+0.0 (Pure Softmax)
+93.73
+0.89
+71.93
+2.48
+0.1
+93.81
+0.41
+74.37
+1.52
+0.3
+93.42
+1.51
+73.10
+1.56
+1.0 (Uniform)
+92.97
+0.24
+72.33
+1.76
+EMA Factor α
+0.1
+93.81
+0.41
+74.37
+1.52
+0.5
+92.85
+0.59
+75.10
+3.32
+the Reward EMA factor α, Temperature τ, and
+Exploration coefficient γ. These parameters are
+critical for balancing the trade-off between plastic-
+ity and stability in the non-stationary optimization
+landscape of LLM fine-tuning. The full numerical
+comparisons are detailed in Table 4.
+B.1
+Sensitivity to Bandit Hyperparameters
+Reward EMA Factor (α).
+The EMA factor α
+controls how quickly the bandit forgets historical
+rewards. A larger α makes the policy more re-
+sponsive to recent gradient estimates but also more
+susceptible to instantaneous noise. Comparing the
+default α = 0.1 with a more aggressive update
+rate α = 0.5, we observe in Table 4 that while
+α = 0.5 achieves comparable average accuracy,
+it introduces significant instability. Specifically,
+on the BoolQ dataset, the standard deviation for
+α = 0.5 is more than double that of α = 0.1 (3.32
+vs. 1.52). This result corroborates that in Zeroth-
+Order optimization, where gradient estimates natu-
+rally possess high variance, a lower α is preferable
+as it effectively smooths out the noise, providing a
+stable signal for layer importance.
+Temperature (τ).
+The temperature parameter τ
+modulates the sharpness of the Softmax distribu-
+tion derived from the estimated Q-values. Our re-
+sults indicate that extreme values are detrimental to
+performance. A low temperature (τ = 0.1) approx-
+imates a greedy strategy, which risks premature
+convergence to suboptimal layers and leads to high
+performance variance (Std 2.48 on BoolQ). Con-
+versely, a high temperature (τ = 2.0) approaches
+uniform sampling, diluting the benefits of adaptive
+selection. The choice of τ = 0.6 strikes an optimal
+balance, allowing the model to exploit sensitive
+layers while maintaining sufficient entropy in the
+sampling distribution.
+Exploration Coefficient (γ).
+We further verify
+the necessity of the explicit exploration term γ/L
+in Equation (4). The empirical results demonstrate
+that a small mixing coefficient γ = 0.1 consistently
+outperforms the pure Softmax strategy (γ = 0),
+particularly on challenging tasks. This confirms
+that ensuring a non-zero lower bound on sampling
+probabilities is crucial for preventing “layer starva-
+tion”, which is a scenario where potentially useful
+layers are permanently ignored due to early stochas-
+tic fluctuations, thereby maintaining the asymptotic
+validity of the estimator. When γ = 1, the method
+degenerates to random search, resulting in a sig-
+nificant performance decline on the SST-2 and
+BoolQ benchmarks. This observation indirectly
+corroborates the effectiveness of the proposed
+Multi-Armed Bandit strategy.
+C
+Impact of the Multi-Armed Bandit
+Policy versus Random Sparsity
+To empirically validate the necessity of the pro-
+posed MAB-driven adaptive layer selection, we
+must isolate the optimization benefits of our policy
+from the wall-clock speedups provided by raw spar-
+sity. To this end, we introduce a Random Sparse
+baseline that selects layers uniformly at random at
+each step, strictly utilizing the same sparsity budget
+as AdaLeZO (ρ = 0.2).
+We evaluate this baseline on the LLaMA-2-7B
+model across a 9-task subset of our evaluation suite.
+The results are summarized in Table 5.
+As shown in Table 5, AdaLeZO consistently out-
+
+
+Table 5: Comparison between AdaLeZO and the Random Sparse baseline on LLaMA-2-7B. Both methods operate
+under identical sparsity budgets (ρ = 0.2). The MAB policy yields a +2.12% average improvement.
+Method
+SST-2
+RTE
+BoolQ
+WSC
+WiC
+MultiRC
+SQuAD
+ReCoRD
+AVG.
+Random Sparse
+92.35
+64.62
+73.57
+61.33
+58.97
+61.43
+87.88
+80.73
+72.22
+AdaLeZO
+94.00
+66.19
+76.30
+62.51
+60.20
+70.43
+88.49
+81.40
+74.34
+Improvement
++1.65
++1.57
++2.73
++1.18
++1.23
++9.00
++0.61
++0.67
++2.12
+performs uniform random selection by 2.12% on
+average. The performance gap is particularly pro-
+nounced on complex reasoning and comprehension
+tasks, with significant gains of up to 9.00% on Mul-
+tiRC and 2.73% on BoolQ.
+This rigorously confirms that the MAB policy
+is strictly necessary. While raw sparsity alone pro-
+vides the computational acceleration, uniformly
+discarding layers leads to a severe loss of critical
+gradient signals. AdaLeZO effectively identifies
+and focuses updates on the most sensitive parame-
+ters, preventing degradation and maintaining robust
+accuracy under high sparsity constraints.
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Training Steps
+0.2
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Pearson Correlation (r)
+Strong Correlation (r=0.8)
+Instantaneous
+Accumulated
+Figure 6: The Pearson correlation between the layer
+sampling probabilities assigned by AdaLeZO and the
+gradient norms computed by Adam. Instantaneous cor-
+relation exhibits substantial fluctuations, reflecting the
+high variance inherent in ZO estimates. In contrast,
+accumulated statistics converge steadily to r ≈0.88,
+demonstrating that AdaLeZO effectively recovers true
+layer sensitivity through temporal aggregation.
+D
+Mechanism Analysis
+Analyzing the Structural Learning Capability of
+AdaLeZO.
+A central question arises: Given only
+noisy Zeroth-Order (ZO) scalar feedback, does
+AdaLeZO genuinely “learn” the hierarchical struc-
+ture of the model, or is it merely performing a
+random walk?
+To address this, we tracked the Pearson correla-
+tion coefficient r between the layer sampling prob-
+0
+5
+10
+15
+20
+25
+30
+Transformer Layer Index
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Normalized Magnitude / Probability
+Adaptation
+Shallow Layers
+Deep Layers
+Oracle Sensitivity (Adam)
+AdaLeZO (Initial, first 1% steps, r=0.32)
+AdaLeZO (Learned, last 40% steps, r=0.82)
+Figure 7: Layer-wise sensitivity alignment on OPT-6.7b
+(SST-2). We compare the ground truth sensitivity pro-
+file (derived from Adam’s accumulated gradient norms)
+with AdaLeZO’s learned sampling probabilities. While
+the initial policy (Gray, r = 0.32) is nearly random,
+AdaLeZO autonomously converges to a policy (Orange,
+r = 0.82) that strongly correlates with the oracle sen-
+sitivity, demonstrating its ability to identify important
+layers without first-order gradients.
+ability distribution πt of AdaLeZO and the Oracle
+(gradient norms calculated by Adam). As shown
+in Figure 6, we observed a significant “Temporal
+Denoising” phenomenon:
+Stochasticity of Instantaneous Estimates: The
+gray curve illustrates that the single-step instan-
+taneous correlation exhibits severe oscillations
+(r ∈[−0.1, 0.6]). This observation aligns with
+the theoretical properties of zeroth-order optimiza-
+tion. Specifically, since probing occurs along a
+single random direction z at each step, the individ-
+ual gradient estimate ˆg suffers from extremely high
+variance, causing the algorithm to appear engaged
+in disordered exploration over short time scales.
+Robustness of Accumulated Signals: Con-
+versely, examining the cumulative mean of the sam-
+pling probabilities, denoted as ¯πT =
+1
+T
+PT
+t=1 πt
+(solid orange line), reveals a distinct trend. The
+correlation steadily ascends from an initial value of
+0.3, ultimately reaching 0.88 upon convergence.
+Furthermore, in Figure 7, we visualize the cu-
+mulative probability distribution curves of the
+
+
+AdaLeZO layer sampling at both the initial and
+final stages of training. It is clearly observable that
+during the early stage, the activation probability
+distribution across layers exhibits high variance, re-
+sembling random noise, and diverges significantly
+from the true gradient distribution. In contrast,
+during the late stage, the disparities in activation
+probabilities across layers diminish, resulting in a
+smoother curve. Concurrently, the correlation with
+the true gradient increases from r = 0.32 initially
+to r = 0.82. This demonstrates that AdaLeZO ef-
+fectively achieves denoising and approximates the
+true gradient distribution.
+Conclusion: These results provide compelling
+evidence that AdaLeZO functions as a Tempo-
+ral Filter. While individual time steps are dom-
+inated by stochastic noise, the true gradient sig-
+nal maintains consistency across the temporal di-
+mension.
+Through continuous updates via the
+Bandit mechanism, AdaLeZO successfully inte-
+grates low-frequency structural signals from high-
+frequency noise, thereby accurately reconstructing
+the model’s intrinsic parameter sensitivity distribu-
+tion without computing backpropagation.
+E
+Convergence Analysis
+AdaLeZO Achieves Faster Convergence than
+MeZO. Figure 8 illustrates the loss convergence
+rates of fine-tuning LLaMA models across vari-
+ous tasks using both AdaLeZO and MeZO. Un-
+der identical learning rates, AdaLeZO consistently
+demonstrates faster convergence than MeZO, even
+without considering wall-clock time acceleration.
+This advantage is particularly pronounced on the
+more robust LLaMA-3.1-8B model; for example,
+on the MultiRC task, AdaLeZO outpaces MeZO by
+more than 2× in terms of convergence speed. The
+improvements in wall-clock time are even more
+substantial across all tasks. These results highlight
+the effectiveness of AdaLeZO in variance reduc-
+tion, enabling the model to rapidly converge to
+regions of lower loss.
+F
+Theoretical Analysis
+In this section, we provide a comprehensive con-
+vergence analysis of the AdaLeZO algorithm. We
+rely on the Gaussian smoothing framework to an-
+alyze the properties of ZO optimization. We first
+introduce the necessary notations and assumptions,
+then analyze the bias and variance of the AdaLeZO
+estimator, and finally establish the convergence rate
+for non-convex objective functions.
+F.1
+Preliminaries and Assumptions
+Consider the optimization problem minθ∈Rd L(θ).
+We partition the parameter vector θ into L
+groups according to layer structure, denoted as
+{θ(1), . . . , θ(L)}.
+Gaussian Smoothing.
+Following Nesterov and
+Spokoiny (Nesterov and Spokoiny, 2017), we de-
+fine the Gaussian smoothed approximation of L
+with smoothing parameter µ > 0 as:
+Lµ(θ) = Eu∼N(0,Id)[L(θ + µu)].
+(7)
+It is well-known that Lµ is continuously differen-
+tiable even if L is non-smooth. The gradient of Lµ
+is given by:
+∇Lµ(θ) = Eu∼N(0,Id)
+L(θ + µu) −L(θ)
+µ
+u
+
+.
+(8)
+Assumptions.
+We make the following stan-
+dard assumptions for non-convex ZO optimiza-
+tion (Ghadimi and Lan, 2013; Liu et al., 2018).
+Assumption F.1 (L-Smoothness). The objective
+function L(θ) is differentiable and Lg-smooth,
+meaning its gradient is Lipschitz continuous:
+∥∇L(θ1) −∇L(θ2)∥≤Lg∥θ1 −θ2∥,
+∀θ1, θ2 ∈Rd.
+(9)
+Assumption F.2 (Bounded Gradient). The gradient
+of the objective function is bounded:
+E[∥∇L(θ)∥2] ≤G2.
+(10)
+Assumption F.2 is often relaxed in proofs, but it
+helps simplify the variance bound.
+Assumption F.3 (Function Boundedness). The opti-
+mal function value is bounded from below:
+L∗= inf
+θ L(θ) > −∞.
+(11)
+Key Lemmas for Gaussian Smoothing.
+Based
+on Assumption F.1, the smoothed function Lµ in-
+herits smoothness and approximates L well.
+Lemma F.1 (Properties of Lµ, (Nesterov and
+Spokoiny, 2017)). Under Assumption F.1, for any
+θ ∈Rd:
+1. The
+gradient
+difference
+is
+bounded:
+∥∇Lµ(θ) −∇L(θ)∥≤µdLg
+2
+.
+2. Lµ is Lµ-smooth with Lµ ≤Lg.
+3. Eu∼N(0,I)[∥∇Lµ(θ) −L(θ+µu)−L(θ)
+µ
+u∥2] ≤
+µ2d2L2
+g + d∥∇L(θ)∥2.
+
+
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Training Steps
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+0.8
+Training Loss
+Convergence Comparison: LLaMA-2-7B on SST2
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+Wall-clock Time (s)
+0.2
+0.4
+0.6
+0.8
+Loss
+Efficiency (vs. Time)
+MeZO
+AdaLeZO (Ours)
+(a) LLaMA-2-7B & SST2
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Training Steps
+0.7
+0.8
+0.9
+1.0
+1.1
+Training Loss
+Convergence Comparison: LLaMA-2-7B on CB
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+Wall-clock Time (s)
+0.7
+0.8
+0.9
+1.0
+1.1
+Loss
+Efficiency (vs. Time)
+MeZO
+AdaLeZO (Ours)
+(b) LLaMA-2-7B & CB
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Training Steps
+0.625
+0.650
+0.675
+0.700
+0.725
+0.750
+0.775
+0.800
+Training Loss
+Convergence Comparison: LLaMA-2-7B on WSC
+0
+2500
+5000
+7500
+10000 12500 15000 17500
+Wall-clock Time (s)
+0.65
+0.70
+0.75
+0.80
+Loss
+Efficiency (vs. Time)
+MeZO
+AdaLeZO (Ours)
+(c) LLaMA-2-7B & WSC
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Training Steps
+0.60
+0.65
+0.70
+0.75
+0.80
+0.85
+0.90
+Training Loss
+Convergence Comparison: LLaMA-2-7B on WIC
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+Wall-clock Time (s)
+0.60
+0.65
+0.70
+0.75
+0.80
+0.85
+0.90
+Loss
+Efficiency (vs. Time)
+MeZO
+AdaLeZO (Ours)
+(d) LLaMA-2-7B & WIC
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Training Steps
+0.35
+0.40
+0.45
+0.50
+0.55
+0.60
+0.65
+0.70
+Training Loss
+Convergence Comparison: LLaMA-3.1-8B on BoolQ
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+Wall-clock Time (s)
+0.4
+0.5
+0.6
+0.7
+Loss
+Efficiency (vs. Time)
+MeZO
+AdaLeZO (Ours)
+(e) LLaMA-3.1-8B & BoolQ
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Training Steps
+0.40
+0.45
+0.50
+0.55
+0.60
+0.65
+0.70
+Training Loss
+Convergence Comparison: LLaMA-3.1-8B on MultiRC
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+Wall-clock Time (s)
+0.40
+0.45
+0.50
+0.55
+0.60
+0.65
+0.70
+Loss
+Efficiency (vs. Time)
+MeZO
+AdaLeZO (Ours)
+(f) LLaMA-3.1-8B & MultiRC
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Training Steps
+1.6
+1.8
+2.0
+2.2
+Training Loss
+Convergence Comparison: LLaMA-3.1-8B on Copa
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+Wall-clock Time (s)
+1.6
+1.8
+2.0
+2.2
+Loss
+Efficiency (vs. Time)
+MeZO
+AdaLeZO (Ours)
+(g) LLaMA-3.1-8B & Copa
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Training Steps
+1.0
+1.5
+2.0
+2.5
+3.0
+3.5
+4.0
+Training Loss
+Convergence Comparison: LLaMA-3.1-8B on DROP
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+Wall-clock Time (s)
+1.0
+1.5
+2.0
+2.5
+3.0
+3.5
+4.0
+Loss
+Efficiency (vs. Time)
+MeZO
+AdaLeZO (Ours)
+(h) LLaMA-3.1-8B & DROP
+Figure 8: Loss convergence curves for fine-tuning LLaMA models using ZO optimizers. In the main plot, the
+x-axis represents training steps, while in the inset, it indicates wall-clock time. Evidently, under the same number of
+fine-tuning steps, AdaLeZO achieves faster convergence compared to MeZO.
+F.2
+Estimator Analysis
+Subspace Smoothing vs. Full Smoothing.
+Un-
+like standard ZO methods that perturb the entire pa-
+rameter space, AdaLeZO generates perturbations
+strictly within an active subspace determined by
+the sampled layers It. From the perspective of
+Randomized Block Coordinate Descent (RBCD),
+the finite difference on this sparse subspace esti-
+mates the gradient of the objective, smoothed only
+over that specific subspace. While masking intro-
+duces cross-layer Hessian interference relative to
+full-space Gaussian smoothing, Taylor expansion
+shows that these cross-layer terms have zero expec-
+tation to first order due to the independence of layer-
+wise perturbations. As µ →0, both the subspace-
+smoothed and full-smoothed expectations asymp-
+totically converge to the true non-smooth gradient
+∇L(θ), with the discrepancy rigorously bounded
+by O(µdLg). The primary structural bias in our
+practical implementation arises not from this sparse
+sampling itself, but from the variance-control clip-
+ping mechanism, which we explicitly bound in the
+following sections.
+Let zt ∼N(0, Id) be the random perturbation
+vector at step t. The standard symmetric difference
+ZO estimator is:
+ˆgZO
+t
+= L(θt + µzt) −L(θt −µzt)
+2µ
+zt.
+(12)
+From (Malladi et al., 2023), we know Ezt[ˆgZO
+t ] =
+∇Lµ(θt).
+AdaLeZO applies a masking matrix Mt based
+on sampling. Let pt ∈∆L−1 be the sampling
+distribution. Let ρ ∈(0, 1] be the sampling ratio
+parameter (corresponding to adalezo_k_ratio).
+The number of sampling draws is determined by
+K = max(1, ⌊ρL⌋). We perform K independent
+draws with replacement. Let Nt,l ∈{0, . . . , K}
+be the number of times layer l is selected. The
+AdaLeZO estimator is:
+ˆgAda,(l)
+t
+=
+Nt,l
+Kpt(l)ˆgZO,(l)
+t
+.
+(13)
+F.2.1
+Unbiasedness
+Theorem F.1 (Unbiasedness wrt Smoothed Gradi-
+ent). The AdaLeZO estimator is an unbiased esti-
+mator of the smoothed gradient ∇Lµ(θt).
+Proof. First, we analyze the expectation condi-
+tioned on the perturbation zt.
+The random-
+ness comes solely from the sampling counts Nt,l.
+Since sampling is with replacement, Nt,l
+∼
+Binomial(K, pt(l)), implies E[Nt,l] = Kpt(l).
+ESt[ˆgAda,(l)
+t
+| zt] = ESt
+ Nt,l
+Kpt(l)ˆgZO,(l)
+t
+
+= ˆgZO,(l)
+t
+Kpt(l)ESt[Nt,l]
+= ˆgZO,(l)
+t
+.
+(14)
+Since this holds for all layers, ESt[ˆgAda
+t
+| zt] = ˆgZO
+t .
+Taking the expectation over zt:
+Ezt,St[ˆgAda
+t
+] = Ezt[ˆgZO
+t ] = ∇Lµ(θt).
+(15)
+Proposition F.1 (Finite-C Bias Bound). Under As-
+sumption F.2, the bias introduced by the clipping
+threshold C is bounded by:
+∥Bias∥= ∥E[˜gAda
+t
+] −∇Lµ(θt)∥
+≤G
+X
+l:pt(l)<
+1
+CK
+(1 −CKpt(l)).
+(16)
+
+
+Proof. The expected value of the clipped estimator
+for layer l is ESt[˜gAda,(l)
+t
+] = ˜Wt,lE[Nt,l]ˆgZO,(l)
+t
+=
+min(1, CKpt(l))ˆgZO,(l)
+t
+. The bias is the norm of
+the difference between this expectation and the un-
+biased ZO gradient. Notice that (Wt,l −˜Wt,l) > 0
+if and only if CKpt(l) < 1, i.e., pt(l) <
+1
+CK .
+Applying the triangle inequality and taking the ex-
+pectation over zt:
+∥Bias∥≤
+X
+l:pt(l)<
+1
+CK
+(1 −CKpt(l))E[∥ˆgZO,(l)
+t
+∥].
+(17)
+Since E[∥ˆgZO,(l)
+t
+∥] ≤E[∥ˆgZO
+t ∥] ≤G (derived from
+Assumption F.2 and Lemma F.1), the bound holds.
+This explicit formulation corroborates our abla-
+tion study: setting a moderate C (e.g., C = 4)
+ensures that only layers with negligibly small
+sampling probabilities contribute to the bounded
+bias, effectively balancing the bias-variance trade-
+off.
+F.2.2
+Variance Reduction
+Theorem F.2 (Variance Decomposition and Opti-
+mality). Let v(l)
+t
+= (ˆgZO,(l)
+t
+)2 be the squared mag-
+nitude of the dense ZO gradient on layer l. Con-
+ditioned on zt, the total variance of the AdaLeZO
+estimator is:
+VarSt(ˆgAda
+t
+| zt) = 1
+K
+L
+X
+l=1
+v(l)
+t
+
+1
+pt(l) −1
+
+.
+(18)
+This variance is minimized when pt(l) ∝
+q
+v(l)
+t
+=
+|ˆgZO,(l)
+t
+|.
+Proof. Using the properties of the Binomial distri-
+bution Var(Nt,l) = Kpt(l)(1 −pt(l)):
+Var(ˆgAda,(l)
+t
+| zt) =
+ 
+ˆgZO,(l)
+t
+Kpt(l)
+!2
+Var(Nt,l)
+=
+v(l)
+t
+K2pt(l)2 · Kpt(l)(1 −pt(l))
+= v(l)
+t
+K
+
+1
+pt(l) −1
+
+.
+(19)
+Summing over layers (assuming independence of
+sampling counts between layers implies additivity
+of variance for the norm, or simply analyzing the
+trace of the covariance):
+V (p) =
+L
+X
+l=1
+Var(ˆgAda,(l)
+t
+| zt)
+= 1
+K
+ L
+X
+l=1
+v(l)
+t
+pt(l) −
+L
+X
+l=1
+v(l)
+t
+!
+.
+(20)
+To minimize V (p) subject to P pt(l) = 1, we use
+the Cauchy-Schwarz inequality on the first term:
+ L
+X
+l=1
+v(l)
+t
+pt(l)
+! L
+X
+l=1
+pt(l)
+!
+≥
+ L
+X
+l=1
+q
+v(l)
+t
+!2
+.
+(21)
+Equality holds when
+q
+v(l)
+t /pt(l) = c, i.e., pt(l) ∝
+q
+v(l)
+t
+= |ˆgZO,(l)
+t
+|. Thus, allocating the sampling
+probability proportional to the gradient magnitude
+minimizes the estimation variance.
+While Theorem F.2 demonstrates the theoretical
+optimality of adaptive sampling, the unclipped IPW
+weight can cause infinite variance if pt(l) →0.
+The clipping mechanism resolves this while explic-
+itly preserving the fundamental dimension depen-
+dence.
+Theorem F.3 (Explicit Variance Bound with Clip-
+ping). For the clipped AdaLeZO estimator ˜gAda
+t
+,
+the second moment is strictly capped by the clip-
+ping threshold C, while preserving the intrinsic
+dimension dependence O(d) of the ZO gradient:
+E[∥˜gAda
+t
+∥2] ≤(C + 1)E[∥ˆgZO
+t ∥2].
+(22)
+Proof. For a specific layer l, the second moment is
+E[∥˜gAda,(l)
+t
+∥2] = ˜W 2
+t,lE[N2
+t,l]∥ˆgZO,(l)
+t
+∥2. For the Bi-
+nomial variable Nt,l, E[N2
+t,l] = Kpt(l)(1−pt(l))+
+K2pt(l)2 ≤Kpt(l) + K2pt(l)2. We bound the
+multiplier Ml = ˜W 2
+t,lE[N2
+t,l] by analyzing two dis-
+joint cases:
+Case 1: No clipping occurs (
+1
+Kpt(l) ≤C, which
+implies Kpt(l) ≥1
+C ).
+Ml ≤
+1
+K2pt(l)2 (Kpt(l) + K2pt(l)2)
+=
+1
+Kpt(l) + 1 ≤C + 1.
+(23)
+Case 2: Clipping occurs (
+1
+Kpt(l) > C, which
+implies Kpt(l) < 1
+C ).
+Ml = C2(Kpt(l) + K2pt(l)2)
+≤C2
+ 1
+C + 1
+C2
+
+= C + 1.
+(24)
+
+
+In all scenarios, the multiplier Ml ≤C + 1.
+Summing the contributions over all layers:
+E[∥˜gAda
+t
+∥2] ≤(C + 1)
+L
+X
+l=1
+E[∥ˆgZO,(l)
+t
+∥2]
+= (C + 1)E[∥ˆgZO
+t ∥2].
+(25)
+This explicitly resolves any concerns regarding
+a “dimension-free paradox”. The fundamental di-
+mension dependence O(d) is correctly and fully
+preserved within the dense ZO gradient’s second
+moment E[∥ˆgZO
+t ∥2]. The clipped IPW mechanism
+via MAB strictly bounds the variance amplification
+multiplier at O(C), preventing unresolvable diver-
+gence without artificially suppressing the intrinsic
+dimension scaling.
+F.3
+Convergence Rate Analysis
+We now prove the main convergence theorem.
+Theorem F.4 (Non-Convex Convergence). Suppose
+Assumptions F.1 and F.3 hold. Let the learning
+rate be ηt =
+1
+√
+LµT . Then, AdaLeZO yields the
+following bound on the gradient of the smoothed
+function:
+min
+0≤t<T E[∥∇Lµ(θt)∥2] ≤2
+p
+Lµ(L(θ0) −L∗)
+√
+T
++ Cσ2
+√
+T
+,
+(26)
+where C is a constant related to the variance. Fur-
+thermore, considering the smoothing bias, for the
+original function L:
+E[∥∇L(θt)∥2] ≤O
+ 1
+√
+T
+
++ O(µ2d2).
+(27)
+Proof. Step 1: Descent Lemma on Smoothed
+Function. Since Lµ is Lµ-smooth:
+Lµ(θt+1) ≤Lµ(θt) + ⟨∇Lµ(θt), θt+1 −θt⟩
++ Lµ
+2 ∥θt+1 −θt∥2.
+(28)
+Substituting the update rule θt+1 = θt −ηtˆgAda
+t
+:
+Lµ(θt+1) ≤Lµ(θt) −ηt⟨∇Lµ(θt), ˆgAda
+t
+⟩
++ Lµη2
+t
+2
+∥ˆgAda
+t
+∥2.
+(29)
+Step 2: Expectation over Sampling and Per-
+turbation.
+Take the total expectation E
+=
+Ezt,St[· | θt].
+Using Theorem F.1 (E[ˆgAda
+t
+] =
+∇Lµ(θt)):
+E[Lµ(θt+1)] ≤Lµ(θt) −ηt∥∇Lµ(θt)∥2
++ Lµη2
+t
+2
+E[∥ˆgAda
+t
+∥2].
+(30)
+Using the variance definition E[∥X∥2] = Var(X)+
+∥E[X]∥2:
+E[∥ˆgAda
+t
+∥2] = Var(ˆgAda
+t
+) + ∥∇Lµ(θt)∥2.
+(31)
+Let the variance be bounded by σ2 (a combination
+of ZO variance and sampling variance).
+E[Lµ(θt+1)] ≤Lµ(θt)
+−ηt
+
+1 −Lµηt
+2
+
+∥∇Lµ(θt)∥2
++ Lµη2
+t σ2
+2
+.
+(32)
+Step 3: Telescoping Sum. Set ηt =
+1
+√
+T . For
+large T, 1 −Lµηt
+2
+≥1
+2. Rearranging:
+ηt
+2 ∥∇Lµ(θt)∥2 ≤Lµ(θt)−E[Lµ(θt+1)]+Lµη2
+t σ2
+2
+.
+(33)
+Summing from t = 0 to T −1 and dividing by
+Tηt/2:
+1
+T
+T−1
+X
+t=0
+E[∥∇Lµ(θt)∥2] ≤2(Lµ(θ0) −L∗)
+√
+T
++Lµσ2
+√
+T
+.
+(34)
+Step 4: Relating back to L. From Lemma F.1,
+∥∇Lµ(θ) −∇L(θ)∥≤µdLg
+2
+. Using ∥a + b∥2 ≤
+2∥a∥2 + 2∥b∥2:
+∥∇L(θt)∥2 ≤2∥∇Lµ(θt)∥2
++ 2∥∇L(θt) −∇Lµ(θt)∥2
+≤2∥∇Lµ(θt)∥2 + µ2d2L2
+g
+2
+.
+(35)
+Substituting the bound for ∇Lµ, we obtain the final
+convergence rate:
+min
+t
+E[∥∇L(θt)∥2] ≤O
+ 1
+√
+T
+
++ O(µ2d2).
+(36)
+This confirms that AdaLeZO converges to a neigh-
+borhood of the stationary point, with the radius
+controlled by the smoothing parameter µ and di-
+mension d.
+
+
+10
+1
+Adam Gradient Norm 
+(l)
+F
+10
+1
+10
+0
+10
+1
+MeZO Estimated Magnitude |g|
+ZO Signal Fidelity (Raw Scatter)
+0
+5
+10
+15
+20
+25
+30
+y=x (Ideal)
+(a) Raw Correlation Scatter
+10
+1
+4 × 10
+0
+6 × 10
+0
+2 × 10
+1
+Oracle Gradient Norm (Binned)
+10
+1
+3 × 10
+0
+4 × 10
+0
+6 × 10
+0
+2 × 10
+1
+Average ZO Estimate
+Statistical Consistency: Binned Trend
+Binned Average
+(b) Binned Average Trend
+Figure 9: Signal Fidelity Analysis of ZO Estimates. We investigate whether the noisy Zeroth-Order estimates
+can serve as a valid proxy for layer sensitivity. (a) The scatter plot shows the ZO estimate magnitude |ˆg| versus
+the Oracle gradient norm ∥∇θ(l)L∥F for individual layers across steps. Despite the variance inherent to random
+projection, a positive Spearman correlation (ρ = 0.48) is observed. (b) By binning the oracle norms and averaging
+the corresponding ZO estimates, a strict monotonic relationship is revealed, confirming that ZO perturbations
+statistically preserve the relative importance ranking of layers. Empirical validation of ZO signal fidelity. (Left) A
+scatter plot comparing the oracle gradient norm ∥∇θ(l)L∥F (computed via backpropagation) against the zeroth-
+order estimated magnitude |ˆg| for each layer during fine-tuning. Despite the high variance intrinsic to random
+perturbations, we observe a positive Spearman correlation (ρ ≈0.48), indicating that ZO estimates preserve the
+relative ranking of layer sensitivity. (Right) Statistical consistency analysis using binned data. When layers are
+grouped by their oracle gradient norms, the average ZO estimate exhibits a strictly monotonic increasing trend with
+tight error bars (SEM). This confirms that, on expectation, ZO feedback serves as a reliable proxy for identifying
+sensitive layers, validating the feasibility of using ZO signals as rewards in a Multi-Armed Bandit framework.
+Table 6: Scalability Analysis on OPT Series. We report accuracy (%) across various model scales. AdaLeZO
+maintains competitive or superior performance compared to MeZO as model size increases. The best result between
+ZO methods is marked in bold.
+Method
+SST-2
+RTE
+BoolQ
+WSC
+WIC
+SQuAD
+AVG.
+OPT-13B
+Zero-shot
+58.80
+59.60
+59.00
+38.50
+55.00
+46.20
+52.85
+MeZO
+91.45±0.47
+71.36±2.80
+70.60±3.46
+56.09±9.48
+60.92±1.57
+84.36±0.58
+72.46±3.06
+AdaLeZO
+92.20±0.41
+71.72±0.83
+70.00±0.95
+57.37±7.28
+60.03±1.70
+83.52±0.80
+72.48±2.00
+OPT-30B
+Zero-shot
+56.70
+52.00
+39.10
+38.50
+50.20
+46.50
+47.17
+MeZO
+89.91±0.31
+65.46±1.04
+68.10±0.87
+57.10±1.81
+57.37±8.18
+80.31±0.51
+69.71±2.12
+AdaLeZO
+90.75±0.48
+64.98±0.95
+67.63±0.80
+58.01±7.77
+57.42±1.26
+80.19±0.98
+69.83±2.04
+
+
+Table 7: Comparison of memory footprint and latency breakdown across different ZO methods on OPT-6.7B. Bold
+indicates the best performance in each group. Our Ada series achieves significant speedup with negligible overhead.
+Method
+Peak Mem.
+Latency Breakdown (s)
+Total Time
+SpeedUp
+(GB) ↓
+Perturb
+Forward
+Update
+(s) ↓
+↑
+MeZO
+15.56
+0.32
+0.49
+0.11
+0.91
+1.00×
+AdaLeZO
+15.56
+0.04
+0.49
+0.01
+0.53
+1.70×
+LOZO
+15.58
+0.27
+0.49
+0.09
+0.85
+1.00×
+AdaLoZO
+15.58
+0.03
+0.49
+0.01
+0.53
+1.59×
+DiZO
+27.96
+0.31
+0.49
+0.11
+0.92
+1.00×
+AdaDiZO
+27.96
+0.03
+0.49
+0.01
+0.54
+1.71×
+HiZOO
+27.96
+0.60
+0.75
+0.37
+1.73
+1.00×
+AdaHiZOO
+27.96
+0.06
+0.76
+0.03
+0.85
+2.03×
+PseuZO
+16.71
+0.21
+0.53
+1.34
+2.08
+1.00×
+AdaPZO
+16.71
+0.02
+0.54
+0.15
+0.70
+2.97×
+Table 8: Detailed comparison of per-step training latency (in seconds) and speedup ratios across tasks with varying
+sequence lengths. Tfwd denotes forward pass time, and Tovh denotes overhead (perturbation + update).
+Task
+Length
+MeZO
+AdaLeZO (Ours)
+Speedup
+Tfwd
+Tovh
+Total
+Tfwd
+Tovh
+Total
+Copa/SST2
+15
+0.047
+0.421
+0.469
+0.048
+0.044
+0.091
+5.13×
+WIC
+42
+0.095
+0.421
+0.517
+0.097
+0.047
+0.144
+3.60×
+WSC
+51
+0.114
+0.423
+0.537
+0.116
+0.048
+0.164
+3.28×
+RTE
+84
+0.177
+0.420
+0.598
+0.178
+0.045
+0.224
+2.67×
+CB
+91
+0.198
+0.425
+0.623
+0.199
+0.046
+0.245
+2.54×
+BoolQ
+132
+0.283
+0.421
+0.704
+0.286
+0.045
+0.331
+2.13×
+SQuAD
+188
+0.392
+0.421
+0.813
+0.392
+0.042
+0.434
+1.87×
+ReCoRD
+247
+0.490
+0.425
+0.915
+0.498
+0.044
+0.542
+1.69×
+DROP
+307
+0.622
+0.425
+1.048
+0.620
+0.043
+0.663
+1.58×
+MultiRC
+373
+0.730
+0.425
+1.155
+0.741
+0.042
+0.783
+1.48×
+
+
+Algorithm 1 AdaLeZO: Adaptive Layer-wise Zeroth-Order Optimization
+Require: Model parameters θ ∈Rd partitioned into L layers {θ(1), . . . , θ(L)};
+Learning rate η; Perturbation scale µ; Sampling ratio ρ;
+// Bandit Hyperparameters: Temperature τ, EMA factor α, Exploration γ, IPW Clipping C.
+1: Initialize: Reward estimates Q ←0 ∈RL; Time t ←0.
+2: Initial Sampling: Run RESAMPLELAYERS() to obtain initial I, n, p.
+3: for t = 0, 1, . . . , T −1 do
+4:
+Sample random seed st.
+5:
+// Phase 1: Sparse Perturbation & Loss Evaluation
+6:
+θ ←PERTURB(θ, I, µ, st)
+// *Perturbation
+7:
+L+ ←L(θ)
+// *Forward Pass
+8:
+θ ←PERTURB(θ, I, −2µ, st)
+// *Perturbation
+9:
+L−←L(θ)
+// *Forward Pass
+10:
+θ ←PERTURB(θ, I, µ, st)
+// *Perturbation
+11:
+Estimate scalar gradient proxy: ˆgscalar ←L+−L−
+2µ
+12:
+// Phase 2: Count-Aware Sparse Update
+13:
+for each active layer l ∈I do
+14:
+Set seed (st + l) and sample noise z(l) ∼N(0, Idl).
+15:
+// Calculate Adaptive Weight
+16:
+wl ←min
+
+1
+K·pl , C
+
+// Clipped IPW weight
+17:
+nl ←n[l]
+// Multiplicity from sampling with replacement
+18:
+// Update Layer Parameters
+19:
+ˆg(l) ←ˆgscalar · wl · nl · z(l)
+20:
+θ(l) ←θ(l) −η · ˆg(l)
+// *Update
+21:
+// Update Bandit Estimates
+22:
+Ql ←(1 −α)Ql + α|ˆgscalar|
+// Update reward tracking
+23:
+end for
+24:
+// Phase 3: Adaptive Re-sampling for Next Step
+25:
+RESAMPLELAYERS()
+26: end for
+27: Procedure PERTURB(θ, I, δ, s):
+28: for layer l ∈I do
+29:
+Set seed (s + l); Sample z(l) ∼N(0, Idl)
+30:
+θ(l) ←θ(l) + δ · z(l)
+31: end for
+32: return θ
+33: Procedure RESAMPLELAYERS():
+34:
+K ←max(1, ⌊ρL⌋)
+35:
+// Compute Sampling Probabilities
+36:
+psoft ←Softmax(Q/τ)
+37:
+p ←(1 −γ)psoft + γ/L
+// Mix with uniform exploration
+38:
+// Sampling with Replacement
+39:
+Sample indices S ∼Multinomial(K, p)
+40:
+I ←Unique(S)
+// Set of unique active layers
+41:
+n ←CountFrequencies(S)
+// Calculate multiplicity nl for l ∈I

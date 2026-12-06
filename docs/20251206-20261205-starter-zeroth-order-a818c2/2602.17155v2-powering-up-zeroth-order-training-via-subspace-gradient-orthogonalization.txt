@@ -1,0 +1,705 @@
+Title: Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization
+
+URL Source: https://arxiv.org/pdf/2602.17155v2
+
+Published Time: Tue, 24 Feb 2026 01:29:25 GMT
+
+Number of Pages: 20
+
+Markdown Content:
+# POWERING UP ZEROTH -O RDER TRAINING VIA SUBSPACE 
+
+# GRADIENT ORTHOGONALIZATION 
+
+A P REPRINT 
+
+Yicheng Lang 1 Changsheng Wang 1 Yihua Zhang 1 Mingyi Hong 2
+
+Zheng Zhang 3 Wotao Yin 4 Sijia Liu 1,51Michigan State University 2University of Minnesota 3University of California, Santa Barbara 
+
+> 4
+
+DAMO Academy, Alibaba Group US 5IBM Research, USA 
+
+## ABSTRACT 
+
+Zeroth-order (ZO) optimization provides a gradient-free alternative to first-order (FO) methods by estimating gradients via finite differences of function evaluations, and has recently emerged as a memory-efficient paradigm for fine-tuning large-scale models by avoiding backpropagation. However, ZO optimization has a fundamental tension between accuracy and query efficiency. In this work, we show that ZO optimization can be substantially improved by unifying two complementary principles: (i) a projection-based subspace view that reduces gradient estimation variance by exploiting the intrinsic low-rank structure of model updates, and (ii) Muon-style spectral optimization that applies gradient orthogonalization to extract informative spectral structure from noisy ZO gradients. These findings form a unified framework of subspace gradient orthogonalization, which we instantiate in a new method, ZO-Muon , admitting a natural interpretation as a low-rank Muon optimizer in the ZO setting. Extensive experiments on large language models (LLMs) and vision transformers (ViTs) demonstrate that ZO-Muon significantly accelerates convergence and achieves a win–win improvement in accuracy and query/runtime efficiency. Notably, compared to the popular MeZO baseline, ZO-Muon requires only 24.7% of the queries to reach the same SST-2 performance for LLM fine-tuning, and improves accuracy by 25.1% on ViT-B fine-tuning on CIFAR-100. Code is available at https://github.com/OPTML-Group/ZO-Muon .
+
+## 1 Introduction 
+
+Training deep models such as large language models (LLMs) (Achiam et al., 2023; Zhang et al., 2022a; Touvron et al., 2023) relies on backpropagation (BP) to compute first-order ( FO ) gradients for optimization (Amari, 1993; Kingma, 2014). However, as model sizes scale, the GPU memory cost of BP grows substantially (Chen et al., 2025a). This motivates a fundamental question with practical impact: Can deep models be trained in a gradient-free manner without relying on BP? Toward this end, zeroth-order ( ZO ) optimization (Liu et al., 2020a; Duchi et al., 2015; Nesterov and Spokoiny, 2017) offers a theoretically grounded alternative to FO optimization by estimating gradients via finite differences of function values using only forward passes of the model, thereby substantially reducing the memory footprint during training (Malladi et al., 2023; Zhang et al., 2024; Tan et al., 2025a; Liu et al., 2025a). Although ZO optimization also arises in black-box or gray-box application settings (Chen et al., 2017; Ilyas et al., 2018; Zhao et al., 2019; Chen et al., 2023) (where FO gradients are infeasible or inaccessible), memory-efficient fine-tuning of large models has recently become one of its most impactful and arguably primary applications, as first proposed in (Malladi et al., 2023) and a focus of this work. Despite the promise of ZO optimization, achieving convergence and accuracy comparable to FO optimization remains highly nontrivial. A key challenge of ZO optimization is the high variance of query-based gradient estimation, which becomes increasingly severe as the problem dimension grows (Duchi et al., 2015; Nesterov and Spokoiny, 2017; Liu et al., 2018a,b; Chen et al., 2023). Therefore, to reduce the variance of ZO gradient estimation, existing work has focused on designing improved gradient estimators. Examples include preconditioning the estimator with Hessian information (Zhao et al., 2025b,a), optimizing perturbation directions before computing directional derivatives (Ma and Huang, 2025), and imposing structural priors such as sparsity (Guo et al., 2024; Liu et al., 2025a) or low-rankness (Chen et al., 2025b; Yu et al., 2025) in the gradient estimation. However, these estimator-centric designs still primarily 
+
+> arXiv:2602.17155v2 [cs.LG] 21 Feb 2026
+
+Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 0 2k 4k 6k            
+
+> Runtime (seconds)
+> 0.5 0.6 0.7 0.8
+> Train Loss
+> MeZO LOZO ZO-Muon 02k 4k 6k
+> Runtime (seconds)
+> 50 55 60 65 70
+> Accuracy (%)  MeZO LOZO ZO-Muon
+> 025k # Queries 01k 2k 3k
+> Runtime (seconds)
+> 50 60 70 80 90
+> Accuracy (%)
+> MeZO LOZO ZO-Muon
+> 020k # Queries 05k 10k 15k 20k
+> Runtime (seconds)
+> 020 40 60
+> Accuracy (%)
+> MeZO LOZO ZO-Muon
+> 030k # Queries
+
+(a) LLM fine-tuning : OPT-1.3B on RTE (b) ViT fine-tuning : ViT-B on CIFAR-10 (left) & 100 (right) Figure 1: ZO-Muon achieves faster convergence and better fine-tuning accuracy than the SOTA ZO baselines MeZO (Malladi et al., 2023) and LOZO (Chen et al., 2025b) against runtime. (a) OPT-1.3B fine-tuned on the RTE task: training loss ( left ) and test accuracy (right ) versus runtime, with the cumulative query count indicated by the color bar in the right subplot. (b) ViT-B fine-tuned on CIFAR-10 ( left ) and CIFAR-100 ( right ), shown in the same format as in (a, right). 0 2k 4k 6k 8k              
+
+> Runtime (seconds)
+> MeZO S-MeZO HiZOO LOZO ZO-Muon
+> 6.4k 3.2k 2.0k 6.0k 1.4k 020k 40k 60k
+> # Queries
+> 50.5k 15.1k 11.2k 48.0k 12.4k 02k 5k 8k
+> GPU Mem (MB)
+> 4.2k 4.8k 7.3k 4.1k 4.6k 02k 5k 8k
+> Runtime (seconds)
+> MeZO S-MeZO HiZOO LOZO ZO-Muon
+> 4.6k 4.0k 7.0k 4.8k 1.8k 020k 40k
+> # Queries
+> 25.8k 21.3k 39.5k 27.2k 9.8k 01k 2k
+> GPU Mem (MB)
+> 1.7k 1.7k 2.0k 1.6k 1.6k
+
+(a) Efficiency comparison for OPT-1.3B fine-tuned on SST-2 (b) Efficiency comparison for ViT-B fine-tuned on CIFAR-10 Figure 2: ZO-Muon yields lower runtime and fewer function queries than all baselines (under comparable GPU memory usage), when reaching the target fine-tuning accuracies: (a) 0.90 on SST-2 and (b) 0.93 on CIFAR-10. Baselines include MeZO (Malladi et al., 2023), SparseMeZO (S-MeZO) (Liu et al., 2025a), HiZOO (Zhao et al., 2025a), and LOZO (Chen et al., 2025b). 
+
+operate in the original parameter space of the model, which limits the extent of variance reduction. As a result, the performance gap between ZO and FO still remains for deep model training. Another principled approach to reducing variance in ZO optimization is to use multiple queries (at the cost of increased query complexity) to average out estimation noise. However, a linear increase in the number of queries (or runtime) yields only a sub-linear improvement in performance (and may even lead to a multi-query paradox with no improvement) (Lin et al., 2025), making it challenging to strike a favorable accuracy-efficiency trade-off . For example, FZOO (Dang et al., 2025) requires a substantial number of queries to estimate the variance of function evaluations for gradient normalization. Similarly, SVRG-based ZO methods (Liu et al., 2018b; Ji et al., 2019) also require an excessive number of queries to construct error-correction terms for determining descent directions from estimated gradients. ZO-Align (Lin et al., 2025) leverages projection alignment across multiple queries, but is difficult to scale because it must store multiple ZO gradients in large matrices. MUZO (Peng et al., 2025) takes not only multiple queries but also the more complex Adam optimizer in ZO optimization, which incurs additional memory overhead. As mentioned above, although ZO model training has made substantial recent progress, its core bottlenecks, limited accuracy due to high variance and a poor accuracy-efficiency trade-off, remain unresolved. Thus, we ask: 
+
+(Q) Can we advance ZO optimization for model training to achieve a win-win in both accuracy and efficiency? 
+
+To address (Q) , we propose a novel subspace gradient orthogonalization viewpoint to revisit and redesign ZO optimization. This framework consists of two key components: projection-based subspace ZO optimization and 
+
+gradient-orthogonalized spectral optimization . The former reduces the variance of ZO gradient estimation by projecting the original full-space problem into a lower-dimensional subspace. The latter further improves optimization accuracy by leveraging gradient orthogonalization in the recent Muon optimizer (Jordan et al., 2024; Liu et al., 2025b), which can extract meaningful descent directions from noisy ZO gradient estimates rather than directly using their entry-wise values. We term the proposed subspace gradient orthogonalization-based ZO optimization approach “ ZO-Muon ” to echo its connection to Muon. As shown in Fig. 1 and Fig. 2 , ZO-Muon consistently outperforms a range of state-of-the-art (SOTA) baselines in both convergence speed and accuracy. Moreover, these performance gains do not incur additional query cost under the same runtime budget, indicating improved efficiency in both runtime and query usage across LLM and ViT fine-tuning tasks. This achieves the desired win-win outcome posed in (Q) .We summarize our main contributions as follows. 
+
+① (Formulation) We revisit ZO optimization from a projection-based perspective and propose a subspace randomized gradient estimator (Subspace RGE), which substantially reduces the variance of gradient estimation by operating in a low-dimensional subspace. 
+
+② (Algorithm) We show that Muon’s gradient orthogonalization provides complementary gains to Subspace RGE, yielding a more stable and faster multi-query ZO optimization algorithm, termed ZO-Muon .2Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+③ (Experiment) Compared with the stateful baselines including MeZO (Malladi et al., 2023), LOZO (Chen et al., 2025b), SparseMeZO (Liu et al., 2025a), HiZOO (Zhao et al., 2025a), and SubZero (Yu et al., 2025), ZO-Muon consistently delivers superior accuracy and efficiency; see Figs. 1–2 for representative results. 
+
+## 2 Related Work 
+
+ZO optimization and applications in deep models. ZO optimization (Ghadimi and Lan, 2013; Duchi et al., 2015; Nesterov and Spokoiny, 2017; Balasubramanian and Ghadimi, 2022; Liu et al., 2020a) estimates gradients via finite differences of function values without computing FO derivatives. As detailed in Sec. 1 and thus omitted here for brevity, a large body of foundational work on ZO optimization has focused on reducing estimation variance to improve accuracy and the trade-off with query efficiency. In contrast, in this work we show that our approach achieves a 
+
+win-win improvement in both accuracy and efficiency for the first time. Empirically, the success of ZO methods has been initially demonstrated in solving small-scale problems, such as input-level black-box adversarial attack and defense (Chen et al., 2017; Tu et al., 2019; Chen et al., 2019; Cheng et al., 2019; Ilyas et al., 2018; Liu et al., 2020b; Zhang et al., 2022b), input-level prompt design for foundation models (Sun et al., 2022; Hu et al., 2024; Zhang et al., 2025a), and resource-limited on-device learning (Gu et al., 2021; Zhang et al., 2025b; Tan et al., 2025b). More recently, the application of ZO optimization has shifted toward larger-scale deep model training, including black-box or non-differentiable-component–involved training from scratch (Chen et al., 2023) and memory-efficient fine-tuning (Zhang et al., 2024; Malladi et al., 2023; Tan et al., 2025a; Liu et al., 2025a). 
+
+Subspace optimization for efficient training. Motivated by the observation that weights or gradients in deep model training often exhibit low-rank structure (Kaushik et al., 2025; Aghajanyan et al., 2021; Hu et al., 2022; Zhao et al., 2024; Hao et al., 2024), a growing body of work has explored training in low-dimensional subspaces to improve memory efficiency. LoRA-style methods (Hu et al., 2022; Dettmers et al., 2023; Wang et al., 2025; Lion et al., 2025) directly constrain trainable parameters to low-rank matrices, but can be less effective in some settings due to the limited expressiveness of low-rank parameterizations (Hao et al., 2024) and insufficient directional diversity (Lion et al., 2025). Another line of work uses projection matrices to project gradients into low-dimensional subspaces, thereby reducing the memory footprint of optimizer states for memory-efficient fine-tuning (Zhao et al., 2024; He et al., 2024; Liang et al., 2024; Zhang et al., 2025c; Refael et al., 2025a). Subspace perspectives have also been explored in ZO optimization. LOZO (Chen et al., 2025b) adopts two low-dimensional Gaussian matrices for perturbation and model updates, while SubZero (Yu et al., 2025) leverages two column-orthonormal random matrices to sketch FO gradients and then estimate them in a much lower-dimensional space. In addition, (Kozak et al., 2023; Nozawa et al., 2025) provide theoretical formulations of ZO methods from a subspace optimization perspective, but do not consider practical large-scale model fine-tuning. In contrast, we propose a subspace projection–based view to revisit and redesign ZO optimization, and reveal a mutually beneficial synergy between subspace ZO and Muon-style gradient orthogonalization. 
+
+Emerging gradient-orthogonalized methods for deep model training. Recent years have witnessed growing interest in gradient-orthogonalized optimization methods for training large-scale deep models, particularly foundation models, driven by the need to exploit the matrix-structured and spectral properties of gradients that are poorly captured by conventional vector-based optimizers. The Muon optimizer (Jordan et al., 2024) and its subsequent variants (Liu et al., 2025b; Ma et al., 2025; Riabinin et al., 2025; Khaled et al., 2025; He et al., 2025; Ahn et al., 2025; Amsel et al., 2025) embody this shift by performing gradient orthogonalization (GO ), which projects gradient updates onto a spectrally constrained set via matrix whitening and can be interpreted as a steepest-descent step under a spectral-norm constraint (Bernstein and Newhouse, 2024). This spectral treatment leads to faster convergence and reduced optimizer-state memory compared to Adam, enabling Muon to scale to foundation-model training, most notably in Moonlight (Liu et al., 2025b), a 3B/16B Mixture-of-Experts (MoE) model. Despite this progress, GO has remained largely confined to FO pre-training , and extending it to ZO settings is nontrivial due to the lower quality of ZO gradient estimates. JAGUAR-Muon (Petrov et al., 2025) attempts to apply GO to full-space ZO momentum, but incurs additional memory and runtime overhead over MeZO (Malladi et al., 2023) and shows very limited performance gain. This is likely because applying GO to noisy, high-dimensional ZO estimates amplifies non-informative spectral components, a limitation also confirmed by our experiments. By contrast, we show that GO becomes effective for ZO optimization only when coupled with a subspace formulation , which we term 
+
+subspace gradient orthogonalization .
+
+## 3 Rethinking ZO Optimization: From Full Space to A Projected Subspace View 
+
+In this section, we first introduce the standard ZO optimization formulation, whose core algorithmic component is a query-based ZO gradient estimator built from finite differences of function values. We then develop a new projection-based subspace perspective, from which we derive a subspace ZO gradient estimator and motivate its effectiveness for improving ZO accuracy and query efficiency. 3Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+Standard ZO optimization in the full space. Consider a standard minimization problem with variable X ∈ Rm×n:   
+
+> minimize
+> Xf(X),(1)
+
+where, instead of vectorizing the variable X (e.g. , model weights or weight perturbations to a pre-trained model for fine-tuning), we use its matrix form for notational consistency throughout the paper. Here, f denotes the objective function ( e.g. , the fine-tuning loss for a downstream task). To solve problem (1), the standard ZO optimization approach replaces the gradient used in FO methods with a query-based ZO gradient estimator constructed from finite differences of function values (Liu et al., 2020a). A standard choice is the randomized gradient estimator (RGE ) (Nesterov and Spokoiny, 2017), whose effectiveness for memory-efficient LLM fine-tuning has been demonstrated by MeZO (Malladi et al., 2023), which is built upon ZO-SGD. A generic form of the RGE (Duchi et al., 2015) is given by           
+
+> ˆ∇Xf(X) = 1
+> Nq
+> Nq
+> X
+> i=1
+> f(X+μΨi)−f(X)
+> μΨi,(2)
+
+where ˆ∇Xf (X) denotes the estimated gradient of f with respect to (w.r.t.) X, Nq denotes the number of queries, 
+
+Ψi ∈ Rm×n is a random perturbation matrix applied to the optimization variable X whose entries are independently drawn from the standard Gaussian distribution, and μ > 0 is a small smoothing (perturbation) parameter. As shown in (2), the RGE is constructed using the forward-difference approximation of function values for each query. An alternative variant adopts the central-difference scheme, f (X+μΨ)−f (X−μΨ)2μ Ψ, which is used by MeZO (Malladi et al., 2023). In this work, we prefer the forward-difference estimator when Nq > 1 due to its lower query complexity: the RGE in (2) requires only (Nq + 1) function queries, compared to 2Nq queries for the central-difference scheme. When 
+
+Nq = 1 , the query complexity of the two schemes is the same; therefore, we use the central-difference estimator. The RGE (2) provides an unbiased estimator of the gradient of a smoothed version of the original objective, i.e. ,
+
+EΨ[f (X + μΨ)] , and its estimation variance scales as O(mn/N q) (Liu et al., 2020a). Consequently, a fundamental limitation of RGE is its high gradient estimation variance, which scales proportionally with the problem dimension and can become prohibitively large for training large-scale models. In theory, mitigating this variance requires using a large number of queries Nq, leading to an unfavorable variance-query trade-off. 
+
+Subspace ZO optimization: A projection -based view. A growing body of evidence suggests that, in deep model training, the weights and their gradients evolve within a much lower-dimensional subspace (Aghajanyan et al., 2021; Hu et al., 2022; Zhao et al., 2024; Kaushik et al., 2025). Therefore, it is natural to ask whether one can transition ZO optimization from the full space to a subspace , where the RGE can be obtained with significantly reduced variance due to the reduced effective problem dimension. Motivated by the above, we propose to approximate the original problem (1) via a projected variant, under the implicit assumption that the optimization variable X admits a low-dimensional representation after projection. To be concrete, let P ∈ Rm×r denote a projection matrix whose r columns (with r ≪ min {m, n }) are orthonormal , i.e. , P⊤P = Ir,where Ir ∈ Rr×r denotes the identity matrix. We then represent the original variable X using a lower-dimensional representation Z ∈ Rr×n over the subspace spanned by the columns of P, yielding the approximation X ≈ PZ . We choose P to be a random column-orthonormal projection matrix (that can be readily obtained via QR decomposition of a random Gaussian matrix) and approximate (1) as:     
+
+> minimize
+> Z∈Rr×nEP[f(PZ )] .(3)
+
+We will show that the above provides a P-projected view of (1) that is sufficient to guide effective ZO optimization. To further understand the relationship between the original problem (1) and its projected approximation (3), we examine the FO (stochastic) gradient of the latter w.r.t. the lower-dimensional variable Z. This yields                   
+
+> ∇Zf(PZ ) = P⊤∇Xf(X)
+> |{z }
+> ①gradient in Zspace
+> ,P∇Zf(PZ ) = PP ⊤∇Xf(X)
+> |{z }
+> ②gradient lifting back to Xspace
+> .(4)
+
+Here, the transition from ① to ② indicates that the subspace gradient ∇Zf (PZ ), when lifted back to the full space via the same projection matrix P, yields a projected full-space gradient PP ⊤∇Xf (X). Defining ˆP := PP ⊤ ∈ Rm×m,we note that ˆP is a projection matrix that maps any vector onto the subspace spanned by the columns of P and satisfies the idempotence property ˆP2 = ˆP (due to P⊤P = I). The key implications of (4) for ZO optimization are as follows. Under the projected formulation (3), we can apply the RGE in (2) directly in the reduced Z-space to obtain a dimension-reduced (and hence variance-reduced) ZO gradient 4Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+estimate ˆ∇Zf (PZ ), corresponding to the ZO realization of step ① in (4). This is given by 
+
+ˆ∇Zf (PZ ) = 1
+
+Nq
+
+> Nq
+
+X
+
+> i=1
+
+f (X + μPΨ i) − f (X)
+
+μ Ψi, (5) 
+
+where in contrast to the standard RGE in (2), the perturbation Ψi ∈ Rr×n is applied to the lower-dimensional subspace variable Z, and we write the function value f (PZ ) using the exact correspondence between PZ and X.The advantage of the ZO gradient estimator in (5) w.r.t. Z lies in its reduced estimation variance. Next, to obtain a full-space gradient estimate, we leverage step ② in (4) to lift the subspace ZO gradient in (5) back to the original space, yielding a ZO gradient estimate w.r.t. X, which we term Subspace RGE due to its reliance on (5): 
+
+ˆ∇Xf (X) ≈P ˆ∇Zf (PZ )=P
+
+ 1
+
+Nq
+
+> Nq
+
+X
+
+> i=1
+
+f (X + μPΨ i) − f (X)
+
+μ Ψi
+
+
+
+= 1
+
+Nq
+
+> Nq
+
+X
+
+> i=1
+
+f (X + μPΨ i) − f (X)
+
+μ PΨ i. (6) 
+
+As indicated by (4), the Subspace RGE (6) serves as the ZO counterpart of the projected FO gradient PP ⊤∇Xf (X),rather than of the full gradient. Although this introduces an estimation bias at first glance, in practice it can actually lead to improved ZO optimization performance due to two key factors: (i) the variance reduction benefit enjoyed by (5), and (ii) the intrinsic subspace structure of gradients during model training which makes subspace projection effectively lossless, as will be validated below. 100 200         
+
+> Training Step
+> 40 60 80 100 120 140
+> Rank
+> 71 75 100 108 60 67
+> FC1 Attn_K Attn_Q 01k 2k 3k
+> Runtime (seconds)
+> 0.2 0.4 0.6 0.8 1.0
+> Train Loss
+> MeZO S-MeZO Subspace-MeZO 01k 2k 3k
+> Runtime (seconds)
+> 60 70 80 90
+> Accuracy (%)
+> MeZO S-MeZO Subspace-MeZO
+
+(a) Rank at FO training (b) Training loss (c) Fine-tune acc. Figure 3: The necessity and advantages of Subspace RGE, illustrated by fine-tuning OPT-1.3B on SST-2: (a) The low-rank structure of model components during FO training with Adam across steps; (b) Performance comparison of Subspace RGE–based MeZO ( i.e. ,Subspace-MeZO) with the SOTA baselines SparseMeZO ( i.e. , S-MeZO) and MeZO; And (c) accuracy vs. runtime. 
+
+Fig. 3 provides a motivating example based on fine-tuning OPT-1.3B on the SST-2 task, which illustrates the above rationale for using the Subspace RGE in (6) instead of the vanilla RGE in (2). Fig. 3(a) shows that the FO gradients during Adam-based training exhibit a pronounced low-rank structure, where the effective rank is measured by the number of top singular values required to capture 99 .99% of the spectral energy (see Appendix A for details). In addition, we refer to the integration of Subspace RGE (at Nq = 1 ) into MeZO as Subspace-MeZO , and include MeZO (Malladi et al., 2023) and SparseMeZO (Liu et al., 2025a) as baselines; see Sec. 5.1 for experimental setups. As shown, Subspace-MeZO achieves both faster convergence (Fig. 3(b)) and better accuracy (Fig. 3(c)). 
+
+Comparison with prior work: A closer look at Subspace RGE. The last equality in (6) suggests that Subspace RGE can be implemented in the same form as the standard RGE (2), but using PΨ as the effective perturbation which admits a low-rank factorization into P ∈ Rm×r and Ψ ∈ Rr×n since r ≪ min {m, n }. Here, we omit the query index of Ψ
+
+for brevity. This perspective connects the proposed Subspace RGE to the existing low-rank ZO optimization approach, 
+
+LOZO (Chen et al., 2025b). We provide a detailed comparison between our proposal and LOZO below. LOZO (Chen et al., 2025b) incorporates low-rank perturbations into the (central-difference) RGE in (2), yielding the 
+
+low-rank gradient estimator (LGE). 
+
+ˆ∇Xf (X) = f (X + μAB ) − f (X − μAB )2μ AB , (7) 
+
+where A ∈ Rm×r and B ∈ Rr×n are two random matrices from standard Gaussian distributions with r ≪ min {m, n }.The overall perturbation AB thus gives a low-rank, factorized approximation of the full-space perturbation Ψ in (2). 5Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+A comparison between the LGE in (7) and the proposed Subspace RGE in (6) shows that the two estimators take essentially the same form, up to a swap between the left perturbation matrices A and P, and between the right perturbation matrices B and Ψ. However, beyond this formal similarity, there exists a key difference in the choice of the (left) perturbation matrix: Subspace RGE enforces P to be column-orthonormal , whereas LGE imposes no such constraint on A. This distinction is critical because P in Subspace RGE admits a natural interpretation as a subspace projector, which is precisely why it estimates the projected gradient ˆP∇Xf (X) in step ② of (4), where ˆP = PP ⊤.Recall that ˆP is a projection matrix satisfying the idempotence property, and it is easy to verify that (I − ˆP) is also a projection matrix onto the subspace orthogonal to the column space of P. The above indicates that the full gradient naturally admits the decomposition ∇Xf (X) = ˆP∇Xf (X) + ( I − ˆP)∇Xf (X), where (I − ˆP) is the complementary projection. Therefore, the use of a column-orthonormal matrix P in Subspace RGE endows the ZO method with a clear geometric interpretation about the FO gradient component it aims to estimate. By contrast, LOZO does not admit such an interpretation. In addition to LOZO, SubZero (Yu et al., 2025) also develops a low-rank perturbation-based RGE similar to (7). Although, like us, SubZero considers column-orthonormal projections motivated by subspace optimization (Nozawa et al., 2025; Kozak et al., 2023), its use of projection is conceptually different from our viewpoint. In our framework, as formalized by steps ①–② and the derivation of (6), we treat subspace optimization as an explicit intermediate step: we first perform RGE in a reduced subspace and then lift the resulting gradient estimate back to the full space to solve the original ZO problem. This positioning is the key distinction between our work and prior approaches with similar algebraic forms. Furthermore, SubZero adopts two projection matrices, whose generation via QR decomposition could incur non-negligible runtime overhead, making such double-projection schemes less computationally efficient. 0 5k 10k 15k 20k      
+
+> Runtime (seconds)
+> 1.0 1.5
+> Train Loss
+> LOZO SubZero Subspace-MeZO 05k 10k 15k 20k
+> Runtime (seconds)
+> 50 60 70
+> F1 (%)
+> LOZO SubZero Subspace-MeZO
+> (a) Training loss vs. runtime (b) Fine-tune performance Figure 4: Training (a) and testing (b) performance comparison of the proposed Subspace RGE–based MeZO ( i.e. , Subspace-MeZO) with existing low-rank perturbation–based ZO baselines, LOZO (Chen et al., 2025b) and SubZero (Yu et al., 2025), for fine-tuning OPT-13B on SQuAD whose performance is measured by F1 (%).
+
+In Fig. 4 , we validate the advantage of the proposed subspace RGE within the Subspace-MeZO framework when fine-tuning OPT-13B on the SQuAD task. As shown, even when compared against LOZO and SubZero (in addition to MeZO and S-MeZO in Fig. 3), Subspace-MeZO achieves the fastest convergence (Fig. 4(a)) and the best fine-tuning performance (Fig. 4(b)) under the same runtime budget. 
+
+## 4 ZO-Muon: Boosting Subspace ZO via Gradient Orthogonalization 
+
+In this section, we show that gradient orthogonalization (GO ), the core ingredient underlying the recently popular optimizer Muon (Jordan et al., 2024; Liu et al., 2025b), can be used to further boost the subspace ZO method in Sec. 3. 
+
+Gradient orthogonalization in Muon: From FO to ZO, with insights from the failure of ZO-Muon-V0. Before introducing ZO-Muon, we briefly recall the key idea behind FO Muon. Muon can be interpreted as a steepest-descent method under a spectral-norm constraint (Bernstein and Newhouse, 2024), or more broadly as a spectral optimization method that exploits the matrix-level spectral structure of descent directions rather than their entry-wise information. Concretely, given the iterate Xt of the optimization variable X at iteration t and the learning rate ηt, the basic Muon 
+
+(without momentum) takes the form (Jordan et al., 2024):       
+
+> Xt+1 =Xt−ηtmsign( Gt),(8)
+
+where Gt denotes the (stochastic) gradient at iteration t, and msign( ·) denotes the matrix sign function, also known as matrix whitening transformation. The quantity msign( Gt) can be interpreted as the descent direction obtained by projecting Gt onto the spectral-norm unit ball (Khaled et al., 2025), which admits the closed-form expression:           
+
+> msign( G) = G(G⊤G)−12=Usign( Σ)V⊤=U[: ,:k]V⊤
+> [: ,:k],(9)
+
+6Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+where G = UΣV ⊤ is the singular value decomposition (SVD) of G, and sign( ·) denotes the (entry-wise) sign function, returning 1 for non-zero (positive) singular values and 0 otherwise. Moreover, U[: ,:k] ∈ Rm×k and V[: ,:k] ∈ Rn×k
+
+denote the submatrices of U and V consisting of their first k columns, respectively, where k is the rank of G.As shown in (9), the msign operation plays the role of GO by equalizing all active singular directions and producing a spectrally isotropic update. This leads to the key benefit in Muon, which enables the model update to fully explore and exploit the spectral descent directions. In addition, Muon provides an efficient numerical approximation of msign( ·)
+
+via Newton–Schulz ( NS ) iterations (Bernstein and Newhouse, 2024), avoiding the need to compute a full SVD. Inspired by Muon’s spectral advantage, one may naturally ask whether exploiting such spectral information in the ZO gradient estimator can also bring similar benefits as in FO optimization. Accordingly, by replacing Gt with its standard RGE counterpart in (2), we obtain a vanilla ZO-Muon variant, which we denote as ZO-Muon-V0 , i.e. , applying GO directly to MeZO. 0 5k 10k 15k 
+
+> # Queries
+> 60 70 80 90
+> Accuracy (%)  MeZO ZO-Muon-V0 ZO-Muon
+> 070k Runtime (s)
+
+Figure 5: Demonstration of the ineffec-tiveness of ZO-Muon-V0 vs. MeZO and the effectiveness of ZO-Muon through fine-tuning OPT-13B on SST-2. 
+
+However, we find that ZO-Muon-V0 does not provide additional benefits over the GO-absent baseline, MeZO. As shown in Fig. 5 , when fine-tuning OPT models on SST-2, ZO-Muon-V0 underperforms MeZO in both accuracy and runtime efficiency under the same query budget. This accuracy underperformance is likely because directly applying GO to noisy ZO gradient estimates amplifies spurious directions during matrix whitening, thereby degrading optimization performance. From a runtime perspective, performing the NS iterations for GO also introduces additional computational overhead compared to MeZO, i.e. , RGE-based ZO-SGD. In addition to ZO-Muon-V0, we also evaluate the ineffectiveness of JAGUAR-Muon (Petrov et al., 2025), another direct attempt to integrate Muon into ZO optimization; see Fig. A1 in Appendix B .
+
+ZO-Muon: How and why. As motivated above, it is nontrivial to effectively leverage Muon’s spectral advantages in the ZO setting. In what follows, we show that the subspace ZO formulation in Sec. 3 is more suitable for integration with Muon. Our rationale is that Subspace RGE (5) induces a low-rank structure by estimating gradients in a low-dimensional subspace. When combined with GO, this effectively acts as a low-rank spectral filter that suppresses non-informative noise in the RGE. From an efficiency standpoint, the cost of the msign operation in (9) scales with the matrix rank (He et al., 2025), so integrating GO with subspace ZO also improves computational efficiency. As confirmed by ZO-Muon in Fig. 5, an accuracy-efficiency win-win emerges when GO meets subspace ZO .We next formally develop ZO-Muon. Recalling the projection-based view used to derive Subspace RGE in (6) from (4), we can integrate GO ( i.e. , the msign operation) with the subspace RGE in (5) on the lower-dimensional variable Z, and then lift the resulting gradient-orthogonalized RGE back to the full space w.r.t. the original variable X. This leads to 
+
+ZO-Muon that modifies the Muon (8) to 
+
+Ot =    
+
+> Lifting GO update back to Xspace, like step ②in (4)
+
+z }| {
+
+Pmsign 
+
+
+
+1
+
+Nq
+
+> Nq
+
+X
+
+> i=1
+
+f (Xt + μPΨ i) − f (Xt)
+
+μ Ψi
+
+| {z }    
+
+> RGE ˆ∇Zfwithin subspace in (5), like step ①in (4)
+
+ (10) 
+
+Xt+1 = Xt − ηt Ot. (11) 
+
+Here, compared to the basic Muon (8), Ot can be understood as the projection-based realization of the gradient-orthogonalized subspace RGE. See a full algorithmic description of ZO-Muon in Appendix C .Furthermore, we provide a theoretical underpinning of the proposed ZO-Muon in (10)–(11) from a low-rank Muon perspective. As shown in (10), the RGE inside the msign operator prior to GO corresponds to an approximation of the subspace-projected gradient P⊤∇Xf (X), as given by (5) and the step ① in (4). Therefore, the FO interpretation of the ZO-Muon step (10) yields 
+
+O = Pmsign( P⊤G), G = ∇Xf (X), (12) 
+
+where, for notational simplicity, we omit the iteration index t. Clearly, in the absence of the projection P ∈ Rm×r , the step (12) reduces to the standard GO update in Muon (8). Since r ≪ min {m, n }, the GO step (12) is applied to the low-rank matrix P⊤G, rather than to the full gradient G ∈ Rm×n. Proposition 1 below shows when the GO step (12) becomes equivalent to to the original GO step (9). 7Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+Proposition 1 If the projection is chosen as P = U[: ,:k] ∈ Rm×k, obtained from the SVD of G in (9), then the projection for gradient orthogonalization is lossless . That is,  
+
+> Pmsign( P⊤G) = msign( G).(13)
+
+Proof : See details in Appendix D . □
+
+Together w/ Prop. 1, our analysis shows that ZO-Muon (10) can be viewed as a ZO approximation of low-rank Muon (12). In the FO setting, it has been shown to outperform standard Muon in LLM pretraining (He et al., 2025). In practice, computing the SVD of the full, inaccessible FO gradient during ZO optimization is infeasible. However, the empirical success of using a random column-orthonormal projection matrix P in Subspace RGE (6) (compared to the RGE in MeZO) motivates a practical strategy of lazily sampling P to efficiently approximate the ideal low-rank Muon update. Our empirical results confirm that such random subspaces capture a sufficiently informative fraction of the gradient energy, as elaborated below. 
+
+Projection matrix sampling strategy: Why random is sufficient. While one might think that an informed projection matrix P in (10), such as one derived from the moving average of past ZO gradients, would better align with the true gradient’s principal components, our empirical results suggest otherwise. As detailed in Table A3 of Appendix G, Gaussian sketching (Halko et al., 2011) yields no notable performance gains over random sampling with either Subspace-MeZO or ZO-Muon. Furthermore, maintaining the historical momentum matrix increases GPU memory consumption, which counteracts the primary memory-efficiency motivation of ZO fine-tuning. We believe that, in highly overparameterized models, the gradient energy is distributed in a way that a lazily-sampled random low-dimensional projection efficiently captures enough informative variance to guide optimization. Therefore, the random column-orthonormal projection remains a good practical balance between accuracy and memory overhead. 
+
+Design choices in ZO-Muon: Query number Nq and projection rank r. Within the ZO-Muon framework, two hyperparameters play a central role: the number of queries Nq in (10) and the projection rank r of P.First, we find that setting the query number Nq > 1 is crucial for ZO-Muon, e.g. , Nq = 4 works well in our experiments, indicating that the RGE (10) should be implemented in its multi-query form. Recall from (10) that in the absence of 
+
+msign , the method reduces to Subspace RGE, yielding Subspace-MeZO as examined in Fig. 3. For both Subspace-MeZO and its full-space baseline MeZO (Malladi et al., 2023), the default choice is Nq = 1 . This is due to the 
+
+multi-query paradox (Lin et al., 2025): Although using multiple queries per iteration can reduce the variance of the gradient estimate, whether it improves optimization performance depends on how the queries are aggregated. In particular, simple averaging with Nq > 1 can lead to diminishing returns ( i.e. , the multi-query paradox) compared to using a single query per iteration. However, unlike Subspace-MeZO, when Nq = 1 is used in ZO-Muon, the GO step (10) reduces to msign( sΨ) = sign( s)msign( Ψ), where s = f (X+μPΨ )−f (X) 
+
+> μ
+
+is the finite-difference scalar and sΨ is the RGE. Here, sign( s) returns 
+
+1 or −1 depending on the sign of s. In this case, even when the RGE magnitude s becomes small (towards convergence), the msign operation discards its scale and may amplify small noise by enforcing a spectrally isotropic update. Therefore, ZO-Muon benefits from using Nq > 1. Meanwhile, it effectively overcame the multi-query paradox compared to Subspace-MeZO (see Appendix E for empirical validation). Subspace-MeZO ZO-Muon 16 64 256                     
+
+> Rank  r 77.9 88.9 89.2 91.3 54.8 78.3
+> SST-2
+> Subspace-MeZO ZO-Muon 62.8 72.9 75.4 75.9 42.9 58.7
+> SQuAD 02k 4k 6k
+> Runtime (seconds)
+> 0.5 1.0 1.5 2.0
+> Train Loss
+> r=16
+> r=64
+> r=256
+> Figure 6: Comparison of ZO-Muon and Subspace-MeZO for fine-tuning OPT-1.3B on SST-2 and SQuAD with r∈ { 16 ,64 ,256 }.
+> (Left) Fine-tuning accuracy (shown by cell color and numeric value) for different r. ZO-Muon consistently outperforms Subspace-MeZO, with r= 64 achieving the best performance. (Right) Training loss curves of ZO-Muon under different projection ranks for fine-tuning OPT-1.3B on SQuAD.
+
+For the other key hyperparameter, the projection rank r that defines the subspace via P, we find that ZO-Muon remains effective as long as it is set to a reasonably reduced dimension ( e.g. , r ∈ { 64 , 128 }). This is roughly aligned with the effective rank of FO gradients shown in Fig. 3(a). To validate this, Fig. 6 compares the performance of ZO-Muon with Subspace-MeZO under different values of r when fine-tuning OPT-1.3B on SST-2 and SQuAD. As shown in 8Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+Fig. 6(a) , ZO-Muon consistently outperforms Subspace-MeZO across all rank choices (indicating the usefulness of GO in ZO-Muon) and achieves the best performance with a moderate rank such as r = 64 . Setting r too small or too large degrades the performance of ZO-Muon: A too-small r discards informative gradient components during projection, while an overly large r amplifies noisy directions after GO. This is further supported by Fig. 6(b) , which shows that ZO-Muon converges slowly when r is too small, whereas using an overly large rank ( e.g. , r = 256 ) leads to instability and loss increase in the later stage of training, likely due to excessive gradient noise in ZO optimization. 
+
+## 5 Experiments 
+
+5.1 Experiment setups Models and datasets. We evaluate the performance of ZO optimization on fine-tuning tasks for both LLMs and ViTs. For LLMs, we primarily consider LlaMA3-8B (Grattafiori et al., 2024) and OPT-1.3B/13B (Zhang et al., 2022a) on the SuperGLUE benchmark (Wang et al., 2019). For ViTs, we fine-tune ViT-B/16 and ViT-L/16 (Dosovitskiy et al., 2021) on the CIFAR-10/100 datasets (Krizhevsky et al., 2009). 
+
+Baselines and evaluations. We compare the proposed ZO-Muon with the following stateful ZO optimization baselines, which were primarily developed for large-model fine-tuning. These include MeZO (Malladi et al., 2023), SparseMeZO (S-MeZO) (Liu et al., 2025a), HiZOO (Zhao et al., 2025a), LOZO (Chen et al., 2025b), SubZero (Yu et al., 2025), and Subspace-MeZO developed in Sec. 3 prior to integration with Muon. We do not include other recent ZO optimization methods such as FZOO (Dang et al., 2025) and MUZO (Peng et al., 2025) in our comparison, as we were unable to find open-source and reproducible implementations for these approaches. In addition to ZO approaches, we also include FO baselines, Adam (Kingma, 2014) and LoRA (with Adam) (Hu et al., 2022). 
+
+Table 1: ZO-Muon outperforms the ZO baselines by a non-negligible margin, demonstrated by fine-tuning LLMs (LlaMA3-8B and OPT-13B) on SuperGLUE benchmark and fine-tuning ViTs (ViT-B and ViT-L) on CIFAR datasets. FO methods (marked by •)include Adam and LoRA. The best ZO fine-tuning result for each task is highlighted in bold .                                                                                                                                                                
+
+> Method LLM Fine-tuning ViT Fine-tuning SST-2 RTE CB BoolQ WiC SQuAD CIFAR-10 CIFAR-100 LlaMA3-8B ViT-B
+> •Adam 96.0 92.0 92.0 86.6 72.6 90.4 98.9 91.2
+> •LoRA 95.0 80.9 73.2 86.4 70.7 89.4 98.3 86.4 MeZO 92.7 74.4 69.6 76.7 57.8 86.7 93.5 64.5 S-MeZO 92.1 69.7 69.6 80.5 56.9 87.5 93.7 64.3 HiZOO 93.5 75.1 69.6 80.0 59.7 87.3 93.2 64.9 LOZO 92.5 66.8 69.6 79.4 55.8 89.0 93.2 61.8 SubZero 92.1 71.4 67.9 82.0 58.8 88.3 41.1 *7.3 *
+> Subspace-MeZO 92.3 68.6 69.6 80.0 62.9 84.5 94.2 58.2
+> ZO-Muon 94.3 81.2 69.6 82.9 65.2 88.2 94.9 72.6 OPT-13B ViT-L
+> •Adam 95.3 80.9 94.6 83.5 66.3 89.5 98.8 91.7
+> •LoRA 94.8 78.3 69.6 80.2 64.3 88.0 98.8 90.6 MeZO 91.4 66.1 66.0 66.1 59.4 81.8 95.6 47.3 S-MeZO 90.4 63.5 69.6 66.4 58.8 80.8 96.9 56.3 HiZOO 92.1 69.3 69.6 67.6 59.4 82.1 96.3 46.6 LOZO 91.7 70.4 69.6 71.9 60.2 84.9 95.3 48.9 SubZero 92.1 71.8 71.4 70.8 60.8 84.5 41.2 *3.2 *
+> Subspace-MeZO 91.7 70.7 71.4 68.1 61.7 83.5 97.0 64.7
+> ZO-Muon 92.5 72.9 71.4 72.4 61.7 84.5 97.2 72.4
+> *SubZero underperforms despite extensive hyperparameter tuning, likely due to training instability caused by the double-projection RGE.
+
+Implementation details. For ZO-Muon, we perform a hyperparameter grid search over the projection rank r ∈{64 , 128 } across all settings, following the rank selection rationale in Sec. 4. We also search over Nq ∈ { 4, 8, 16 },consistent with our justification for using Nq > 1 in Sec. 4. Empirically, we find that setting Nq = 16 and r = 64 for ViTs, and using Nq = 4 with r ∈ { 64 , 128 } for LLMs depending on the task, consistently yields strong performance. To ensure a fair comparison with other baselines, we scale the number of training steps inversely with Nq , so that ZO-Muon does not incur additional query or runtime overhead. The projection matrix P is resampled via QR decomposition every 100 iterations ( i.e. , lazily updated). For the msign operation, we use the NS (Newton–Schulz) iteration unless otherwise specified. We set the training batch size to 16 for all LLM experiments, and to 64 and 256 for ViT fine-tuning 9Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+on CIFAR-10 and CIFAR-100, respectively. The rationale for these choices is supported by the experimental results presented later. Additional experiment setups, including settings of baselines, are detailed in Appendix F. 
+
+5.2 Experiment results ZO-Muon achieves superior ZO fine-tuning accuracy for both LLMs and ViTs. In Tab. 1 , we compare the LLM and ViT fine-tuning performance of ZO-Muon with FO and ZO baselines (listed by rows) on LlaMA3-8B and OPT-13B, as well as ViT-B and ViT-L, where each column corresponds to a fine-tuning task. As shown, ZO-Muon consistently improves fine-tuning accuracy over existing ZO baselines. In particular, for higher-complexity tasks such as RTE and WiC in LLM fine-tuning and CIFAR-100 in ViT fine-tuning, ZO-Muon achieves substantial gains, elevating ZO optimization to a new level, narrowing the gap to FO baselines. Notably, on ViT-L CIFAR-100 fine-tuning, ZO-Muon outperforms the second-best ZO method (Subspace-MeZO) by 7.7% and MeZO by 25 .1% in accuracy. In addition, we observe that Subspace-MeZO consistently ranks among the top-performing ZO baselines, and that ZO-Muon further improves upon it. This indicates that subspace ZO and Muon’s GO (gradient orthogonalization) provide complementary benefits for improving overall ZO optimization. 
+
+ZO-Muon delivers a strong efficiency profile over other ZO baselines. In Tab. 2 , we compare the efficiency of ZO-Muon with ZO and FO baselines in terms of the number of optimization steps, number of queries, runtime, memory cost, and GPU usage for fine-tuning OPT-13B on SST-2, with the corresponding accuracy results reported in Tab. 1. For a fair comparison, we fix the total query budget for gradient estimation during fine-tuning to 40k for all ZO methods. As we can see, ZO-Muon significantly reduces the number of ZO optimization steps and thereby yield the improved runtime efficiency compared to other ZO baselines. For example, ZO-Muon requires only 70 .5% of MeZO’s runtime while outperforming it by 1.1% in fine-tuning accuracy. In addition, compared to FO approaches, ZO optimization does not offer a runtime advantage, but it significantly reduces memory cost and GPU requirements. This is the primary motivation for using ZO fine-tuning as a memory-efficient alternative to FO fine-tuning. We observe that ZO-Muon inherits this advantage and does not increase memory cost or GPU usage compared to other ZO baselines.                                                                                             
+
+> Table 2: Efficiency comparison in terms of the number of optimization steps, number of queries, runtime, memory cost, GPU usage, and accuracy for fine-tuning OPT-13B on SST-2. Note that the total query budget is fixed to 40k for all ZO methods.
+> Method Steps ↓Queries ↓Runtime ↓Memory ↓GPU s↓Accuracy ↑•Adam 625 625 10min 4×63 .7GB 4×A100 95.3
+> •LoRA 625 625 6min 2×52 .7GB 2×A100 94.8 MeZO 20k 40k 3h 37min 28.2 GB 1×A100 91.4 S-MeZO 20k 40k 6h 46min 30.1 GB 1×A100 90.4 HiZOO 13.3k 40k 4h 46min 55.4 GB 1×A100 92.1 LOZO 20k 40k 3h 19min 27.6 GB 1×A100 91.7 SubZero 20k 40k 3h 23min 28.6 GB 1×A100 92.1 Subspace-MeZO 20k 40k 3h 27min 28.6 GB 1×A100 91.7
+> ZO-Muon 8k 40k 2h 33min 29.0 GB 1×A100 92.5
+
+SVD vs. Newton–Schulz in ZO-Muon. Thanks to the subspace projection in ZO-Muon (10), the msign operation, previously the main computational bottleneck in Muon, can now be computed via exact SVD as in (9), instead of using NS iterations (Jordan et al., 2024). Thus, Fig. 7 compares the runtime and accuracy of ZO-Muon using NS (the default choice) vs. SVD when fine-tuning OPT-1.3B/13B on SST-2. The runtime is further decomposed into three components: sampling the projection matrix P, forward passes for ZO gradient estimation, and the msign computation. As shown, using SVD for exact msign computation indeed improves accuracy over the NS-based implementation. However, SVD incurs approximately 3× higher runtime than NS for the matrix-sign operation. This substantial efficiency gap is the primary reason we adopt NS in ZO-Muon. 
+
+ZO-Muon does not rely on large batch sizes. In ZO optimization, increasing the batch size reduces gradient-estimation variance but also raises memory usage, since GPU cost is dominated by forward passes. We therefore study ZO performance as a function of batch size. Fig. 8 compares accuracy and GPU memory of ZO-Muon and baselines for ViT-B fine-tuning on CIFAR-100 under batch sizes 64, 128, and 256. While larger batches generally improve ZO accuracy, reducing the batch size from 256 to 64 causes a severe drop for baselines ( e.g. , 22 .2% for MeZO) but only a modest drop for ZO-Muon ( 6.2% ). Notably, ZO-Muon with batch size 64 still outperforms MeZO with batch size 256. Together with Fig. 8(b), which shows the higher memory cost of larger batches, these results demonstrate that ZO-Muon is substantially more memory-efficient. The same advantage in resilience to batch size selection is observed for LLM fine-tuning, as shown in Fig. A6 .10 Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT Sample P Forward Pass Matrix Sign Accuracy 0 100 200 300 400 500 600 700     
+
+> Runtime (seconds)
+> NS SVD
+> 140 138 296 294 66 252 50 60 70 80 90
+> Accuracy (%)
+> 83.5 85.6
+
+(a) OPT-1.3B fine-tuning 0 1000 2000 3000 4000     
+
+> Runtime (seconds)
+> NS SVD
+> 1383 1383 2080 2078 215 768 50 60 70 80 90
+> Accuracy (%)
+> 72.5 78.1
+
+(b) OPT-13B fine-tuning Figure 7: Runtime and accuracy comparison of ZO-Muon using NS and SVD for fine-tuning OPT-1.3B/13B on SST-2 under the same query budget (5,000). 64 128 256             
+
+> Batch Size MeZO S-MeZO HiZOO LOZO ZO-Muon
+> 42.3 51.1 64.5 43.2 46.8 64.3 33.8 50.0 64.9 41.3 46.7 61.8 66.4 67.9 72.6 64 128 256
+> Batch Size
+> 024
+> GPU Mem (GB)  MeZO S-MeZO HiZOO LOZO ZO-Muon
+
+(a) Fine-tune accuracy (b) GPU memory Figure 8: Accuracy and GPU memory comparison under varying batch sizes. ZO-Muon vs. baselines on ViT-B fine-tuning for CIFAR-100 with a fixed query budget. 
+
+Additional results. We report additional validations in Appendix G . Fig. A3 shows the fast convergence of ZO-Muon across multiple datasets, complementing Fig. 1. Tab. A2 reports results on Gemma2-2B (Team et al., 2024), where ZO-Muon again consistently outperforms other ZO methods, in line with Tab. 1. We also study the resampling frequency of the projection matrix P and show that lazy resampling stabilizes ZO training in Fig. A4 , and we find random sampling 
+
+P both effective and efficient, shown in Tab. A3 .
+
+## 6 Conclusion 
+
+In this paper, we propose ZO-Muon, a novel ZO optimization method that bridges the gap between memory efficiency and convergence speed in deep model training. By combining subspace optimization with spectral gradient orthogonal-ization, ZO-Muon resolves the fundamental variance–efficiency tension in standard ZO methods. Extensive experiments on LLMs and ViTs show that ZO-Muon consistently outperforms state-of-the-art baselines in both performance and efficiency. Despite these gains, our work has limitations that point to future directions: we focus on parameter-efficient fine-tuning, and extending ZO-Muon to full pre-training of large-scale models remains open. 
+
+## Impact Statement 
+
+This work aims to advance zeroth-order (ZO) optimization for deep learning, with the goal of improving the accuracy and efficiency of fine-tuning large-scale neural networks without using backpropagation. By substantially reducing memory overhead and improving query efficiency, the proposed method (ZO-Muon) lowers the computational barrier for adapting large models, potentially enabling a broader community of researchers and practitioners with limited resources to work with foundation models. More broadly, reducing reliance on first-order gradients in model training and adaptation can contribute to lower energy consumption and more sustainable use of computational resources. At the same time, increased accessibility to powerful models may accelerate progress across a wide range of scientific and engineering applications. All experiments in this paper are conducted using publicly available models and datasets. The method itself is a general model training technique and does not introduce new capabilities that are inherently harmful. We do not foresee any immediate negative societal impacts directly resulting from this work. 11 Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+## Acknowledgment 
+
+The work of Y. Lang, C. Wang, Y. Zhang, and S. Liu was supported in part by the National Science Foundation (NSF) CAREER Award IIS-2338068 and the Cisco Research Award. Z. Zhang was supported by NSF CCF-2419889. 
+
+## References 
+
+J. Achiam, S. Adler, S. Agarwal, L. Ahmad, I. Akkaya, F. L. Aleman, D. Almeida, J. Altenschmidt, S. Altman, S. Anadkat et al. , “Gpt-4 technical report,” arXiv preprint arXiv:2303.08774 , 2023. S. Zhang, S. Roller, N. Goyal, M. Artetxe, M. Chen, S. Chen, C. Dewan, M. Diab, X. Li, X. V. Lin et al. , “Opt: Open pre-trained transformer language models,” arXiv preprint arXiv:2205.01068 , 2022. H. Touvron, L. Martin, K. Stone, P. Albert, A. Almahairi, Y. Babaei, N. Bashlykov, S. Batra, P. Bhargava, S. Bhosale 
+
+et al. , “Llama 2: Open foundation and fine-tuned chat models,” arXiv preprint arXiv:2307.09288 , 2023. S.-i. Amari, “Backpropagation and stochastic gradient descent method,” Neurocomputing , vol. 5, no. 4-5, pp. 185–196, 1993. D. P. Kingma, “Adam: A method for stochastic optimization,” arXiv preprint arXiv:1412.6980 , 2014. Y. Chen, Y. Zhang, Y. Liu, K. Yuan, and Z. Wen, “A memory efficient randomized subspace optimization method for training large language models,” in Forty-second International Conference on Machine Learning , 2025. [Online]. Available: https://openreview.net/forum?id=XuCf87V8OF S. Liu, P.-Y. Chen, B. Kailkhura, G. Zhang, A. O. Hero III, and P. K. Varshney, “A primer on zeroth-order optimization in signal processing and machine learning: Principals, recent advances, and applications,” IEEE Signal Processing Magazine , vol. 37, no. 5, pp. 43–54, 2020. J. C. Duchi, M. I. Jordan, M. J. Wainwright, and A. Wibisono, “Optimal rates for zero-order convex optimization: The power of two function evaluations,” IEEE Transactions on Information Theory , vol. 61, no. 5, pp. 2788–2806, 2015. Y. Nesterov and V. Spokoiny, “Random gradient-free minimization of convex functions,” Foundations of Computational Mathematics , vol. 17, no. 2, pp. 527–566, 2017. S. Malladi, T. Gao, E. Nichani, A. Damian, J. D. Lee, D. Chen, and S. Arora, “Fine-tuning language models with just forward passes,” in Thirty-seventh Conference on Neural Information Processing Systems , 2023. [Online]. Available: https://openreview.net/forum?id=Vota6rFhBQ Y. Zhang, P. Li, J. Hong, J. Li, Y. Zhang, W. Zheng, P.-Y. Chen, J. D. Lee, W. Yin, M. Hong et al. , “Revisiting zeroth-order optimization for memory-efficient llm fine-tuning: A benchmark,” in International Conference on Machine Learning . PMLR, 2024, pp. 59 173–59 190. Q. Tan, J. Liu, Z. Zhan, C. Ding, Y. Wang, X. Ma, J. Lee, J. Lu, and G. Yuan, “Harmony in divergence: Towards fast, accurate, and memory-efficient zeroth-order LLM fine-tuning,” in The Thirty-ninth Annual Conference on Neural Information Processing Systems , 2025. [Online]. Available: https://openreview.net/forum?id=Rx6m16By6l Y. Liu, Z. Zhu, C. Gong, M. Cheng, C.-J. Hsieh, and Y. You, “Sparse meZO: Less parameters for better performance in zeroth-order LLM fine-tuning,” in The Thirty-ninth Annual Conference on Neural Information Processing Systems ,2025. [Online]. Available: https://openreview.net/forum?id=Tjw0ACu3NL P.-Y. Chen, H. Zhang, Y. Sharma, J. Yi, and C.-J. Hsieh, “Zoo: Zeroth order optimization based black-box attacks to deep neural networks without training substitute models,” in Proceedings of the 10th ACM workshop on artificial intelligence and security , 2017, pp. 15–26. A. Ilyas, L. Engstrom, A. Athalye, and J. Lin, “Black-box adversarial attacks with limited queries and information,” in 
+
+International conference on machine learning . PMLR, 2018, pp. 2137–2146. P. Zhao, S. Liu, P.-Y. Chen, N. Hoang, K. Xu, B. Kailkhura, and X. Lin, “On the design of black-box adversarial examples by leveraging gradient-free optimization and operator splitting method,” in Proceedings of the IEEE/CVF International Conference on Computer Vision , 2019, pp. 121–130. A. Chen, Y. Zhang, J. Jia, J. Diffenderfer, J. Liu, K. Parasyris, Y. Zhang, Z. Zhang, B. Kailkhura, and S. Liu, “Deepzero: Scaling up zeroth-order optimization for deep model training,” arXiv preprint arXiv:2310.02025 , 2023. Y. Chen, Y. Zhang, L. Cao, K. Yuan, and Z. Wen, “Enhancing zeroth-order fine-tuning for language models with low-rank structures,” in The Thirteenth International Conference on Learning Representations , 2025. [Online]. Available: https://openreview.net/forum?id=9BiVepgmWW 12 Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+Y. Zhao, S. Dang, H. Ye, G. Dai, Y. Qian, and I. Tsang, “Second-order fine-tuning without pain for LLMs: A hessian informed zeroth-order optimizer,” in The Thirteenth International Conference on Learning Representations , 2025. [Online]. Available: https://openreview.net/forum?id=bEqI61iBue S. Liu, J. Chen, P.-Y. Chen, and A. Hero, “Zeroth-order online alternating direction method of multipliers: Convergence analysis and applications,” in International Conference on Artificial Intelligence and Statistics . PMLR, 2018, pp. 288–297. S. Liu, B. Kailkhura, P.-Y. Chen, P. Ting, S. Chang, and L. Amini, “Zeroth-order stochastic variance reduction for nonconvex optimization,” Advances in neural information processing systems , vol. 31, 2018. H. Zhao, S. Ding, C. Fang, and Z. Lin, “PaZO: Preconditioned accelerated zeroth-order optimization for fine-tuning LLMs,” in The Thirty-ninth Annual Conference on Neural Information Processing Systems , 2025. [Online]. Available: https://openreview.net/forum?id=b2IU6QOOfo S. Ma and H. Huang, “Revisiting zeroth-order optimization: Minimum-variance two-point estimators and directionally aligned perturbations,” in The Thirteenth International Conference on Learning Representations , 2025. W. Guo, J. Long, Y. Zeng, Z. Liu, X. Yang, Y. Ran, J. R. Gardner, O. Bastani, C. De Sa, X. Yu et al. , “Zeroth-order fine-tuning of llms with extreme sparsity,” arXiv preprint arXiv:2406.02913 , 2024. Z. Yu, P. Zhou, S. Wang, J. Li, M. Tian, and H. Huang, “Zeroth-order fine-tuning of llms in random subspaces,” in 
+
+Proceedings of the IEEE/CVF International Conference on Computer Vision , 2025, pp. 4475–4485. W. Lin, Q. Song, and H. Xu, “The multi-query paradox in zeroth-order optimization,” arXiv preprint arXiv:2509.15552 ,2025. S. Dang, Y. Guo, Y. Zhao, H. Ye, X. Zheng, G. Dai, and I. Tsang, “Fzoo: Fast zeroth-order optimizer for fine-tuning large language models towards adam-scale speed,” arXiv preprint arXiv:2506.09034 , 2025. K. Ji, Z. Wang, Y. Zhou, and Y. Liang, “Improved zeroth-order variance reduced algorithms and analysis for nonconvex optimization,” in International conference on machine learning . PMLR, 2019, pp. 3100–3109. Y. Peng, Y. Liu, F. Wen, and X. Chen, “Muzo: Leveraging multiple queries and momentum for zeroth-order fine-tuning of large language models,” in Proceedings of the 2025 Conference on Empirical Methods in Natural Language Processing , 2025, pp. 8577–8595. K. Jordan, Y. Jin, V. Boza, J. You, F. Cesista, L. Newhouse, and J. Bernstein, “Muon: An optimizer for hidden layers in neural networks,” 2024. [Online]. Available: https://kellerjordan.github.io/posts/muon/ J. Liu, J. Su, X. Yao, Z. Jiang, G. Lai, Y. Du, Y. Qin, W. Xu, E. Lu, J. Yan et al. , “Muon is scalable for llm training,” 
+
+arXiv preprint arXiv:2502.16982 , 2025. S. Ghadimi and G. Lan, “Stochastic first-and zeroth-order methods for nonconvex stochastic programming,” SIAM journal on optimization , vol. 23, no. 4, pp. 2341–2368, 2013. K. Balasubramanian and S. Ghadimi, “Zeroth-order nonconvex stochastic optimization: Handling constraints, high dimensionality, and saddle points,” Foundations of Computational Mathematics , vol. 22, no. 1, pp. 35–76, 2022. C.-C. Tu, P. Ting, P.-Y. Chen, S. Liu, H. Zhang, J. Yi, C.-J. Hsieh, and S.-M. Cheng, “Autozoom: Autoencoder-based zeroth order optimization method for attacking black-box neural networks,” in Proceedings of the AAAI conference on artificial intelligence , vol. 33, no. 01, 2019, pp. 742–749. X. Chen, S. Liu, K. Xu, X. Li, X. Lin, M. Hong, and D. Cox, “Zo-adamm: Zeroth-order adaptive momentum method for black-box optimization,” Advances in neural information processing systems , vol. 32, 2019. M. Cheng, T. Le, P.-Y. Chen, H. Zhang, J. Yi, and C.-J. Hsieh, “Query-efficient hard-label black-box attack: An optimization-based approach,” in International Conference on Learning Representations , 2019. [Online]. Available: https://openreview.net/forum?id=rJlk6iRqKX S. Liu, S. Lu, X. Chen, Y. Feng, K. Xu, A. Al-Dujaili, M. Hong, and U.-M. O’Reilly, “Min-max optimization without gradients: Convergence and applications to black-box evasion and poisoning attacks,” in International conference on machine learning . PMLR, 2020, pp. 6282–6293. Y. Zhang, Y. Yao, J. Jia, J. Yi, M. Hong, S. Chang, and S. Liu, “How to robustify black-box ML models? a zeroth-order optimization perspective,” in International Conference on Learning Representations , 2022. [Online]. Available: https://openreview.net/forum?id=W9G_ImpHlQd T. Sun, Y. Shao, H. Qian, X. Huang, and X. Qiu, “Black-box tuning for language-model-as-a-service,” in International Conference on Machine Learning . PMLR, 2022, pp. 20 841–20 855. W. Hu, Y. Shu, Z. Yu, Z. Wu, X. Lin, Z. Dai, S.-K. Ng, and B. K. H. Low, “Localized zeroth-order prompt optimization,” 
+
+Advances in Neural Information Processing Systems , vol. 37, pp. 86 309–86 345, 2024. 13 Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+H. Zhang, Z. Liu, B. Gu, and Y. Chang, “Leveraging first and zeroth-order gradient to address imbalanced black-box prompt tuning via minimax optimization,” in Proceedings of the AAAI Conference on Artificial Intelligence , vol. 39, no. 21, 2025, pp. 22 407–22 415. J. Gu, C. Feng, Z. Zhao, Z. Ying, R. T. Chen, and D. Z. Pan, “Efficient on-chip learning for optical neural net-works through power-aware sparse zeroth-order optimization,” in Proceedings of the AAAI conference on artificial intelligence , vol. 35, no. 9, 2021, pp. 7583–7591. P. Zhang, Y. Liu, Y. Zhou, X. Wei, and M. Chen, “When foresight pruning meets zeroth-order optimization: Efficient federated learning for low-memory devices,” Journal of Systems Architecture , vol. 168, p. 103526, 2025. Q. Tan, S.-E. Chang, R. Xia, H. Ji, C. Yang, C. Zhang, J. Liu, Z. Zhan, Z. Fang, Z. Zou et al. , “Perturbation-efficient zeroth-order optimization for hardware-friendly on-device training,” in 2025 IEEE/ACM International Conference On Computer Aided Design (ICCAD) . IEEE, 2025, pp. 1–9. P. Kaushik, S. Chaudhari, A. Vaidya, R. Chellappa, and A. Yuille, “The universal weight subspace hypothesis,” arXiv preprint arXiv:2512.05117 , 2025. A. Aghajanyan, S. Gupta, and L. Zettlemoyer, “Intrinsic dimensionality explains the effectiveness of language model fine-tuning,” in Proceedings of the 59th annual meeting of the association for computational linguistics and the 11th international joint conference on natural language processing (volume 1: long papers) , 2021, pp. 7319–7328. E. J. Hu, Y. Shen, P. Wallis, Z. Allen-Zhu, Y. Li, S. Wang, L. Wang, W. Chen et al. , “Lora: Low-rank adaptation of large language models.” ICLR , vol. 1, no. 2, p. 3, 2022. J. Zhao, Z. Zhang, B. Chen, Z. Wang, A. Anandkumar, and Y. Tian, “Galore: Memory-efficient llm training by gradient low-rank projection,” arXiv preprint arXiv:2403.03507 , 2024. Y. Hao, Y. Cao, and L. Mou, “Flora: Low-rank adapters are secretly gradient compressors,” in Forty-first International Conference on Machine Learning , 2024. [Online]. Available: https://openreview.net/forum?id=uubBZKM99Y T. Dettmers, A. Pagnoni, A. Holtzman, and L. Zettlemoyer, “Qlora: Efficient finetuning of quantized llms,” Advances in neural information processing systems , vol. 36, pp. 10 088–10 115, 2023. H. Wang, Y. Li, S. Wang, G. Chen, and Y. Chen, “Milora: Harnessing minor singular components for parameter-efficient llm finetuning,” in Proceedings of the 2025 Conference of the Nations of the Americas Chapter of the Association for Computational Linguistics: Human Language Technologies (Volume 1: Long Papers) , 2025, pp. 4823–4836. K. Lion, L. Zhang, B. Li, and N. He, “PoLAR: Polar-decomposed low-rank adapter representation,” in 
+
+The Thirty-ninth Annual Conference on Neural Information Processing Systems , 2025. [Online]. Available: https://openreview.net/forum?id=jDxFD45kkc Y. He, P. Li, Y. Hu, C. Chen, and K. Yuan, “Subspace optimization for large language models with convergence guarantees,” arXiv preprint arXiv:2410.11289 , 2024. K. Liang, B. Liu, L. Chen, and Q. Liu, “Memory-efficient llm training with online subspace descent,” Advances in Neural Information Processing Systems , vol. 37, pp. 64 412–64 432, 2024. H. Zhang, J. Yin, G. Wang, Z. Liu, T. Zhang, A. Shrivastava, L. Yang, and V. Braverman, “I3s: Importance sampling subspace selection for low-rank optimization in llm pretraining,” arXiv preprint arXiv:2502.05790 , 2025. Y. Refael, G. Smorodinsky, T. Tirer, and O. Lindenbaum, “SUMO: Subspace-aware moment-orthogonalization for accelerating memory-efficient LLM training,” in The Thirty-ninth Annual Conference on Neural Information Processing Systems , 2025. [Online]. Available: https://openreview.net/forum?id=DIjRvEKOeG D. Kozak, C. Molinari, L. Rosasco, L. Tenorio, and S. Villa, “Zeroth-order optimization with orthogonal random directions,” Mathematical Programming , vol. 199, no. 1, pp. 1179–1219, 2023. R. Nozawa, P.-L. Poirion, and A. Takeda, “Zeroth-order random subspace algorithm for non-smooth convex optimiza-tion,” Journal of Optimization Theory and Applications , vol. 204, no. 3, p. 53, 2025. C. Ma, W. Gong, M. Scetbon, and E. Meeds, “SWAN: SGD with normalization and whitening enables stateless LLM training,” in Forty-second International Conference on Machine Learning , 2025. [Online]. Available: https://openreview.net/forum?id=CQZXGmw5vO A. Riabinin, E. Shulgin, K. Gruntkowska, and P. Richtárik, “Gluon: Making muon & scion great again!(bridging theory and practice of lmo-based optimizers for llms),” arXiv preprint arXiv:2505.13416 , 2025. A. Khaled, K. Ozkara, T. Yu, M. Hong, and Y. Park, “Muonbp: Faster muon via block-periodic orthogonalization,” 
+
+arXiv preprint arXiv:2510.16981 , 2025. C. He, Z. Deng, and Z. Lu, “Low-rank orthogonalization for large-scale matrix optimization with applications to foundation model training,” arXiv preprint arXiv:2509.11983 , 2025. 14 Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+K. Ahn, B. Xu, N. Abreu, Y. Fan, G. Magakyan, P. Sharma, Z. Zhan, and J. Langford, “Dion: Distributed orthonormal-ized updates,” arXiv preprint arXiv:2504.05295 , 2025. N. Amsel, D. Persson, C. Musco, and R. M. Gower, “The polar express: Optimal matrix sign methods and their application to the muon algorithm,” arXiv preprint arXiv:2505.16932 , 2025. J. Bernstein and L. Newhouse, “Old optimizer, new norm: An anthology,” in OPT 2024: Optimization for Machine Learning , 2024. [Online]. Available: https://openreview.net/forum?id=ux18f5nOpD E. Petrov, G. Evseev, A. Antonov, A. Veprikov, N. Bushkov, S. Moiseev, and A. Beznosikov, “Leveraging coordinate momentum in signsgd and muon: Memory-optimized zero-order,” arXiv preprint arXiv:2506.04430 , 2025. N. Halko, P.-G. Martinsson, and J. A. Tropp, “Finding structure with randomness: Probabilistic algorithms for constructing approximate matrix decompositions,” SIAM review , vol. 53, no. 2, pp. 217–288, 2011. A. Grattafiori, A. Dubey, A. Jauhri, A. Pandey, A. Kadian, A. Al-Dahle, A. Letman, A. Mathur, A. Schelten, A. Vaughan 
+
+et al. , “The llama 3 herd of models,” arXiv preprint arXiv:2407.21783 , 2024. A. Wang, Y. Pruksachatkun, N. Nangia, A. Singh, J. Michael, F. Hill, O. Levy, and S. Bowman, “Superglue: A stickier benchmark for general-purpose language understanding systems,” Advances in neural information processing systems ,vol. 32, 2019. A. Dosovitskiy, L. Beyer, A. Kolesnikov, D. Weissenborn, X. Zhai, T. Unterthiner, M. Dehghani, M. Minderer, G. Heigold, S. Gelly, J. Uszkoreit, and N. Houlsby, “An image is worth 16x16 words: Transformers for image recognition at scale,” in International Conference on Learning Representations , 2021. [Online]. Available: https://openreview.net/forum?id=YicbFdNTTy A. Krizhevsky, G. Hinton et al. , “Learning multiple layers of features from tiny images,” 2009. G. Team, M. Riviere, S. Pathak, P. G. Sessa, C. Hardin, S. Bhupatiraju, L. Hussenot, T. Mesnard, B. Shahriari, A. Ramé 
+
+et al. , “Gemma 2: Improving open language models at a practical size,” arXiv preprint arXiv:2408.00118 , 2024. R. Socher, A. Perelygin, J. Wu, J. Chuang, C. D. Manning, A. Y. Ng, and C. Potts, “Recursive deep models for semantic compositionality over a sentiment treebank,” in Proceedings of the 2013 conference on empirical methods in natural language processing , 2013, pp. 1631–1642. I. Dagan, O. Glickman, and B. Magnini, “The pascal recognising textual entailment challenge,” in Machine learning challenges workshop . Springer, 2005, pp. 177–190. M.-C. De Marneffe, M. Simons, and J. Tonhauser, “The commitmentbank: Investigating projection in naturally occurring discourse,” in proceedings of Sinn und Bedeutung , vol. 23, no. 2, 2019, pp. 107–124. C. Clark, K. Lee, M.-W. Chang, T. Kwiatkowski, M. Collins, and K. Toutanova, “Boolq: Exploring the surprising difficulty of natural yes/no questions,” in Proceedings of the 2019 Conference of the North American Chapter of the Association for Computational Linguistics: Human Language Technologies, Volume 1 (Long and Short Papers) ,2019, pp. 2924–2936. M. T. Pilehvar and J. Camacho-Collados, “Wic: the word-in-context dataset for evaluating context-sensitive meaning representations,” in Proceedings of the 2019 conference of the North American chapter of the association for computational linguistics: Human language technologies, volume 1 (Long and short papers) , 2019, pp. 1267–1273. P. Rajpurkar, J. Zhang, K. Lopyrev, and P. Liang, “Squad: 100,000+ questions for machine comprehension of text,” in 
+
+Proceedings of the 2016 Conference on Empirical Methods in Natural Language Processing , 2016, pp. 2383–2392. Y. Refael, J. Svirsky, B. Shustin, W. Huleihel, and O. Lindenbaum, “Adarankgrad: Adaptive gradient rank and moments for memory-efficient LLMs training and fine-tuning,” in The Thirteenth International Conference on Learning Representations , 2025. [Online]. Available: https://openreview.net/forum?id=LvNROciCne 15 Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+## Appendix A Intrinsic Rank Measurement 
+
+To estimate the intrinsic dimensionality of the gradients, we perform Singular Value Decomposition (SVD) on the gradient matrix G. Let {σi}ni=1 denote the singular values of G sorted in descending order. We determine the effective rank by identifying the number of principal components k required to capture 99 .99% of the gradient energy. This relationship is formulated as finding the cutoff k satisfying: E(k) =   
+
+> Pki=1 σ2
+> iPni=1 σ2
+> i
+
+≥ 0.9999 .
+
+## B Ineffectiveness of Full Space Gradient Orthogonalization MeZO ZO-Muon-V0 JAGUAR-Muon ZO-Muon 0 5k 10k 15k 
+
+> # Queries
+> 50 60 70 80 90
+> Accuracy (%)
+> 08.7k Runtime (s)
+
+Figure A1: Fine-tune accuracy and runtime of full space gradient orthogonalization methods JAGUAR-Muon and ZO-Muon-V0 compared to MeZO and ZO-Muon, demonstrated by fine-tuning OPT-1.3B on SST-2. 
+
+Complementary to Fig. 5 , we additionally validate the ineffectiveness of full space ZO gradient orthogonalization by fine-tuning OPT-1.3B on SST-2, shown in Fig. A1 . With the same query number, ZO-Muon-V0 and JAGUAR-Muon (Petrov et al., 2025) does not outperform MeZO in fine-tune accuracy. Additionally, they consume more runtime compared to MeZO. In contrast, the subspace gradient orthogonalization ZO-Muon outperforms the above methods in accuracy and does not sacrifice runtime efficiency. 
+
+## C ZO-Muon Algorithm 
+
+Algorithm 1 details our proposed ZO-Muon method. ZO-Muon treats parameters as matrices and optimizes layer-wise matrices {Xl} where l represents each layer. First, the projection matrices {Pl} are lazily sampled every interval v,corresponding to “ subspace sampling ”. Second, we perform Subspace-RGE following (5), making Nq > 1 queries and performing a forward-difference estimate, and average the subspace ZO estimates. Finally, shown in “full-space weight update”, we follow (11) to orthogonalize the subspace gradient and project them back to full-space for model update. 
+
+Algorithm 1 ZO-Muon 
+
+Input: Parameters X = {Xl}, (where Xl ∈ Rml×nl ), loss function f (X), projection matrices P = {Pl}, learning rate η,perturbation scale μ, rank parameter r, query number Nq , projection matrix resample interval v, train steps T .
+
+// Initialize Projection Matrices 
+
+Sample column-orthogonal projection matrices {Pl} via QR decomposition. 
+
+for t = 0 , . . . , T − 1 do 
+
+// 1. Subspace Sampling (Periodic Update) 
+
+if t > 0 and t (mod v) = 0 then 
+
+Resample {Pl} via QR decomposition. 
+
+end if 
+
+// 2. Subspace-RGE 
+
+Compute subspace ZO gradient estimate via (5) with Nq > 1.
+
+// 3. Full-space weight update 
+
+Perform subspace gradient orthogonalization, then project back to full space via (10). Update model parameters via (11). 
+
+end for Return X ;
+
+16 Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+## D Proof of Proposition 1 
+
+Proof : With msign( G) = G(G⊤G)− 12 and using P⊤P = I, we obtain 
+
+P msign( P⊤G) = P P ⊤G (P⊤G)⊤(P⊤G)−1/2
+
+= P P ⊤G G⊤PP ⊤G−1/2. (A1) 
+
+Next, the SVD of G yields 
+
+G = U[: ,:k] diag( σ) V⊤
+
+> [: ,:k]
+
+,
+
+where diag( σ) ∈ Rk×k is the diagonal matrix containing the nonzero singular values of G, and k = rank( G).Since P = U[: ,:k] and P⊤P = I, we have 
+
+PP ⊤G = U[: ,:k]U⊤
+
+> [: ,:k]
+
+U[: ,:k] diag( σ) V⊤
+
+> [: ,:k]
+
+= U[: ,:k] diag( σ) V⊤
+
+> [: ,:k]
+
+= G. (A2) 
+
+That is, PP ⊤ acts as the identity on the column space of G. Substituting (A2) into (A1), we finally obtain 
+
+Pmsign( P⊤G) = msign( G). This completes the proof. 
+
+## E Hyperparameter Study on Nq in ZO-Muon 
+
+In Fig. A2 , we compare ZO-Muon with Subspace-MeZO under different query number Nq , plotting performance against the total number of queries used during training. Shown in Fig. A2(a), there exists a multi-query paradox: Subspace-MeZO with Nq > 1 performs worse than Nq = 1 . On the contrary, ZO-Muon does not suffer from this issue (i.e. , additional queries do not lead to diminishing optimization returns). Moreover, as shown in Fig. A2(b), although ZO-Muon uses Nq = 4 , this does not hurt query efficiency in practice compared to Subspace MeZO with Nq = 1 , since ZO-Muon converges in significantly fewer iterations. Nq=1 Nq=4 Nq=16 ZO-Muon Subspace-MeZO 0 10k 20k 30k    
+
+> # Queries
+> 020 40 60 65
+> Accuracy (%)
+> 05k 10k 15k
+> # Iterations 010k 20k 30k
+> # Queries
+> 020 40 60 65
+> Accuracy (%)
+> 05k 10k 15k
+> # Iterations
+
+(a) ZO-Muon (b) Subspace-MeZO Figure A2: Fine-tuning accuracy vs. query cost for (a) ZO-Muon and (b) Subspace-MeZO when fine-tuning ViT-B on CIFAR-100, with marker color indicating the used iteration number. The per-iteration query budget is set to Nq ∈ { 1, 4, 16 }. (a) ZO-Muon benefits from increasing Nq , with a notable performance gain when moving from Nq = 1 to Nq = 4 . (b) Under the same setting, Subspace-MeZO exhibits a multi-query paradox, where performance degrades when Nq > 1.
+
+## F Detailed Experiment Setups 
+
+Models and datasets. For LLM experiments, we evaluate Gemma2-2B (Team et al., 2024), LlaMA3-8B (Grattafiori et al., 2024) and OPT-13B (Zhang et al., 2022a) on the SuperGLUE benchmark (Wang et al., 2019), including the tasks SST-2 (Socher et al., 2013), RTE (Dagan et al., 2005), CB (De Marneffe et al., 2019), BoolQ (Clark et al., 2019), WiC (Pilehvar and Camacho-Collados, 2019) and SQuAD (Rajpurkar et al., 2016). Following previous literature (Malladi et al., 2023; Chen et al., 2025b; Zhao et al., 2025a; Yu et al., 2025), we randomly sample 1,000 train samples and 1,000 test samples. We adopt the same prompts as MeZO (Malladi et al., 2023). For ViT experiments, we evaluate ViT-B/16 and ViT-L/16 (Dosovitskiy et al., 2021) fine-tuned on the CIFAR datasets (Krizhevsky et al., 2009). Data processing and evaluations are based on the well-established ViT pytorch code base 1.
+
+> 1
+
+https://github.com/jeonsworld/ViT-pytorch 
+
+17 Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+Implementation details. Our ZO-Muon, as well as baselines LOZO and SubZero treat model parameters as matrices 
+
+instead of vectors. Following Muon (Jordan et al., 2024), we flatten the last three dimensions of 4D convolutional parameters and treat them as 2D matrices for optimization. Vector parameters, as well as the input and output layers, are optimized with MeZO. 
+
+Hyperparameters. We adopt hyperparameter settings consistent with existing literature to ensure rigorous bench-marking. For LLMs, we use a batch size of 16 and train for 20,000 steps, utilizing a constant learning rate without weight decay (Malladi et al., 2023; Chen et al., 2025b; Yu et al., 2025). The perturbation step size is fixed at μ = 10 −3
+
+based on its demonstrated robustness across tasks (Malladi et al., 2023; Chen et al., 2025b). For ViT experiments, we set the batch size to 64 (CIFAR-10) and 256 (CIFAR-100). The necessity for increased batch sizes on CIFAR-100 is demonstrated in Fig. 8 and Sec. 5. We also fix the perturbation stepsize μ = 10 −3. For algorithmic hyperparameters (e.g., sparsity for S-MeZO; rank r and interval v for subspace-based methods like LOZO and SubZero), we strictly follow the original baseline implementations. For LoRA, we follow previous works (Malladi et al., 2023; Chen et al., 2025b) and set rank r = 8 and the scaling factor α = 16 . Detailed settings for both ZO and FO methods are listed in 
+
+Tab. A1 .
+
+Computing resources. Experiments are primarily conducted on A6000 GPUs with 48GB memory. Runtime and GPU consumption evaluation in Tab. 2 are evaluated on A100 GPUs with 100GB memory since A6000 does not have enough memory for OPT-13B full Adam fine-tuning under our setting. 
+
+Table A1: Hyperparameter settings of ZO and FO methods used for fine-tuning LLMs and ViTs.                                                                                                                                                                                                    
+
+> Methods Hyperparameters Values LLM ViT
+> MeZO Learning rate {1e−7,1e−6}or {1e−7,5e−7,1e−6}for SQuAD {1e−5,1e−4}
+> Train steps 20k 20k S-MeZO Learning rate {1e−7,1e−6}or {1e−7,5e−7,1e−6}for SQuAD {1e−5,1e−4}
+> Sparsity 0.80.8
+> Train steps 20k 20k HiZOO Learning rate {1e−7,1e−6}or {1e−7,5e−7,1e−6}for SQuAD {1e−5,1e−4}
+> Train steps 20k 20k LOZO Learning rate {1e−7,1e−6}{1e−5,1e−4}
+> Rank ( r){2,4,8}{2,4,8}
+> Interval ( v)100 100
+> Train steps 20k 20k SubZero Learning rate {1e−7,1e−6}{1e−5,1e−4}
+> Rank ( r){24 ,48 }{24 ,48 }
+> Interval ( v)1000 1000
+> Train steps 20k 20k Subspace-MeZO Learning rate 1e−5{1e−5,1e−4}
+> Rank ( r){64 ,128 }{64 ,128 }
+> Interval ( v)100 100
+> Train steps 20k 20k ZO-Muon Learning rate 1e−21e−2
+> Rank ( r){64 ,128 }{64 ,128 }
+> Interval ( v)100 100
+> Train steps ( Nq= 4 )8k 10k Train steps ( Nq= 8 )4k _Train steps ( Nq= 16 )_2k Adam Learning rate {5e−6,1e−5}{1e−3,5e−3}
+> Epochs 10 10 LoRA Learning rate {5e−6,1e−5}{1e−3,5e−3}
+> Epochs 10 10 Rank ( r)88Alpha ( α)16 16
+
+## G Additional Experiment Results 
+
+Loss curves of LLM fine-tuning. Complementary to Fig. 1, Fig. A3 shows the training loss curves of ZO-Muon and representative baselines (MeZO and LOZO) for OPT-13B fine-tuning on four downstream tasks. Note that each method 18 Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT LOZO MeZO ZO-Muon 0 5k 10k 15k 20k             
+
+> Run Time (s)
+> 0.2 0.4 0.6 0.8 1.0
+> Train Loss 05k 10k 15k 20k
+> Run Time (s)
+> 0.5 1.0 1.5
+> Train Loss 05k 10k 15k 20k
+> Run Time (s)
+> 0.60 0.65 0.70 0.75
+> Train Loss 05k 10k 15k 20k
+> Run Time (s)
+> 0.60 0.65 0.70 0.75
+> Train Loss
+
+(a) SST-2 (b) SQuAD (c) RTE (d) BoolQ Figure A3: ZO-Muon achieves faster convergence rate compared to MeZO and LOZO, demonstrated through fine-tuning OPT-13B on SST-2, SQuAD, RTE and BoolQ. 
+
+is plotted using its best hyperparameter setting from the search grid (see Appendix F). Across all four tasks, ZO-Muon achieves the fastest convergence among the baselines. 
+
+Gemma2-2B results. Tab. A2 presents fine-tuning results on Gemma2-2B. Consistent with Sec. 5.2, ZO-Muon achieves the best overall ZO performance and comes closest to FO methods. Notably, it improves over MeZO by 10 .2% 
+
+on RTE and 8.5% on BoolQ. 
+
+Table A2: Performance of ZO-Muon and baselines on Gemma2-2B under the same settings as Tab.1.                                                              
+
+> Method Gemma2-2B Fine-tuning SST-2 RTE CB BoolQ WiC SQuAD
+> •Adam 94.0 84.0 84.0 90.0 72.0 89.4
+> •LoRA 91.6 57.8 55.4 75.2 56.1 86.9 MeZO 91.7 53.0 60.7 66.1 57.1 74.1 S-MeZO 92.7 53.8 53.6 63.9 55.8 76.1 HiZOO 92.1 53.1 60.7 66.6 55.2 73.4 LOZO 92.2 56.3 57.1 65.0 50.2 77.3 SubZero 91.7 56.7 67.8 63.5 58.3 72.1
+> ZO-Muon 94.2 63.2 64.3 74.6 60.3 78.4 v=1 v=100 v=500 01k 2k 3k
+
+Steps    
+
+> 60 70 80 90
+> Accuracy (%) 01k 2k 3k
+
+Steps 
+
+> 010 20 30 40
+> Accuracy (%)
+
+(a) OPT-1.3B on SST-2 (b) ViT-B on CIFAR-100 Figure A4: Performance of ZO-Muon with different projection matrix resampling interval v, demonstrated by (a) fine-tuning OPT-1.3B on SST-2 and (b) fine-tuning ViT-B on CIFAR-100. 
+
+Projection matrix resampling interval Recall that in ZO-Muon we lazily resample the subspace projection matrix 
+
+P every 100 steps (denoted by the resampling interval v = 100 ). To validate this design choice, Fig. A4 compares ZO-Muon with different resampling intervals v ∈ { 1, 100 , 500 }. As shown, overly frequent resampling does not improve performance on either LLM or ViT fine-tuning. The case of v = 1 consistently underperforms v = 100 , while 
+
+v = 500 achieves performance comparable to v = 100 . This is because frequent subspace switching ( i.e. , resampling 
+
+P) prevents the optimizer from sufficiently exploiting gradient information within a given subspace, leading to less stable training. Our lazy resampling strategy is also aligned with previous works on both FO training (Zhao et al., 2024; Refael et al., 2025a) and ZO training (Chen et al., 2025b; Yu et al., 2025) 
+
+Projection matrix sampling strategies. We present additional studies on sampling strategies for the projection matrices used in Subspace-MeZO and ZO-Muon, with results summarized in Tab. A3 . Our default strategy, denoted as “Random ,” constructs the projection matrix P ∈ Rm×r via the QR decomposition of a Gaussian matrix. Alternatively, 19 Powering Up Zeroth-Order Training via Subspace Gradient Orthogonalization A P REPRINT 
+
+the “ Sketching ” strategy applies Gaussian sketching (Halko et al., 2011) to past descending directions to capture informative subspace directions, a technique also utilized in first-order subspace training (He et al., 2025; Refael et al., 2025b). Specifically, we maintain a momentum term M ∈ Rm×n representing the moving average of past ZO gradients. The matrix P is then derived by performing QR decomposition on MQ , where Q ∈ Rn×r is drawn from a Gaussian distribution. As shown in Tab. A3, Gaussian sketching does not yield notable performance gains over random sampling for either Subspace-MeZO or ZO-Muon, yet it increases GPU memory consumption, particularly for LLMs, due to the requirement of storing the momentum M. In the ViT fine-tuning scenario, Gaussian sketching exhibits even worse accuracy, likely due to the cumulative bias introduced by Momentum as it accumulates past ZO gradient estimates rather than preciser FO gradients. 
+
+Table A3: Performance (evaluated by accuracy and F1) and GPU memory (short for “Mem”) of Subspace-MeZO and ZO-Muon with different projection matrix sampling strategies.                                                                          
+
+> Method Sampling Strategy LlaMA3-8B Fine-tuning ViT-B Fine-tuning SST-2 RTE SQuAD CIFAR-10 CIFAR-100
+> Acc. (%) ↑Mem (MiB) ↓Acc. (%) ↑Mem (MiB) ↓F1 (%) ↑Mem (MiB) ↓Acc. (%) ↑Mem (MiB) ↓Acc. (%) ↑Mem (MiB) ↓
+> Subspace-MeZO Random 92.3 19058 68.6 28242 84.5 32102 94.2 1634 58.2 4086 Sketching 92.3 34814 67.5 38874 87.2 44734 81.2 1898 29.1 4088 ZO-Muon Random 94.3 19176 81.2 27224 88.2 30718 94.9 1686 72.6 4410 Sketching 93.8 35268 78.3 44304 88.3 45248 95.3 1950 59.8 4412 NS Accuracy SVD Accuracy NS Time SVD Time 01k 2k
+> Runtime (s)
+> 05k 10k 15k
+
+# Queries    
+
+> 60 80
+> Accuracy (%) 05k 10k 15k
+> Runtime (s)
+> 05k 10k 15k
+
+# Queries 
+
+> 60 80
+> Accuracy (%)
+
+(a) OPT-1.3B fine-tuning (b) OPT-13B fine-tuning Figure A5: Fine-tuning accuracy and runtime of ZO-Muon using SVD vs. NS for gradient orthogonalization under the same query budget. Runtime is measured in seconds (s). 
+
+SVD vs. NS in ZO-Muon. Complementary to Fig. 7, Fig. A5 compares ZO-Muon using NS and SVD under different query budgets on OPT-1.3B and OPT-13B. Consistent with Sec. 5.2, SVD outperforms NS but incurs higher runtime. Moreover, the performance gap widens with model size: on OPT-1.3B (Fig. A5(a)), NS nearly matches SVD with 15k queries, whereas on OPT-13B (Fig. A5(b)) NS shows a larger gap. This aligns with the fact that the approximation error of NS increases with problem dimension (He et al., 2025). 
+
+ZO-Muon does not rely on large batch sizes. We extend the evaluation of ZO-Muon with decreased batch sizes in Fig. 8 to LLMs, evaluated by fine-tuning LlaMA3-8B on RTE, shown in Fig. A6 . The results are aligned with the ViT results: ZO-Muon outperforms the baselines by a large margin with a decreased batch size. And ZO-Muon with a batch size of 4 outperforms S-MeZO and LOZO with a batch size of 16. 4 8 16 
+
+Batch Size MeZO S-MeZO HiZOO LOZO ZO-Muon             
+
+> 70.7 65.8 74.4 66.4 68.9 69.7 65.0 59.2 75.1 50.0 63.9 66.8 72.9 76.2 81.2 4816
+
+Batch Size 
+
+> 10 20 30 40 50
+> GPU Mem (GB)  MeZO S-MeZO HiZOO LOZO ZO-Muon
+
+(a) Fine-tuning accuracy (b) GPU memory Figure A6: Fine-tuning accuracy and GPU memory comparison under varying batch sizes. ZO-Muon versus baselines on LlaMA3-8B fine-tuning for RTE with the same number of iterations. 
+
+20

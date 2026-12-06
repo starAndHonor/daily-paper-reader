@@ -1,0 +1,2069 @@
+Compander-Aligned Query Geometry for Quantized
+Zeroth-Order Optimization
+Yao Shu
+Zilin Zhu
+Abstract
+Low-bit forward evaluation is an attractive route to memory-efficient zeroth-order
+(ZO) adaptation: the optimizer needs only scalar losses, and the model can be
+queried near deployment precision. The obstacle is that a quantized ZO query is
+not a continuous finite difference followed by harmless storage rounding. The
+query chooses endpoints, the low-precision engine rounds them, and the loss
+difference is measured along the rounded chord. For nonuniform companding
+quantizers, this makes the codebook insufficient to predict ZO behavior: a fixed
+weight-space radius can collapse in dense cells, over-span sparse cells, or assign a
+rounded chord to an unrounded update direction. We identify the missing object as
+query geometry and model scalar nonuniform quantization as Q = ϕ−1 ◦U ◦ϕ.
+CAQ-ZO (Compander-Aligned Queries for Zeroth-Order Optimization) forms one-
+grid-step Rademacher stencils z ± ∆r in z = ϕ(x), maps endpoints back through
+ϕ−1, and updates in z. Our theory proves the grid-span mismatch, decomposes
+endpoint-rounding estimator residuals, and gives stationarity bounds in which
+generic off-grid queries retain a ∆2/µ2 residual channel while CAQ-ZO makes the
+query-time residual exactly zero. Synthetic experiments isolate this channel, and
+matched NF4 Qwen/Llama fine-tuning shows that CAQ-ZO improves the trained
+NF4 baseline under the same quantizer and evaluation budget.
+1
+Introduction
+Zeroth-order optimization builds updates from function-value queries [6, 10, 21, 25]; in large-
+model training, MeZO uses this forward-only structure to operate near inference memory cost [19].
+Quantization offers the complementary memory lever: if the model is stored and queried in low
+precision, adaptation can in principle inherit the storage footprint of deployment. This combination is
+especially tempting for large language models, where LoRA/QLoRA-style adaptation [5, 12] and low-
+bit training refinements such as LoftQ [16] and LR-QAT [2] have made low-bit adaptation a standard
+practical target. The natural hope is therefore simple: run forward-only ZO through a low-precision
+model and keep the memory profile close to deployment. This hope hides a measurement problem.
+In continuous ZO, the estimator asks for losses at x ± µu. Under low-precision forward passes, the
+engine evaluates the rounded endpoints Q(x ± µu) before the loss difference is formed. The central
+question is therefore not only which codebook reconstructs weights well, but which finite-difference
+endpoints make the quantized measurement informative.
+This question matters most for nonuniform quantization. Nonuniform scalar quantizers include Lloyd-
+Max codebooks [18, 20], companding quantizers [11], and NF4-like quantile codebooks for low-bit
+neural weights [5]; all allocate more levels where values are statistically dense. For reconstruction or
+inference, this allocation can be exactly the right decision. For ZO, however, a fixed weight-space
+smoothing radius is interpreted through the local cell lengths of the quantizer. The same radius can
+collapse inside dense cells, act as a local secant near a matched cell scale, or cross many cells and
+become a nonlocal secant. In vector queries, the numerator is measured along the rounded chord
+Q(x + µu) −Q(x −µu), while the response is still assigned to u. Thus the failure is not merely
+Preprint. Correspondence to Yao Shu <yaoshu@hkust-gz.edu.cn>.
+arXiv:2605.10673v1  [cs.LG]  11 May 2026
+
+
+larger static quantization error; it is query-time quantization-perturbation coupling, a measurement
+channel that can bias the estimator and distort its descent direction.
+We answer this bottleneck by making query geometry the design object. By query geometry, we mean
+the finite-difference stencil relative to the quantizer cells: where the two endpoints are formed, how
+far and in which directions they move, and whether they lie on the quantization grid. We write scalar
+nonuniform quantization as a companding quantizer Q = ϕ−1 ◦U ◦ϕ, where U is a uniform grid in
+the coordinate z = ϕ(x). This representation separates the codebook from the coordinate in which
+the query is formed. Weight-space perturbations inherit position-dependent cell lengths. CAQ-ZO
+instead forms a one-grid-step Rademacher stencil z ± ∆r in the compander coordinate, maps the
+endpoints back through ϕ−1, and updates z directly. Because the queried z-endpoints already lie
+on the uniform grid, the low-precision quantizer is the identity at query time and the measured
+population response is a finite difference of F ◦ϕ−1. CAQ-ZO is therefore not a new codebook,
+straight-through estimator, or optimizer wrapper; it is the compander-aligned query geometry for the
+same low-precision forward oracle.
+Contributions. This paper makes four contributions. First, it formulates low-precision-forward-pass
+ZO with the codebook, query coordinate, direction distribution, smoothing radius, and endpoint
+grid alignment kept as separate controls, turning quantized ZO from a codebook comparison into
+a measurement-geometry problem. Second, it develops the theory of this problem: a normalized
+compander-grid span theorem shows why no fixed weight-space radius can globally calibrate nonuni-
+form cells; the rounded-chord and endpoint-residual analysis shows how this mismatch enters
+estimator error; and the stationarity comparison makes the resulting residual floor explicit for weight-
+space queries while proving that CAQ-ZO removes the query-time residual exactly. Third, it gives
+the CAQ-ZO algorithm, which uses on-grid Rademacher finite differences in z, direct z-updates, and
+update-time projection to preserve on-grid future queries. Fourth, controlled synthetic experiments
+isolate the endpoint-rounding channel under fixed companders, and matched NF4 Qwen/Llama fine-
+tuning tests the target low-precision-forward-pass setting under the same quantizer and evaluation
+budget. The claims are scoped to scalar monotone companders and this controlled evidence, not to
+universal large-model transfer claims.
+2
+Preliminaries
+2.1
+Problem Setup
+We study stochastic zeroth-order optimization through low-precision forward evaluation, following
+the forward-only optimization view used in memory-efficient ZO [19] and recent quantized-ZO
+formulations [7, 29]. The optimizer chooses a weight vector x ∈Rd, and the optimization target is
+the smooth population loss
+min
+x∈Rd F(x),
+F(x) ≜Eξ[f(x; ξ)] .
+(1)
+Here f(·; ξ) is the stochastic forward loss and ξ denotes data, minibatch, task, or simulation random-
+ness. The low-precision engine, however, does not expose f(y; ξ) at an arbitrary submitted endpoint
+y; it evaluates the quantized state and returns f(Q(y); ξ). Thus F ◦Q is the measured population
+response of a weight-space query, not the final stationarity target. The optimizer has no access to
+sample or population gradients, nor to a straight-through gradient through Q; it only receives scalar
+losses from this quantized measurement channel. This is the forward-only setting of 4- or 8-bit
+adaptation without backpropagation or high-precision optimizer state. Since every update is inferred
+from loss differences after quantized evaluation, Q is part of the finite-difference measurement rather
+than a storage detail added after optimization. The first query-geometry choice is therefore how to
+form the two endpoints before they enter this low-precision measurement.
+2.2
+Weight-Space Quantized Finite Differences
+The weight-space baseline keeps the standard SPSA and two-point finite-difference stencil [10, 25]
+used in randomized-smoothing ZO [6, 21]. At weight x, it samples directions, forms the weight-space
+stencil {x −µuk, x + µuk}, and evaluates those endpoints after quantization. With smoothing
+radius µ > 0, directions u1, . . . , uK, and one stochastic sample ξ shared by all 2K evaluations, the
+2
+
+
+measured estimator is
+ˆ∇(F ◦Q)(x) ≜1
+K
+K
+X
+k=1
+f(Q(x + µuk); ξ) −f(Q(x −µuk); ξ)
+2µ
+uk.
+(2)
+The F in ˆ∇(F ◦Q) names the smooth population loss being measured through quantized endpoints;
+the endpoint values use f because they are the observable function-value calls. The random sample is
+carried by the endpoint losses f(·; ξ), not by an extra estimator subscript. The absence of a direction
+argument denotes the displayed average, and the kth sampled summand is written as ˆ∇(F ◦Q)(x; uk).
+Sharing ξ keeps the loss difference from being dominated by avoidable minibatch mismatch. The
+case K = 1 gives the single-direction estimate; Gaussian, sign, and Rademacher variants change the
+direction distribution while preserving the same weight-space stencil. The defining feature of Eq. (2)
+is the order of operations: the perturbation is generated in weight space, and Q is applied afterward
+to both endpoints. For a uniform grid this order has one global resolution scale. For a nonuniform
+companding quantizer, the same µ can be small relative to some local cells and large relative to others,
+so the estimator is determined by the query geometry as well as the direction distribution.
+2.3
+Companding Quantizers and Query Geometry
+A standard model for a broad class of nonuniform scalar quantizers is companding [11, 15]: apply a
+monotone coordinate map, quantize uniformly in that coordinate, and map back. For the class studied
+here, this gives
+Q(x) ≜ϕ−1(U(ϕ(x))) ,
+z = ϕ(x).
+(3)
+Here ϕ is applied coordinatewise, z is the compander coordinate, and U is a uniform quantizer with
+spacing ∆. Uniform quantization is the special case ϕ = id. Classical µ-law and A-law quantizers
+are exact companders [13, 15]; table codebooks such as NF4 can be connected to this notation
+through monotone interpolation [5], as discussed in Appendix D, with non-scalar limitations in
+Appendix D.1. Away from clipping, round-to-nearest quantization in the z-coordinate has residual
+at most ∆/2. The companding representation separates the oracle response, the smooth reference
+loss, and the coordinate in which endpoints are formed. The low-precision oracle returns f(Q(x); ξ),
+whose expectation is F(Q(x)). The smooth reference loss F(x) is not queried directly; it exposes
+the measurement error caused by endpoint rounding. In the compander coordinate, an unrounded
+endpoint s has reference population value F(ϕ−1(s)), while the same low-precision engine returns
+f(ϕ−1(U(s)); ξ), whose expectation is F(ϕ−1(U(s))) = F(Q(ϕ−1(s))). Thus a compander-
+coordinate query changes neither the loss nor the codebook; it changes where the two finite-difference
+endpoints are formed before the fixed quantized measurement is applied.
+This separation fixes the comparison axes. Weight-space ZO forms x±µu and may choose Gaussian,
+sign, or Rademacher directions; its endpoints are generally rounded after the perturbation. CAQ-ZO
+forms endpoints in the z-coordinate and uses a Rademacher one-grid-step stencil because exact
+on-grid endpoints require each coordinate to move by a signed grid increment. The controlled
+variables are therefore the codebook, query coordinate, direction distribution, radius, and endpoint
+grid alignment. The next section shows why changing only the codebook is insufficient; Section 4
+converts that failure mode into the aligned query rule.
+3
+Weight-Space Queries Are Misaligned with Nonuniform Quantization Cells
+The companding view exposes a ZO-specific failure mode: the weight-space finite-difference radius
+µ is chosen in x, but rounding happens after the endpoints are mapped to the compander coordinate
+z = ϕ(x). A weight-space stencil uses endpoints x ± µu, while the oracle evaluates the rounded
+endpoints Q(x ± µu). Thus the first object to measure is not static reconstruction error, but how
+much of the z-grid the chosen stencil spans before rounding. A scalar coordinate slice (x, u) gives
+this quantity. For Q = ϕ−1 ◦U ◦ϕ, with U a uniform z-grid of spacing ∆, define
+ρ ≜|ϕ(x + µu) −ϕ(x −µu)|
+2∆
+.
+(4)
+Here ρ is the normalized z-grid half-span of the scalar stencil x ± µu. It is defined by the two query
+endpoints and the grid spacing ∆. The following result shows that the same weight-space radius is
+converted into grid units by the local compander geometry.
+3
+
+
+Figure 1: How grid-span mismatch becomes a ZO measurement distortion. The top and middle rows
+keep the same weight-space stencil x ± µu and track its normalized span ρ on the uniform z-grid.
+The bottom row shows the corresponding finite-difference signal: same-cell collapse for ρ < 1, a
+local cell-scale response for ρ ≃1, and a nonlocal secant for ρ > 1.
+Theorem 1 (Fixed Weight-Space Radii Cannot Be Globally Grid-Calibrated). Assume u̸ = 0 and
+ϕ is differentiable and strictly increasing on the interval between x −µu and x + µu. Then for some
+˜x in this interval,
+ρ = µ|u|∇ϕ(˜x)
+∆
+.
+(5)
+Thus the same weight-space finite-difference radius µ is converted into grid units by the local compan-
+der slope ∇ϕ(˜x). In the local µ ↓0 sense, if ∇ϕ varies with location, no location-independent radius
+rule can keep ρ/(µ|u|) calibrated across the domain; a location-independent infinitesimal match oc-
+curs only on regions where the compander is affine.
+This identity makes ∇ϕ(˜x) the local conversion factor from weight-space radius to grid units (proof
+in Appendix B.3). The resulting calibration mismatch produces three different ZO measurements. If
+ρ < 1, and especially if ρ ≪1, the two rounded endpoints can fall in the same cell, so the measured
+estimate ˆ∇(F ◦Q)(x; u) can collapse to zero. If ρ ≃1, the stencil is locally matched to the grid and
+the measured estimate is a local cell-scale secant. If ρ > 1, and especially if ρ ≫1, the endpoints are
+resolved but the stencil over-spans the local grid scale, so the estimator measures a nonlocal secant
+and pays avoidable smoothing or curvature bias. Thus the grid spacing ∆and the codebook induced
+by Q do not determine the ZO measurement by themselves; the stencil {x −µu, x + µu} relative to
+the U-cells in the z-coordinate also matters. Figure 1 visualizes this chain: a fixed weight-space radius
+becomes a location-dependent normalized z-grid span, and that span determines the finite-difference
+signal received by the optimizer.
+The scalar signal distortion shown in Figure 1 becomes a vector-field issue for vector queries (x, u).
+At the population level, the corresponding quantized two-point response is
+ˆ∇(F ◦Q)(x; u) = F(Q(x + µu)) −F(Q(x −µu))
+2µ
+u.
+(6)
+Its numerator is generated by the rounded chord Q(x + µu) −Q(x −µu), but the update is still
+placed in direction u. In continuous ZO this chord is exactly 2µu; after weight-space quantized
+querying, the scalar distortions in Figure 1 can occur in different coordinates of the same vector query.
+4
+
+
+Algorithm 1 CAQ-ZO
+1: Initialize z0 = U(ϕ(xinit)), x0 = ϕ−1(z0), grid spacing ∆.
+2: for t = 0, . . . , T −1 do
+3:
+Sample r1, . . . , rK ∈{−1, +1}d and one shared ξ.
+4:
+Query losses at ϕ−1(zt ± ∆rk) for k = 1, . . . , K.
+5:
+Form ˆ∇t(F ◦ϕ−1) by Eq. (8).
+6:
+Step and project: zt+1 = U(zt −η ˆ∇t(F ◦ϕ−1)), xt+1 = ϕ−1(zt+1).
+7: end for
+The rounded chord is therefore a location-dependent vector and is generally not parallel to u. Since
+descent depends on the alignment between ∇F(x) and the expected estimator Eu
+h
+ˆ∇(F ◦Q)(x; u)
+i
+,
+weight-space quantized ZO follows a location-dependent anisotropic field rather than the usual
+isotropic smoothing field. The endpoint-residual identity, rounded-chord field view, and standalone
+coupling bound are given in Appendices B.1, B.2, and C.1. The design target is therefore to keep the
+measured chord aligned with the direction that receives the finite-difference response.
+4
+CAQ-ZO: Compander-Aligned Queries
+The preceding diagnosis isolates the mismatch that CAQ-ZO removes: in weight space, rounding
+changes the measured chord while the estimator still assigns the response to u. CAQ-ZO instantiates
+the compander-aligned query geometry as an on-grid finite-difference rule for low-precision-forward-
+pass ZO, shown in Algorithm 1. It keeps the same quantizer Q = ϕ−1 ◦U ◦ϕ but forms the two query
+endpoints in the compander coordinate z = ϕ(x), where U has uniform spacing ∆. By choosing
+endpoints that already lie on this grid, the measured chord and the update direction coincide in the
+coordinate where the finite difference is taken, rather than being separated by weight-space rounding.
+CAQ-ZO combines two concrete mechanisms. First, it moves the stencil from weight space to the
+compander coordinate z = ϕ(x), where U has a uniform grid with spacing ∆. Second, it uses a
+one-grid-step Rademacher stencil so that each queried coordinate remains exactly on that grid. Let G
+be the z-grid of U, assume the current iterate zt ∈G, and sample r ∈{−1, +1}d. The query pair
+is zt ± ∆r. Within full-coordinate Rademacher stencils, one grid step is the smallest symmetric
+move that keeps every coordinate of both endpoints on the uniform z-grid. Consequently, away from
+clipping,
+U(zt ± ∆r) = zt ± ∆r,
+Q(ϕ−1(zt ± ∆r)) = ϕ−1(zt ± ∆r).
+(7)
+Thus CAQ-ZO keeps the same low-precision forward oracle and the same codebook, but changes the
+finite-difference stencil so that query-time quantization is the identity at the two endpoints.
+With the on-grid stencil fixed, the update estimates the transformed-coordinate gradient directly.
+At iteration t, CAQ-ZO samples r1, . . . , rK ∈{−1, +1}d and queries the low-precision losses at
+ϕ−1(zt + ∆rk) and ϕ−1(zt −∆rk). Because the endpoints are on-grid, the query-time quantizer
+contributes no additional residual; at the population level, the measured finite difference is a finite
+difference of F ◦ϕ−1 at the queried points. With one stochastic sample ξ shared across the 2K losses,
+the estimator is
+ˆ∇t(F ◦ϕ−1) ≜1
+K
+K
+X
+k=1
+f(ϕ−1(zt + ∆rk); ξ) −f(ϕ−1(zt −∆rk); ξ)
+2∆
+rk
+(8)
+where the equality uses the on-grid identity above. The algorithm then updates z directly using this
+sampled transformed-coordinate estimate, projects the stored iterate back to the z-grid, and maps
+back to x = ϕ−1(z) only to realize the quantized model state. This projection is an update-time
+constraint that prepares the next on-grid query pair; it is distinct from endpoint rounding during
+measurement. Weight-space queries carry that measurement channel, whereas CAQ-ZO removes it
+and pays only the optimization price of keeping the stored z-iterate on grid. Appendix C.2 contrasts
+aligned and off-grid compander-coordinate querying; Appendices B.4.1, B.4.2, E, E.1, and F give the
+on-grid identity, estimator details, uniform-grid specialization, and implementation invariants.
+5
+
+
+5
+Theoretical Guarantees and Comparisons
+Estimator error and descent expose the difference between compander alignment and a mere coordi-
+nate rewrite. The two estimators differ before any descent lemma is applied. A weight-space query
+forms x ± µu and then asks the low-precision oracle to evaluate the rounded endpoints Q(x ± µu).
+CAQ-ZO forms z ± ∆r directly on the uniform z-grid, where the endpoints are already fixed points
+of U. This measurement order fixes the causal chain: endpoint rounding produces a residual, that
+residual propagates into finite-direction estimator error, and the estimator error determines the station-
+arity floor. All statements are local to the region visited by the algorithm and its probes, so X and Z
+denote compact neighborhoods containing the iterate path, query endpoints, rounded endpoints, and
+Taylor line segments. Full proofs appear in Appendix B.4, with auxiliary comparisons in Appendix C.
+Assumption 1 (Local Query Regularity). On X, F is Lx-smooth and lower bounded by F⋆. On
+Z, F ◦ϕ−1 is Lz-smooth and lower bounded by (F ◦ϕ−1)⋆. Almost surely, f(·; ξ) is Lx-smooth
+on X and f(ϕ−1(·); ξ) is Lz-smooth on Z. Differentiation and expectation commute on these local
+regions:
+∇F(x) = Eξ[∇f(x; ξ)] ,
+∇(F ◦ϕ−1)(z) = Eξ
+
+∇(f ◦ϕ−1)(z; ξ)
+
+.
+Assumption 2 (Interior Compander Grid and Expander Control). The uniform quantizer U acts on a
+z-grid G with spacing ∆. Every z-point submitted to U remains in the unclipped round-to-nearest
+region, so U fixes grid points and moves any non-grid endpoint by at most ∆/2 per coordinate.
+The z-segment between each such point and its rounded value lies in Z. On Z, the expander is
+differentiable and satisfies ∥∇ϕ−1(z)∥op ≤Bϕ.
+These local assumptions separate the constants that enter the comparison. Lx and Lz control ordinary
+finite-difference smoothing in the two coordinates; Bϕ converts z-grid rounding into weight-space
+displacement; and the interior-grid condition makes CAQ-ZO endpoints exactly on-grid. For the
+stochastic objective from Section 2, F(x) = Eξ[f(x; ξ)], sampled-oracle fluctuations are tracked by
+local gradient-variance floors, as in stochastic ZO, rather than by a uniform sample-gradient envelope
+[6, 10]:
+σ2
+x ≜sup
+x∈X
+Eξ
+
+∥∇f(x; ξ) −∇F(x)∥2
+,
+σ2
+z ≜sup
+z∈Z
+Eξ
+
+∥∇(f ◦ϕ−1)(z; ξ) −∇(F ◦ϕ−1)(z)∥2
+.
+(9)
+These floors are coordinate-dependent: by the chain rule, the z-coordinate variance is shaped by the
+expander Jacobian and the anisotropy of the sampled-gradient covariance. CAQ-ZO removes the
+endpoint-rounding residual, not this ordinary coordinate-noise effect; the covariance accounting is
+deferred to Appendix B.4.2. All bounds use common random numbers: at each iteration, one fresh ξ
+is shared across the 2K endpoint evaluations. The notation keeps ξ only as the argument of sampled
+losses and lets expectations carry the oracle randomness. Throughout, A ≲B means A ≤CnumB
+for a universal numerical constant independent of d, K, T, µ, ∆, η, the trajectory, and the quantizer
+except through displayed quantities, and cη > 0 denotes a sufficiently small universal constant in
+step-size restrictions. The first result states the measurement residual that query alignment removes.
+Theorem 2 (Endpoint-Rounding Estimator Residual). Under Assumptions 1 and 2, let u1, . . . , uK
+and r1, . . . , rK be independent Rademacher directions, and let ˆ∇(·) without a direction argument
+denote the K-direction population response. For weight-space endpoints x ± µuk,
+E
+
+∥ˆ∇(F ◦Q)(x) −ˆ∇(F)(x)∥2
+≲
+B2
+ϕd2∆2
+µ2
+ ∥∇F(x)∥2 + L2
+xd(µ2 + B2
+ϕ∆2)
+
+,
+(10)
+whereas for CAQ-ZO endpoints z ± ∆rk, if z ∈G, then
+ˆ∇(F ◦Q ◦ϕ−1)(z) −ˆ∇(F ◦ϕ−1)(z) = 0.
+(11)
+Eq. (10) is the price of an off-grid stencil. A grid-scale displacement in z is expanded by ϕ−1,
+producing the Bϕ factor, and then divided by the finite-difference radius µ. The bound keeps the
+current ∥∇F(x)∥term and uses local Lx-smoothness only for nearby probed endpoints. CAQ-ZO
+instead uses z ± ∆r, so U(z ± ∆r) = z ± ∆r in the unclipped interior and the measured quotient is
+already the continuous quotient. The estimator error is therefore standard ZO error plus the residual
+introduced by the query geometry.
+6
+
+
+Theorem 3 (Estimator Error Under Query Geometry). Under Assumptions 1 and 2, for independent
+Rademacher directions and sampled forward losses evaluated with one shared stochastic sample across
+the 2K endpoint evaluations, the expectations include both the directions and the shared sample. The
+weight-space estimator satisfies
+E
+
+∥ˆ∇(F ◦Q)(x) −∇F(x)∥2
+≲d
+K ∥∇F(x)∥2 + L2
+xµ2d3 +
+
+1 + d
+K
+
+σ2
+x
++
+B2
+ϕd2∆2
+µ2
+ ∥∇F(x)∥2 + L2
+xd(µ2 + B2
+ϕ∆2) + σ2
+x
+
+.
+(12)
+The CAQ-ZO estimator satisfies
+E
+
+∥ˆ∇(F ◦ϕ−1)(z)−∇(F ◦ϕ−1)(z)∥2
+≲d
+K ∥∇(F ◦ϕ−1)(z)∥2+L2
+z∆2d3+
+
+1 + d
+K
+
+σ2
+z. (13)
+The first line of each estimator bound is standard stochastic Rademacher ZO. Increasing K reduces
+direction sampling, including the d∥∇F∥2/K term and the direction-induced part of the sampled-
+loss contribution [6, 23]. With one shared sample across the 2K endpoints, the leading floor σ2
+x or
+σ2
+z remains as K →∞; independent per-direction oracle samples would give a different variance
+term. Appendix B.4.2 derives the shared-sample bound and the coordinate-dependent variance floors.
+The bias terms L2
+xµ2d3 and L2
+z∆2d3 use coordinatewise Rademacher steps, so the Euclidean radii
+are µ
+√
+d and ∆
+√
+d. Other stochastic ZO regimes, including nonconvex stochastic estimators [10],
+two-point bandit estimators [23], and higher-order estimators [8], can change these factors.
+The second line of Eq. (12) is the endpoint-rounding residual propagated to estimator error. Assump-
+tion 2 gives ∥Q(y) −y∥≤Bϕ
+√
+d ∆/2 at every probed weight point, and the quotient divides this
+displacement by µ. Local Lx-smoothness controls the sampled-gradient size along that segment by
+the current population gradient, the stochastic floor, and L2
+xd(µ2 + B2
+ϕ∆2). Since ρ ≈µ|∇ϕ(y)u|/∆
+in one dimension, B2
+ϕd2∆2/µ2 is the same under-resolution penalty as 1/ρ2, up to local compander-
+slope variation. CAQ-ZO removes this radius trade-off by making grid alignment part of the stencil;
+with a deterministic oracle, the only remaining distinction is endpoint rounding versus zero.
+Theorem 4 (Stationarity Under Query Geometry). Under Assumptions 1 and 2, consider the direct
+weight-space baseline xt+1 = xt−η ˆ∇(F ◦Q)(xt), with no storage projection, and suppose all iterates,
+probes, and rounded endpoints remain in X. There exist universal numerical constants cres, cη > 0
+such that, if B2
+ϕd2∆2/µ2 ≤cres and η ≤cη/[Lx(1 + d/K + B2
+ϕd2∆2/µ2)], then
+1
+T
+T −1
+X
+t=0
+E
+
+∥∇F(xt)∥2
+≲F(x0) −F⋆
+ηT
++ L2
+xµ2d3 + Lxη
+ 
+1 + d
+K +
+B2
+ϕd2∆2
+µ2
+!
+σ2
+x
++
+B2
+ϕd2∆2
+µ2
+L2
+xd(µ2 + B2
+ϕ∆2).
+(14)
+For CAQ-ZO, suppose the iterates follow Algorithm 1, with xt = ϕ−1(zt), sampled responses zt+1 =
+U(zt −η ˆ∇t(F ◦ϕ−1)), and pre-projection points ¯zt+1 ≜zt −η ˆ∇t(F ◦ϕ−1). Assume the query
+endpoints, pre-projection points, projected iterates, and connecting z-segments remain in the unclipped
+round-to-nearest region and in Z, so ∥U(¯zt+1) −¯zt+1∥∞≤∆/2. If η ≤cη/[Lz(1 + d/K)], then
+1
+T
+T −1
+X
+t=0
+E
+
+∥∇(F ◦ϕ−1)(zt)∥2
+≲F(x0) −(F ◦ϕ−1)⋆
+ηT
++ L2
+z∆2d3 + Lzη
+
+1 + d
+K
+
+σ2
+z + d∆2
+η2 ,
+(15)
+The stationarity bound turns the estimator residual into a descent condition. In the weight-space
+baseline, B2
+ϕd2∆2/µ2 is both a second-moment inflation, handled by the step-size restriction, and a
+conditional-bias source, which requires the small-alignment condition and produces the residual floor.
+CAQ-ZO has no query-time alignment condition because Theorem 2 makes the measurement residual
+zero; it keeps only finite-difference bias, Lη-scaled sampled-loss variance, and the storage-projection
+term d∆2/η2. This last term is absent from the direct baseline because xt is stored continuously; a
+grid-projected weight-space variant would add its own storage-grid term. Appendix C.3 gives the
+descent calculation behind this comparison.
+7
+
+
+Theorem 5 (Weight-Space Stationarity Transfer). Under the conditions of Theorem 4, suppose ad-
+ditionally that ∇ϕ−1(zt)∇ϕ−1(zt)⊤⪰mϕI for all iterates t, with mϕ > 0, where ∇ϕ−1 denotes
+the expander Jacobian. If xt = ϕ−1(zt), then
+1
+T
+T −1
+X
+t=0
+E
+
+∥∇F(xt)∥2
+≲
+1
+mϕ
+F(x0) −(F ◦ϕ−1)⋆
+ηT
++ L2
+z∆2d3 + Lzη
+
+1 + d
+K
+
+σ2
+z + d∆2
+η2
+
+.
+(16)
+The transfer theorem is purely a conditioning statement. The lower singular-value condition is what
+lets a z-stationarity certificate imply a weight-space one; without it, ∥∇(F ◦ϕ−1)(z)∥may be
+small while ∥∇F(x)∥is not, independently of quantization. Appendix E.2 expands the coordinate-
+conditioning calculation. The comparison is therefore governed by two axes: query-time coupling,
+which creates the endpoint-rounding floor and the resolution condition for weight-space descent,
+and coordinate noise, which enters through the separate floors σ2
+x and σ2
+z. Section 6 targets the
+regime singled out by these bounds: compander alignment becomes visible when endpoint rounding
+dominates ordinary finite-difference and stochastic-oracle errors.
+6
+Experiments
+The experiments test the query-geometry claim at two levels. The synthetic comparison fixes
+companders, starts, direction count, optimizer state, scale calibration, and endpoint rounding, then
+changes only the finite-difference stencil. The LLM comparison fixes the NF4 codebook, bit-width,
+model, task budget, and validation split, then compares QuZO weight-space queries with CAQ-ZO
+compander-aligned queries. Accordingly, the main evidence consists of the synthetic convergence
+figure and the matched NF4 LLM table; Appendix G contains the estimator-residual measurement
+and the LLM search grid.
+6.1
+Synthetic Mechanism Validation
+The synthetic setting makes endpoint rounding visible by using few directions in high dimension. We
+compare µ-law 2-bit and NF4-style 4-bit companders on Quadratic, Levy, Rosenbrock, and Ackley
+objectives at d = 10000, K = 4, T = 10000, and three start-matched initializations. All methods
+share per-block scale calibration, dynamic scale recalibration, an FP master state, Adam, clipping,
+deterministic endpoint rounding, and η = 0.005; no hyperparameter is tuned per method, objective,
+or quantizer. CAQ-ZO queries on-grid Rademacher endpoints in the compander coordinate, whereas
+Vanilla Gaussian ZO and QuZO query weight-space endpoints before the same quantized forward
+evaluation.
+Appendix G measures the predicted error term by subtracting the unrounded estimator with identical
+directions: CAQ-ZO stays at the numerical floor, while weight-space baselines retain the endpoint-
+rounding residual from Theorems 2 and 3. Figure 2 shows the corresponding optimization effect.
+CAQ-ZO has the lowest final/start gap ratio in all eight panels, with the clearest separation on
+Quadratic and Rosenbrock; Levy and Ackley add landscape and finite-direction effects, but preserve
+the ordering. The pattern matches the stationarity comparison in Section 5: once the quantized forward
+channel creates a persistent endpoint-rounding term for weight-space stencils, increasing iterations
+alone does not remove the induced vector-field distortion. CAQ-ZO changes the measurement rather
+than the optimizer wrapper, so its advantage appears under the same Adam state, scale recalibration,
+and query budget.
+6.2
+LLM Empirical Evidence
+The LLM study fine-tunes Qwen-2.5-1.5B [22] and Llama-2-7B [26] through NF4 forward evaluation
+[5]. The trained NF4 comparison is QuZO weight-space queries [29] versus CAQ-ZO compander-
+aligned queries under the same model, codebook, bit-width, task splits, search grid, and budget.
+Zero-shot NF4 and BF16 MeZO [19] give quantized-start/high-precision references; six tasks use
+1,000/500/1,000 train/validation/test splits, with metrics and grids in Appendix G.
+Table 1 gives the trained NF4 comparison under matched splits, search grid, quantizer, and budget.
+CAQ-ZO improves over QuZO on every metric for both models; the largest gains are CB/SQuAD
+8
+
+
+1.8
+2.4
+3.0
+-law 2-bit
+log10 (F
+F )
+Quadratic
+3.0
+3.2
+3.4
+3.6
+Levy
+4.5
+5.0
+5.5
+6.0
+Rosenbrock
+0.4
+0.0
+0.4
+Ackley
+0
+3k
+6k
+9k
+Iters (T)
+2.0
+2.5
+3.0
+3.5
+NF4-style 4-bit
+log10 (F
+F )
+0
+3k
+6k
+9k
+Iters (T)
+3.00
+3.25
+3.50
+3.75
+0
+3k
+6k
+9k
+Iters (T)
+4.8
+5.2
+5.6
+6.0
+0
+3k
+6k
+9k
+Iters (T)
+0.2
+0.4
+0.6
+CAQ-ZO
+Vanilla Gaussian
+QuZO
+Figure 2: Start-matched synthetic convergence under matched nonuniform low-bit forward evaluation.
+Rows are µ-law 2-bit and NF4-style 4-bit; columns are four objectives at d = 10000. All curves use
+K = 4, T = 10000, three starts, the same FP-master/Adam update, deterministic endpoint rounding,
+and η = 0.005. CAQ-ZO uses on-grid compander stencils; baselines use weight-space stencils.
+Table 1: LLM results under NF4 forward evaluation. MeZO (BF16) is separated as a high-precision
+reference; all NF4 rows share the compander. Bold marks the better trained NF4 method.
+Classification
+Mult.-Choice Generation
+Model
+Method
+SST-2 RTE BoolQ
+CB
+COPA
+SQuAD
+Qwen-2.5-1.5B MeZO (BF16)
+80.2
+72.1
+65.4
+69.5
+75.1
+38.8
+Zero-Shot-Q (NF4)
+60.1
+53.8
+65.8
+17.8
+73.0
+19.1
+QuZO (NF4)
+50.9
+52.6
+61.3
+41.7
+63.9
+9.3
+CAQ-ZO (NF4)
+71.3
+61.5
+62.3
+60.5
+76.2
+33.3
+Llama-2-7B
+MeZO (BF16)
+83.5
+58.1
+69.6
+67.9
+78.0
+80.7
+Zero-Shot-Q (NF4)
+57.2
+55.6
+57.2
+36.4
+78.0
+53.6
+QuZO (NF4)
+72.1
+56.5
+64.9
+37.3
+77.9
+30.5
+CAQ-ZO (NF4)
+76.5
+57.4
+67.2
+58.7
+78.4
+58.6
+(18.8/21.4 accuracy points and 24.0/28.1 F1 for Qwen/Llama), and the rest are smaller but positive.
+BF16 MeZO is a high-precision reference rather than a matched quantized baseline. The matched
+NF4 result therefore supports the query-geometry claim in the intended low-precision-forward-pass
+setting: changing the finite-difference endpoints, while holding the codebook fixed, improves the
+trained quantized model.
+7
+Conclusion
+Quantized ZO is not determined solely by the codebook: low-precision forward passes also measure
+finite-difference stencils. Nonuniform cells can turn weight-space stencils into rounded chords;
+CAQ-ZO removes this channel by querying one-grid-step Rademacher endpoints in the compander
+coordinate. The theory gives estimator and stationarity comparisons, and the experiments verify
+synthetic residuals and matched NF4 LLM gains. The scope is scalar companding quantizers
+with scoped NF4 evidence; non-scalar codebooks and broader large-model claims need separate
+validation.
+9
+
+
+References
+[1] Noga Bar and Raja Giryes. ZOQO: Zero-order quantized optimization. In Proc. ICASSP, 2025.
+[2] Yelysei Bondarenko, Riccardo Del Chiaro, and Markus Nagel. Low-rank quantization-aware
+training for LLMs. arXiv:2406.06385, arXiv, 2024.
+[3] Mengzhao Chen, Wenqi Shao, Peng Xu, Jiahao Wang, Peng Gao, Kaipeng Zhang, and Ping
+Luo. EfficientQAT: Efficient quantization-aware training for large language models. In Proc.
+ACL, 2025.
+[4] Zeshuai Deng, Guohao Chen, Shuaicheng Niu, Hui Luo, Shuhai Zhang, Yifan Yang, Renjie
+Chen, Wei Luo, and Mingkui Tan. Test-time model adaptation for quantized neural networks.
+In Proc. ACM MM, 2025.
+[5] Tim Dettmers, Artidoro Pagnoni, Ari Holtzman, and Luke Zettlemoyer. QLoRA: Efficient
+finetuning of quantized LLMs. In Proc. NeurIPS, 2023.
+[6] John C. Duchi, Michael I. Jordan, Martin J. Wainwright, and Andre Wibisono. Optimal rates
+for zero-order convex optimization: The power of two function evaluations. IEEE Trans. Inf.
+Theory, 61(5):2788–2806, 2015.
+[7] Chen Feng, Shaojie Zhuo, Xiaopeng Zhang, Ramchalam Kinattinkara Ramakrishnan, Zhaocong
+Yuan, and Andrew Zou Li. Stepping forward on the last mile. In Proc. NeurIPS, 2024.
+[8] Yasong Feng and Tianyu Wang. Stochastic zeroth-order gradient and Hessian estimators:
+Variance reduction and refined bias bounds. Inf. Inference, 12(3):1514–1545, 2023.
+[9] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. OPTQ: Accurate quantization
+for generative pre-trained transformers. In Proc. ICLR, 2023.
+[10] Saeed Ghadimi and Guanghui Lan. Stochastic first- and zeroth-order methods for nonconvex
+stochastic programming. SIAM J. Optim., 23(4):2341–2368, 2013.
+[11] Robert M. Gray and David L. Neuhoff. Quantization. IEEE Trans. Inf. Theory, 44(6):2325–2383,
+1998.
+[12] Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang,
+Lu Wang, and Weizhu Chen. LoRA: Low-rank adaptation of large language models. In Proc.
+ICLR, 2022.
+[13] ITU-T. G.711: Pulse code modulation (PCM) of voice frequencies. Recommendation ITU-T
+G.711, International Telecommunication Union, 1988.
+[14] Benoit Jacob, Skirmantas Kligys, Bo Chen, Menglong Zhu, Matthew Tang, Andrew Howard,
+Hartwig Adam, and Dmitry Kalenichenko. Quantization and training of neural networks for
+efficient integer-arithmetic-only inference. In Proc. CVPR, 2018.
+[15] N. S. Jayant and Peter Noll. Digital Coding of Waveforms: Principles and Applications to
+Speech and Video. Prentice-Hall, 1984.
+[16] Yixiao Li, Yifan Yu, Chen Liang, Nikos Karampatziakis, Pengcheng He, Weizhu Chen, and
+Tuo Zhao. LoftQ: LoRA-fine-tuning-aware quantization for large language models. In Proc.
+ICLR, 2024.
+[17] Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan
+Xiao, Xingyu Dang, Chuang Gan, and Song Han. AWQ: Activation-aware weight quantization
+for on-device LLM compression and acceleration. In Proc. MLSys, 2024.
+[18] Stuart P. Lloyd. Least squares quantization in PCM. IEEE Trans. Inf. Theory, 28(2):129–137,
+1982.
+[19] Sadhika Malladi, Tianyu Gao, Eshaan Nichani, Alex Damian, Jason D. Lee, Danqi Chen, and
+Sanjeev Arora. Fine-tuning language models with just forward passes. In Proc. NeurIPS, 2023.
+10
+
+
+[20] Joel Max. Quantizing for minimum distortion. IRE Trans. Inf. Theory, 6(1):7–12, 1960.
+[21] Yurii Nesterov and Vladimir Spokoiny. Random gradient-free minimization of convex functions.
+Found. Comput. Math., 17(2):527–566, 2017.
+[22] Qwen Team. Qwen2.5 technical report. arXiv:2412.15115, arXiv, 2025.
+[23] Ohad Shamir. An optimal algorithm for bandit and zero-order convex optimization with
+two-point feedback. JMLR, 18(52):1–11, 2017.
+[24] Sifeng Shang, Jiayi Zhou, Chenyu Lin, Minxian Li, and Kaiyang Zhou. Fine-tuning quantized
+neural networks with zeroth-order optimization. In Proc. ICLR, 2026.
+[25] James C. Spall. Multivariate stochastic approximation using a simultaneous perturbation
+gradient approximation. IEEE Trans. Automat. Control, 37(3):332–341, 1992.
+[26] Hugo Touvron, Louis Martin, Kevin Stone, Peter Albert, Amjad Almahairi, Yasmine Babaei,
+Nikolay Bashlykov, Soumya Batra, Prajjwal Bhargava, Shruti Bhosale, Dan Bikel, Lukas
+Blecher, Cristian Canton Ferrer, Moya Chen, Guillem Cucurull, David Esiobu, Jude Fernandes,
+Jeremy Fu, Wenyin Fu, Brian Fuller, Cynthia Gao, Vedanuj Goswami, Naman Goyal, Anthony
+Hartshorn, Saghar Hosseini, Rui Hou, Hakan Inan, Marcin Kardas, Viktor Kerkez, Madian
+Khabsa, Isabel Kloumann, Artem Korenev, Punit Singh Koura, Marie-Anne Lachaux, Thibaut
+Lavril, Jenya Lee, Diana Liskovich, Yinghai Lu, Yuning Mao, Xavier Martinet, Todor Mihaylov,
+Pushkar Mishra, Igor Molybog, Yixin Nie, Andrew Poulton, Jeremy Reizenstein, Rashi Rungta,
+Kalyan Saladi, Alan Schelten, Ruan Silva, Eric Michael Smith, Ranjan Subramanian, Xiao-
+qing Ellen Tan, Binh Tang, Ross Taylor, Adina Williams, Jian Xiang Kuan, Puxin Xu, Zheng
+Yan, Iliyan Zarov, Yuchen Zhang, Angela Fan, Melanie Kambadur, Sharan Narang, Aurelien
+Rodriguez, Robert Stojnic, Sergey Edunov, and Thomas Scialom. Llama 2: Open foundation
+and fine-tuned chat models. arXiv:2307.09288, arXiv, 2023.
+[27] Yinggan Xu, Risto Miikkulainen, and Xin Qiu. Quantized evolution strategies: High-precision
+fine-tuning of quantized LLMs at low-precision cost. arXiv:2602.03120, arXiv, 2026.
+[28] Yequan Zhao, Hai Li, Ian Young, and Zheng Zhang. Poor man’s training on MCUs: A
+memory-efficient quantized back-propagation-free approach. arXiv:2411.05873, arXiv, 2024.
+[29] Jiajun Zhou, Yifan Yang, Kai Zhen, Ziyue Liu, Yequan Zhao, Ershad Banijamali, Athanasios
+Mouchtaris, Ngai Wong, and Zheng Zhang. QuZO: Quantized zeroth-order fine-tuning for large
+language models. In Proc. EMNLP, 2025.
+A
+Related Work
+Classical derivative-free and simultaneous-perturbation methods estimate gradients from function
+values rather than backpropagated derivatives [6, 10, 21, 25]. Recent large-model work revives
+this line because forward-only optimization can substantially reduce memory in language-model
+fine-tuning; MeZO adapts ZO-SGD to operate in place and shows that prompt-conditioned pretrained
+models can be fine-tuned with inference-level memory [19]. Subsequent work improves variance,
+masking, and temporal structure, but the usual estimator analysis treats the queried function as
+continuous or only externally noisy. CAQ-ZO studies the missing case where the function evaluation
+is passed through a low-bit quantizer and the estimator error depends on how ZO perturbations
+interact with the quantizer’s cells.
+Recent work combines quantization and ZO under several distinct targets. Fixed-point forward-
+gradient and MCU training work asks whether inference-style low-precision hardware can support
+on-device adaptation without backpropagation [7, 28]. QuZO fine-tunes LLMs through low-bit
+forward passes using quantized perturbations and stochastic rounding [29]. QZO avoids perturbing
+discrete weights by perturbing continuous quantization scales, making it compatible with scalar and
+codebook PTQ but changing the optimized variables from weights to scales [24]. ZOQO and QES
+move closer to discrete-space optimization by updating quantized parameters directly, using sign-
+based quantized noise or accumulated error feedback to keep small update signals from vanishing on
+the integer lattice [1, 27]. Quantized-model test-time adaptation uses ZO to adapt deployed quantized
+11
+
+
+models under domain shift, but its focus is streaming robustness and selected adaptation variables
+rather than finite-difference query geometry [4]. CAQ-ZO is closest in setting to the low-precision-
+forward-pass branch, especially QuZO and QZO-FF, and closest in discrete-query motivation to
+ZOQO and QES. The distinct object here is query geometry: for a fixed companding-representable
+codebook, which finite-difference stencil makes measurement matched to the quantizer?
+Scalar quantization theory has long distinguished uniform quantization, Lloyd–Max codebooks, and
+companding transformations that map a nonuniform source through a compressor before uniform
+quantization [11, 18, 20]. Modern neural quantization uses related ideas in several forms: integer-
+arithmetic QAT [14], LLM post-training quantization such as GPTQ and AWQ [9, 17], and low-
+bit adaptation methods such as QLoRA and LoftQ [5, 16]. These methods primarily optimize
+storage, inference accuracy, or backpropagation-through-quantization workflows. The present focus
+is orthogonal: even when the codebook is fixed, ZO faces the additional choice of whether its
+perturbations are aligned with the compander. This explains why a codebook that is favorable for
+static reconstruction can be unfavorable for weight-space perturbations.
+Quantization-aware training usually simulates low-bit arithmetic during differentiable training and
+uses surrogate gradients or low-rank adaptation to recover accuracy [2, 3, 14]. Those methods can
+rely on backpropagation and therefore do not need to choose how random perturbations interact with
+quantization cells for each function-value evaluation. In quantization-aware ZO, the query itself is
+the measurement instrument. CAQ-ZO identifies compander-aligned queries as the query-geometry-
+matched design and uses the corresponding on-grid Rademacher stencil in the compander coordinate.
+Thus the novelty is not a new nonuniform codebook; it is a compander-aligned query geometry for
+ZO estimators under an existing companding-representable quantizer.
+B
+Mechanism and Main Proof Details
+B.1
+Endpoint-Residual Identity
+The coupling gap between quantized and unquantized responses is defined for the same weight-space
+stencil. Define ε± ≜F(Q(x ± µu)) −F(x ± µu). Subtracting the unquantized two-point response
+from the quantized two-point response gives the endpoint-residual expansion
+ˆ∇(F ◦Q)(x; u) −ˆ∇(F)(x; u) = ε+ −ε−
+2µ
+u.
+(17)
+No stochastic rounding, unbiased residual model, or smoothness assumption is needed for this
+population-response identity. Smoothness and stochastic finite-difference noise enter later when
+bounding the size of the estimator error terms.
+For a compander-coordinate finite-difference stencil, the quantized evaluation map is
+Q(ϕ−1(z ± µu)) = ϕ−1(U(z ± µu)).
+(18)
+With H ≜F ◦ϕ−1, this gives the compander-coordinate coupling gap
+ˆ∇(H ◦U)(z; u) −ˆ∇H(z; u).
+(19)
+This form is the basis for both the off-grid compander-coordinate residual bound and the CAQ-ZO
+on-grid query identity.
+B.2
+Rounded Chords and the Weight-Space ZO Field
+The rounded-chord view in Section 3 can be written as an exact identity before any local approxima-
+tion is made. Let
+˜x± ≜Q(x ± µu),
+aQ(x, u; µ) ≜˜x+ −˜x−
+2µ
+.
+(20)
+If F is differentiable on the segment between the rounded endpoints, the fundamental theorem of
+calculus gives
+F(˜x+) −F(˜x−) = (˜x+ −˜x−)⊤¯g(x, u; µ),
+¯g(x, u; µ) ≜
+Z 1
+0
+∇F(˜x−+ s(˜x+ −˜x−)) ds.
+(21)
+12
+
+
+Therefore the quantized two-point response satisfies
+ˆ∇(F ◦Q)(x; u) =
+ aQ(x, u; µ)⊤¯g(x, u; µ)
+
+u.
+(22)
+Without quantization, aQ = u, so the response is the usual projection onto the same direction used for
+the update. With weight-space quantized querying, the response is measured along aQ but assigned
+to u.
+For an L-smooth reference loss and an update x+ = x −η ˆ∇(F ◦Q)(x; u), the standard descent
+lemma gives
+E
+
+F(x+) | x
+
+≤F(x) −η
+D
+∇F(x), E
+h
+ˆ∇(F ◦Q)(x; u) | x
+iE
++ Lη2
+2 E
+h
+∥ˆ∇(F ◦Q)(x; u)∥2i
+.
+(23)
+Thus the descent-relevant quantity is the alignment between ∇F(x) and the expected quantized ZO
+field. A local linearization of the exact rounded-chord identity gives the response form
+E
+h
+ˆ∇(F ◦Q)(x; u) | x
+i
+≈MQ(x, µ)∇F(x),
+MQ(x, µ) ≜Eu
+
+u aQ(x, u; µ)⊤
+.
+(24)
+For continuous isotropic ZO, this map reduces to the identity up to ordinary smoothing error. Under
+weight-space quantized querying, it is a location-dependent, quantizer-induced map: under-resolved
+cells shrink descent-relevant directions, while over-spanned coordinates transmit nonlocal secants
+with larger smoothing bias. Heterogeneous coordinate regimes make the resulting field anisotropic
+rather than a scalar rescaling of the usual ZO field.
+B.3
+Proof of the Grid-Span Theorem
+The theorem is a scalar coordinate slice of the vector query. The mean-value theorem gives
+ϕ(x + µu) −ϕ(x −µu) = 2µu∇ϕ(˜x)
+(25)
+for some ˜x between x −µu and x + µu. Since the theorem assumes ϕ is strictly increasing on the
+interval, this gives
+ρ = |ϕ(x + µu) −ϕ(x −µu)|
+2∆
+= µ|u|∇ϕ(˜x)
+∆
+.
+(26)
+Dividing by µ|u| and taking µ ↓0 yields the local compander-grid span limit
+lim
+µ↓0
+ρ
+µ|u| = ∇ϕ(x)
+∆
+.
+(27)
+If ∇ϕ is nonconstant on the scalar coordinate domain, two locations have different infinitesimal
+grid-scale conversion factors. Matching a fixed local normalized conversion c at x would require
+µ = c∆/(|u|∇ϕ(x)) to first order, hence a location-dependent radius. Conversely, a location-
+independent infinitesimal grid-span conversion over an interval requires ∇ϕ to be constant on that
+interval, equivalently ϕ is affine there. The theorem uses this infinitesimal conclusion and does not
+assert a finite-window converse.
+B.4
+Proofs for Section 5
+Universal constants.
+The symbol C is not a new problem parameter. The theorem statements
+display every problem-dependent quantity explicitly and absorb only universal numerical multipliers
+through ≲. These multipliers come from elementary inequalities used repeatedly below:
+∥a+b∥2 ≤2∥a∥2 +2∥b∥2,
+⟨a, b⟩≤γ
+2 ∥a∥2 + 1
+2γ ∥b∥2,
+
+1
+K
+K
+X
+k=1
+ak
+
+2
+≤1
+K
+K
+X
+k=1
+∥ak∥2.
+(28)
+They also absorb fixed numerical factors from the smoothness-integral remainder and from the
+Rademacher identity E
+
+rr⊤
+= I. Tracking constants such as 1/4, 2, 6, 16 would not change any
+displayed dependency. The proof keeps all dimension, radius, smoothness, variance, expander,
+sampled-oracle, and projection dependencies visible, and uses C only for universal numerical
+multipliers independent of d, K, T, µ, ∆, η, the trajectory, and the quantizer beyond the constants
+named in Assumptions 1 and 2.
+13
+
+
+B.4.1
+Proof of Theorem 2
+The proof covers the two cases in Theorem 2 and states the non-grid compander-coordinate residual
+used in the auxiliary comparisons below. Throughout, ∥r∥= ∥u∥=
+√
+d for Rademacher directions.
+Non-grid compander-coordinate residual.
+Let H ≜F ◦ϕ−1 and define the endpoint rounding
+errors
+e± ≜U(z ± µr) −(z ± µr).
+(29)
+Assumption 2 gives ∥e±∥∞≤∆/2, hence
+∥e±∥≤
+√
+d ∆
+2
+.
+(30)
+For one direction,
+ˆ∇(F ◦Q ◦ϕ−1)(z; r) −ˆ∇(F ◦ϕ−1)(z; r)
+= H(z + µr + e+) −H(z + µr) −H(z −µr + e−) + H(z −µr)
+2µ
+r.
+(31)
+Any point on the segment between z ± µr and z ± µr + e± is within distance µ
+√
+d +
+√
+d ∆/2 of z.
+By Lz-smoothness of H, the integral form of the fundamental theorem of calculus gives
+ ˆ∇(F ◦Q ◦ϕ−1)(z; r) −ˆ∇(F ◦ϕ−1)(z; r)
+
+2
+≲d2∆2
+µ2
+ ∥∇H(z)∥2 + L2
+zd(µ2 + ∆2)
+
+.
+(32)
+For the K-direction average, let bk denote the left-hand residual above with direction rk. Jensen’s
+inequality gives
+E
+
+
+
+1
+K
+K
+X
+k=1
+bk
+
+2
+≲d2∆2
+µ2
+ ∥∇H(z)∥2 + L2
+zd(µ2 + ∆2)
+
+.
+(33)
+This gives the residual response budget under the same local smoothness convention as the theorem
+statements.
+Weight-space queries.
+For one direction, Eq. (17) gives the exact endpoint-residual identity. Since
+U moves a non-grid z-endpoint by at most
+√
+d ∆/2, the corresponding z-segment remains in Z, and
+∥∇ϕ−1∥op ≤Bϕ on Z,
+∥Q(x ± µu) −(x ± µu)∥≤Bϕ
+√
+d ∆
+2
+.
+(34)
+Any point on the segment between x ± µu and Q(x ± µu) is within distance µ
+√
+d + Bϕ
+√
+d ∆/2 of
+x. By Lx-smoothness,
+∥∇F(˜x)∥2 ≲∥∇F(x)∥2 + L2
+xd(µ2 + B2
+ϕ∆2)
+(35)
+along this segment. The integral form of the fundamental theorem of calculus gives
+∥ˆ∇(F ◦Q)(x; u) −ˆ∇(F)(x; u)∥2 ≲
+B2
+ϕd2∆2
+µ2
+ ∥∇F(x)∥2 + L2
+xd(µ2 + B2
+ϕ∆2)
+
+.
+(36)
+Jensen’s inequality over the K directions proves Eq. (10).
+CAQ-ZO queries.
+If z ∈G and the interior condition holds, then the Rademacher one-grid-step
+endpoints remain grid points:
+z ± ∆r ∈G,
+U(z ± ∆r) = z ± ∆r.
+(37)
+Consequently,
+Q(ϕ−1(z ± ∆r)) = ϕ−1(U(z ± ∆r)) = ϕ−1(z ± ∆r).
+(38)
+The two measured endpoint losses are exactly the continuous losses of F ◦ϕ−1, so
+ˆ∇(F ◦Q ◦ϕ−1)(z; r) = ˆ∇(F ◦ϕ−1)(z; r).
+(39)
+Averaging over K directions gives Eq. (11).
+14
+
+
+B.4.2
+Proof of Theorem 3
+The estimator bound combines the ordinary continuous Rademacher finite-difference error, the
+endpoint-rounding residual just proved, and a sampled-loss upper bound for the measured estimator.
+Continuous Rademacher finite-difference error.
+Let G be an LG-smooth scalar objective on a
+local region, and let p ≜∇G(y). For radius δ and r ∈{−1, +1}d, define
+ˆ∇G(y; r) ≜G(y + δr) −G(y −δr)
+2δ
+r.
+(40)
+The integral form of the fundamental theorem of calculus gives
+G(y + δr) −G(y −δr)
+2δ
+= 1
+2δ
+Z δ
+−δ
+⟨∇G(y + sr), r⟩ds.
+(41)
+Hence
+ˆ∇G(y; r) = ⟨p, r⟩r + τr,
+∥τr∥≤LGδ
+2 ∥r∥3 = LGδd3/2
+2
+.
+(42)
+Rademacher orthogonality gives
+E[⟨p, r⟩r] = E
+
+rr⊤
+p = p,
+(43)
+and
+E
+
+∥⟨p, r⟩r −p∥2
+= E
+
+∥⟨p, r⟩r∥2
+−∥p∥2
+= d E
+
+⟨p, r⟩2
+−∥p∥2 = (d −1)∥p∥2.
+(44)
+For K independent directions, combine Eqs. (42)–(44) with ∥a+b∥2 ≤2∥a∥2 +2∥b∥2 and Jensen’s
+inequality:
+E
+
+
+
+1
+K
+K
+X
+k=1
+ˆ∇G(y; rk) −∇G(y)
+
+2
+≤C d
+K ∥∇G(y)∥2 + CL2
+Gδ2d3.
+(45)
+The constant C here only absorbs fixed numerical factors. This is the coordinatewise Rademacher
+analogue of the random-direction moment calculations used in standard two-point ZO analyses
+[6, 10]; normalized sphere or orthogonal-direction variants follow different moment identities [8, 23].
+Sampled-loss upper bounds.
+Population smoothness alone cannot control sampled losses: adding a
+zero-mean sample-dependent function to F can leave F unchanged while changing sampled endpoint
+values. The sampled-oracle contribution is therefore represented by the domain-level variance scalars
+σ2
+x and σ2
+z, rather than by a uniform gradient-norm envelope.
+The coordinate relation between these two scalars is as follows. Let
+J(z) ≜∇ϕ−1(z),
+δx(x; ξ) ≜∇f(x; ξ) −∇F(x).
+(46)
+For z = ϕ(x), the chain rule gives
+∇(f ◦ϕ−1)(z; ξ) −∇(F ◦ϕ−1)(z) = J(z)⊤δx(x; ξ).
+(47)
+Therefore, with Σx(x) ≜Eξ[δx(x; ξ)δx(x; ξ)⊤],
+Eξ
+
+δx(x; ξ)⊤J(z)J(z)⊤δx(x; ξ)
+
+= tr
+ J(z)J(z)⊤Σx(x)
+
+,
+(48)
+while the pointwise x-coordinate variance is tr(Σx(x)). If mϕI ⪯J(z)J(z)⊤⪯B2
+ϕI, then
+mϕ tr(Σx(x)) ≤Eξ
+
+δx(x; ξ)⊤J(z)J(z)⊤δx(x; ξ)
+
+≤B2
+ϕ tr(Σx(x)).
+(49)
+Taking suprema over paired domains shows that the two noise floors are comparable only up to the
+local expander conditioning and the anisotropy of Σx.
+The shared-sample Rademacher bound used by both coordinates follows from the same moment
+calculation. Let G(y) = Eξ[G(y; ξ)], p ≜∇G(y), p(ξ) ≜∇G(y; ξ), and σ2
+G(y) ≜Eξ[∥p(ξ) −
+p∥2]. Applying Eq. (42) to G(·; ξ) with sample-path smoothness LG gives
+ˆ∇(G)(y; r) = ⟨p(ξ), r⟩r + τ(ξ, r),
+∥τ(ξ, r)∥≲LGδd3/2.
+(50)
+15
+
+
+Let AK ≜K−1 PK
+k=1 rkr⊤
+k . Since
+Er[AK] = I,
+Er
+
+A2
+K
+
+=
+
+1 + d −1
+K
+
+I,
+(51)
+and Eξ[p(ξ)] = p, averaging K independent directions with one shared ξ yields the exact identity
+Eξ,r
+
+
+
+1
+K
+K
+X
+k=1
+⟨p(ξ), rk⟩rk −p
+
+2
+= d −1
+K
+∥p∥2 +
+
+1 + d −1
+K
+
+σ2
+G(y).
+(52)
+The first term is ordinary direction sampling. The second is the fluctuation of the shared sample path,
+and its leading component remains as K →∞because all directions use the same ξ. Adding the
+Taylor remainder gives
+E
+
+
+
+1
+K
+K
+X
+k=1
+ˆ∇(G)(y; rk) −∇G(y)
+
+2
+≲d
+K ∥∇G(y)∥2 + L2
+Gδ2d3 +
+
+1 + d
+K
+
+σ2
+G(y).
+(53)
+For weight-space quantized querying, add and subtract the unquantized sampled finite-difference
+estimator:
+ˆ∇(F ◦Q)(x) −∇F(x) =
+ 
+1
+K
+K
+X
+k=1
+f(x + µuk; ξ) −f(x −µuk; ξ)
+2µ
+uk −∇F(x)
+!
++
+1
+2µK
+K
+X
+k=1
+[f(Q(x + µuk); ξ) −f(x + µuk; ξ)] uk
+−
+1
+2µK
+K
+X
+k=1
+[f(Q(x −µuk); ξ) −f(x −µuk; ξ)] uk.
+(54)
+The first parenthesized term is the unquantized sampled estimator using the same shared ξ. It is
+controlled by Eq. (53) with G(·; ξ) = f(·; ξ), LG = Lx, δ = µ, and the domain-level bound
+σ2
+G ≤σ2
+x. It remains to bound the sampled endpoint-rounding residual. Assumption 2 gives
+∥Q(y) −y∥≤Bϕ
+√
+d ∆
+2
+(55)
+for every probed point y ∈X. Any point on the segment between x + sµu and Q(x + sµu) is
+within distance µ
+√
+d + Bϕ
+√
+d ∆/2 of x. Therefore, using the integral form of the fundamental
+theorem of calculus, Jensen’s inequality, Lx-smoothness of F, and the domain-level variance bound,
+for s ∈{−1, +1},
+Eξ
+h
+|f(Q(x + sµu); ξ) −f(x + sµu; ξ)|2i
+≲B2
+ϕd∆2  ∥∇F(x)∥2 + L2
+xd(µ2 + B2
+ϕ∆2) + σ2
+x
+
+.
+(56)
+Since ∥u∥2 = d, Jensen’s inequality over the K directions gives
+E
+
+
+
+1
+K
+K
+X
+k=1
+f(Q(x + µuk); ξ) −f(x + µuk; ξ) −f(Q(x −µuk); ξ) + f(x −µuk; ξ)
+2µ
+uk
+
+2
+
+≲
+B2
+ϕd2∆2
+µ2
+ ∥∇F(x)∥2 + L2
+xd(µ2 + B2
+ϕ∆2) + σ2
+x
+
+.
+(57)
+Combining Eq. (53) with Eq. (57) gives
+E
+ ˆ∇(F ◦Q)(x) −∇F(x)
+
+2
+≲d
+K ∥∇F(x)∥2 + L2
+xµ2d3 +
+
+1 + d
+K
+
+σ2
+x
++
+B2
+ϕd2∆2
+µ2
+ ∥∇F(x)∥2 + L2
+xd(µ2 + B2
+ϕ∆2) + σ2
+x
+
+.
+(58)
+16
+
+
+For a scalar compander coordinate, ρ ≈µ|∇ϕ(y)u|/∆for small µ. Thus the ∆2/µ2 term in Eq. (58)
+is the simplified 1/ρ2-type under-resolution penalty diagnosed by Section 3.
+For CAQ-ZO, the on-grid identity removes the sampled coupling term before the stochastic analysis
+begins. Applying Eq. (53) with G(z; ξ) = f(ϕ−1(z); ξ), LG = Lz, δ = ∆, and the domain-level
+bound σ2
+G ≤σ2
+z gives
+E
+ ˆ∇(F ◦ϕ−1)(z) −∇(F ◦ϕ−1)(z)
+
+2
+≲d
+K ∥∇(F ◦ϕ−1)(z)∥2 + L2
+z∆2d3
++
+
+1 + d
+K
+
+σ2
+z.
+(59)
+Equations (58) and (59) prove Eq. (12) and Eq. (13). If the oracle is deterministic, σx = σz = 0 and
+the sampled terms vanish; the remaining distinction is the simple ∆2/µ2 endpoint-rounding term for
+weight-space queries versus zero for CAQ-ZO.
+B.4.3
+Proof of Theorem 4
+The two stationarity statements are proved separately. For the weight-space baseline, let
+pt ≜∇F(xt),
+gt ≜ˆ∇(F ◦Q)(xt).
+(60)
+The direct update is xt+1 = xt −ηgt. By Lx-smoothness of F,
+F(xt+1) ≤F(xt) −η⟨pt, gt⟩+ Lxη2
+2
+∥gt∥2.
+(61)
+The conditional bias bt ≜E[gt | xt] −pt contains the ordinary centered finite-difference bias and
+the population endpoint-rounding residual. Combining Eq. (42) with Eq. (10) gives
+∥bt∥2 ≲L2
+xµ2d3 +
+B2
+ϕd2∆2
+µ2
+h
+∥pt∥2 + L2
+xd(µ2 + B2
+ϕ∆2)
+i
+.
+(62)
+Thus, if B2
+ϕd2∆2/µ2 ≤cres for a sufficiently small universal constant, Young’s inequality gives
+−η ⟨pt, E[gt | xt]⟩≤−3η
+4 ∥pt∥2 + Cη
+ 
+L2
+xµ2d3 +
+B2
+ϕd2∆2
+µ2
+L2
+xd(µ2 + B2
+ϕ∆2)
+!
+.
+(63)
+The same estimator-error bound also controls the second moment:
+E
+
+∥gt∥2 | xt
+
+≲
+ 
+1 + d
+K +
+B2
+ϕd2∆2
+µ2
+!
+∥pt∥2
++ L2
+xµ2d3 +
+
+1 + d
+K
+
+σ2
+x +
+B2
+ϕd2∆2
+µ2
+h
+L2
+xd(µ2 + B2
+ϕ∆2) + σ2
+x
+i
+.
+(64)
+In the descent inequality, the deterministic part of Lxη2E[∥gt∥2 | xt] also produces
+Lxη2L2
+xµ2d3
+and
+Lxη2 B2
+ϕd2∆2
+µ2
+L2
+xd(µ2 + B2
+ϕ∆2).
+The step-size condition below implies Lxη ≲1, so these terms are bounded by the corresponding
+Cη-scaled bias-floor terms in Eq. (63). The current-gradient part of Eq. (64) is absorbed into the
+descent decrease by the same step-size restriction. Taking conditional expectation in Eq. (61) and
+applying Eqs. (63)–(64) gives
+E[F(xt+1) | xt] ≤F(xt) −c0η∥pt∥2
++ Cη
+"
+L2
+xµ2d3 +
+B2
+ϕd2∆2
+µ2
+L2
+xd(µ2 + B2
+ϕ∆2)
+#
++ CLxη2
+ 
+1 + d
+K +
+B2
+ϕd2∆2
+µ2
+!
+σ2
+x,
+(65)
+17
+
+
+provided η ≤cη/[Lx(1 + d/K + B2
+ϕd2∆2/µ2)]. Summing this inequality, taking full expectation,
+and using the lower bound F⋆proves Eq. (14).
+For the CAQ-ZO part, let
+H(z) ≜F(ϕ−1(z)),
+pt ≜∇H(zt),
+gt ≜ˆ∇t(F ◦ϕ−1).
+(66)
+The CAQ-ZO update can be written as
+¯zt+1 ≜zt −ηgt,
+zt+1 = U(¯zt+1) = ¯zt+1 + qt,
+(67)
+where round-to-nearest on the z-grid gives
+∥qt∥2 ≤d∆2
+4 .
+(68)
+This bound is the point in the proof that requires the pre-projection no-clipping condition in Theorem 4:
+¯zt+1 lies in the unclipped round-to-nearest region, and the segment from ¯zt+1 to U(¯zt+1) remains in
+Z. By Lz-smoothness of H,
+H(zt+1) ≤H(zt) + ⟨pt, −ηgt + qt⟩+ Lz
+2 ∥−ηgt + qt∥2.
+(69)
+Using ∥a + b∥2 ≤2∥a∥2 + 2∥b∥2 and Young’s inequality on ⟨pt, qt⟩,
+H(zt+1) ≤H(zt) −η⟨pt, gt⟩+ η
+8∥pt∥2 + Lzη2∥gt∥2 +
+2
+η + Lz
+
+∥qt∥2.
+(70)
+It remains to control the two estimator terms. The sampled-loss fluctuation is centered by the
+definition F(x) = Eξ[f(x; ξ)], so the smoothness calculation in Eq. (42) implies that the conditional
+bias
+bt ≜E[gt | zt] −pt
+(71)
+satisfies
+∥bt∥2 ≤CL2
+z∆2d3.
+(72)
+Therefore
+−η ⟨pt, E[gt | zt]⟩= −η∥pt∥2 −η⟨pt, bt⟩≤−7η
+8 ∥pt∥2 + CηL2
+z∆2d3.
+(73)
+The estimator error bound in Eq. (13) also gives
+E
+
+∥gt∥2 | zt
+
+≤C
+
+1 + d
+K
+
+∥pt∥2 + CL2
+z∆2d3 + C
+
+1 + d
+K
+
+σ2
+z.
+(74)
+The first term in Eq. (74) is proportional to the current population gradient norm and is not replaced
+by a uniform sample-gradient bound. It is the multiplicative second-moment term from random
+directions; the step-size restriction below absorbs it into the descent decrease. The deterministic
+finite-difference part Lzη2L2
+z∆2d3 is also folded into the CηL2
+z∆2d3 bias floor because the same
+restriction gives Lzη ≲1. Taking conditional expectation in Eq. (70), then applying Eqs. (68)–(74),
+yields
+E[H(zt+1) | zt] ≤H(zt) −c0η∥pt∥2 + CηL2
+z∆2d3 + CLzη2
+
+1 + d
+K
+
+σ2
+z + C d∆2
+η ,
+(75)
+provided η ≤cη/[Lz(1 + d/K)], with cη a sufficiently small universal constant. The term Lzd∆2 is
+absorbed into Cd∆2/η under ηLz ≤1.
+Taking full expectation, summing from t = 0 to T −1, and using the lower bound H⋆= (F ◦ϕ−1)⋆
+gives
+c0η
+T −1
+X
+t=0
+E
+
+∥∇H(zt)∥2
+≤H(z0)−H⋆+CTηL2
+z∆2d3+CTLzη2
+
+1 + d
+K
+
+σ2
+z +CT d∆2
+η . (76)
+Dividing by c0ηT and absorbing 1/c0 into C proves Eq. (15).
+18
+
+
+B.4.4
+Proof of Theorem 5
+Let J(z) ≜∇ϕ−1(z). The chain rule gives
+∇(F ◦ϕ−1)(z) = J(z)⊤∇F(ϕ−1(z)).
+(77)
+With xt = ϕ−1(zt),
+∥∇(F ◦ϕ−1)(zt)∥2 = ∇F(xt)⊤J(zt)J(zt)⊤∇F(xt).
+(78)
+The assumed local nonsingularity J(zt)J(zt)⊤⪰mϕI implies
+∥∇F(xt)∥2 ≤
+1
+mϕ
+∥∇(F ◦ϕ−1)(zt)∥2.
+(79)
+Averaging this inequality over t, taking expectation, and substituting Eq. (15) proves Eq. (16).
+The factor C/mϕ is therefore the universal constant from Theorem 4 multiplied by the expander
+conditioning penalty 1/mϕ.
+C
+Auxiliary Query-Geometry Calculations
+Appendix B gives the theorem proofs in dependency order. The following calculations make three aux-
+iliary effects explicit: a standalone weight-space coupling bound, the off-grid compander-coordinate
+contrast, and the descent calculation showing why endpoint rounding enters stationarity as a bias
+condition rather than only as a variance term.
+C.1
+Standalone Weight-Space Coupling Bound
+Let
+e± ≜Q(x ± µu) −(x ± µu)
+(80)
+be the induced weight-domain quantization residual at the two perturbed query points.
+The
+quantization-specific difference between the quantized weight-space response and the ordinary
+weight-space response is
+ˆ∇(F ◦Q)(x; u) −ˆ∇(F)(x; u) = F(x + µu + e+) −F(x + µu)
+2µ
+u
+−F(x −µu + e−) −F(x −µu)
+2µ
+u.
+(81)
+Under the same Lx-smoothness convention used in the main theorem,
+|F(y + e) −F(y)|2 ≲∥e∥2  ∥∇F(x)∥2 + L2
+x∥y −x∥2 + L2
+x∥e∥2
+(82)
+for y = x ± µu and e = e±, with the gradient on the segment between y and y + e. Combining
+this inequality with ∥u∥=
+√
+d, ∥y −x∥= µ
+√
+d, and ∥e±∥≤Bϕ
+√
+d ∆/2 gives
+∥ˆ∇(F ◦Q)(x; u) −ˆ∇(F)(x; u)∥2 ≲
+B2
+ϕd2∆2
+µ2
+ ∥∇F(x)∥2 + L2
+xd(µ2 + B2
+ϕ∆2)
+
+.
+(83)
+This is the smoothness-based form of the estimator-level identity in Eq. (17). Under a scalar
+compander away from clipping, the mean-value theorem gives |Q(y) −y| ≤∆/(2∇ϕ(¯y)) for some
+¯y between y and Q(y), connecting the bound to the local cell length described in Section 3.
+C.2
+Off-Grid Compander-Coordinate Querying
+CAQ-ZO uses z-coordinate endpoints that already lie on the grid. If a compander-coordinate
+method instead queries off-grid points z ± µu, the same endpoint-rounding channel reappears in
+the z-coordinate. Write H ≜F ◦ϕ−1 and e± ≜U(z ± µu) −(z ± µu). The residual bound
+∥e±∥∞≤∆/2 implies ∥e±∥≤
+√
+d ∆/2, and the response gap is
+ˆ∇(H ◦U)(z; u) −ˆ∇H(z; u) = 1
+2µ
+
+H(z + µu + e+) −H(z + µu)
+−H(z −µu + e−) + H(z −µu)
+
+u.
+(84)
+19
+
+
+On a local region where H is L-smooth, the same smoothness-integral argument as Eq. (33) gives
+E
+h
+∥ˆ∇(H ◦U)(z; u) −ˆ∇H(z; u)∥2i
+≤C d2∆2
+µ2
+ ∥∇H(z)∥2 + L2d(µ2 + ∆2)
+
+,
+(85)
+where C is a universal numerical constant and the displayed dimension factors come from the residual
+norm, the finite-difference direction norm, and the local smoothness radius. This contrast isolates
+the point that changing coordinates is insufficient unless the endpoints are also aligned with the grid.
+If residuals are centered by dithering or stochastic rounding, part of this term can be averaged over
+directions, but the theorem statements are for deterministic round-to-nearest quantization and do not
+assume that additional centering.
+C.3
+Descent Calculation for Inexact ZO
+The stationarity certificate in Theorem 4 uses a smooth nonconvex descent calculation with one
+distinction between second moment and bias. Let G be the smooth objective in the coordinate being
+updated, let ˆ∇t(G) be the measured finite-difference estimator at yt, and let yt+1/2 = yt −η ˆ∇t(G)
+be the pre-projection update. L-smoothness gives
+G(yt+1/2) ≤G(yt) −η⟨∇G(yt), ˆ∇t(G)⟩+ Lη2
+2 ∥ˆ∇t(G)∥2.
+(86)
+The Lη2∥ˆ∇t(G)∥2 term can absorb multiplicative current-gradient contributions in the estimator
+second moment by reducing the step size. The inner-product term is different: if the estimator
+has conditional bias bt ≜E
+h
+ˆ∇t(G) | yt
+i
+−∇G(yt), the descent argument requires this bias to be
+aligned with descent or small relative to ∥∇G(yt)∥. Let Bbias collect the non-gradient terms from
+this conditional-bias control and let Bvar collect sampled-loss variance terms that enter only through
+the second moment. Young’s inequality and total expectation yield
+E
+
+G(yt+1/2)
+
+≤E[G(yt)] −cη E
+
+∥∇G(yt)∥2
++ CηBbias + CLη2Bvar
+(87)
+for universal constants c, C > 0, with the step-size restriction absorbing only the second-moment
+multiplier. Summing over t gives
+1
+T
+T −1
+X
+t=0
+E
+
+∥∇G(yt)∥2
+≤C G(y0) −G⋆
+ηT
++ CBbias + CLηBvar + C d∆2
+η2
+(88)
+for nearest-grid projection with spacing ∆. If there is no storage projection, the last term is omitted.
+For CAQ-ZO, G = F ◦ϕ−1, Bbias = L2
+z∆2d3, and Bvar = (1+d/K)σ2
+z. For weight-space querying,
+endpoint rounding enters the conditional bias; this is why Theorem 4 imposes B2
+ϕd2∆2/µ2 ≤cres
+rather than treating the current-gradient residual as a step-size-only term.
+D
+Compander Families and Modeling Scope
+The compander assumption covers scalar nonuniform quantizers that can be represented, exactly or
+approximately, as Q = ϕ−1 ◦U ◦ϕ. It is not a claim that every nonuniform codebook has a canonical
+smooth scalar z-coordinate.
+Exact companders.
+Uniform INT quantization is the identity special case ϕ = id. Classical
+logarithmic companders are exact members of the model class. For example, with strength c > 0 and
+|x| ≤α,
+ϕc(x) = sgn(x)log(1 + c|x|/α)
+log(1 + c)
+,
+ϕ−1
+c (z) = α sgn(z)(1 + c)|z| −1
+c
+.
+(89)
+A-law companding is also exact, with a piecewise-linear/log map:
+ϕA(x) = sgn(x)
+
+
+
+
+
+A|x|/α
+1 + log A,
+|x|/α < 1/A,
+1 + log(A|x|/α)
+1 + log A
+,
+1/A ≤|x|/α ≤1.
+(90)
+Distribution-aware scalar quantizers also fit the framework when ϕ(x) is a smooth monotone CDF or
+spline, for example ϕ(x) = FX(x) and ϕ−1(z) = F −1
+X (z).
+20
+
+
+Table-codebook abstractions.
+For LLM fine-tuning, NF4 is the most relevant nonuniform weight
+format in the experiments. The exact theorem statements apply to exact smooth companders. A
+table-based codebook such as bitsandbytes NF4 can be connected to the theory by fitting a monotone
+interpolation to the codebook, for example through a Gaussian quantile abstraction with scale s > 0,
+ϕNF4(x) ≈Φ(x/s),
+ϕ−1
+NF4(z) ≈s Φ−1(z).
+(91)
+This interpolation introduces an additional approximation term measuring the mismatch between
+the implemented table and the smooth compander. NF4-style formats are therefore motivating
+abstractions rather than exact members of the theorem class.
+D.1
+Beyond Scalar Companders
+APoT-style additive powers-of-two codebooks, arbitrary learned k-means codebooks, and vector
+quantizers do not generally admit a single smooth scalar ϕ whose inverse makes the codebook uniform.
+A local relaxation can use neighboring codebook gaps as local perturbation radii, which may reduce
+coupling in nearly uniform regions but does not eliminate it globally. A more direct codebook-aware
+estimator would sample perturbation directions from neighbor differences v ∈{cj −ci : cj ∈N(ci)},
+guaranteeing queried points are codebook points at the cost of asymmetric and finite direction sets.
+Vector quantizers require a different query geometry. If each block is quantized to a codebook
+C ⊂Rm, on-grid endpoint alignment becomes a high-dimensional codebook-neighbor problem,
+not a scalar compander problem. Lattice-structured vector quantizers may admit an analogue of
+on-grid alignment, but arbitrary vector codebooks do not. In mixed-precision models, a practical
+compromise is layerwise: use CAQ-ZO where a scalar compander is available, the same rule with
+ϕ = id for uniform low-bit layers, and weight-space ZO where neither scalar grid structure nor a
+reliable codebook-neighbor geometry is available.
+E
+On-Grid Estimator Details
+On-grid querying enters the formal results at two points: it makes endpoint quantization the identity
+in Theorem 2, and it lets the CAQ-ZO estimator reduce to an ordinary Rademacher finite difference
+for F ◦ϕ−1 in Theorem 3. This section isolates that structural identity and the two small calculations
+needed to interpret the special uniform-grid case and the z-to-weight stationarity transfer.
+Lemma 1 (On-grid query identity). For uniform quantization with grid G and spacing ∆, if x ∈G,
+r ∈{−1, +1}d, and no clipping is activated, then x ± ∆r ∈G and Q(x ± ∆r) = x ± ∆r. For
+a companding quantizer, the same statement holds in the z-coordinate: if z ∈G, then Q(ϕ−1(z ±
+∆r)) = ϕ−1(z ± ∆r).
+This lemma is the structural basis of on-grid querying. It removes the quantizer from the function
+evaluation rather than only bounding its residual.
+E.1
+Uniform-Grid Special Case
+When ϕ = id, CAQ-ZO reduces to the uniform-grid aligned Rademacher estimator. For a grid point
+x, define the two-point estimator
+ˆ∇(F)(x; r) ≜F(x + ∆r) −F(x −∆r)
+2∆
+r,
+(92)
+the Lx-smooth finite-difference bound gives
+E
+h
+ˆ∇(F)(x; r)
+i
+−∇F(x)
+
+2
+≤C∆2L2
+xd3.
+(93)
+Combining Rademacher orthogonality with the bias bound gives, for ˆ∇(F)(x) defined as the average
+of K independent copies,
+E
+h
+∥ˆ∇(F)(x) −∇F(x)∥2i
+≤C d∥∇F(x)∥2
+K
++ C∆2L2
+xd3.
+(94)
+21
+
+
+E.2
+Coordinate-Conditioning Calculation
+For CAQ-ZO, smoothness is controlled by the composite H = F ◦ϕ−1, not only by the derivatives
+of F. The main convergence theorem assumes the local constant Lz directly for this composite
+objective, so it does not require a sampled-gradient bound. The following chain-rule calculation is
+only a sufficient way to interpret how expander curvature can affect this deterministic composite
+smoothness constant. Let J(z) = ∇ϕ−1(z). The second-derivative chain rule gives
+∇2H(z) = J(z)⊤∇2F(x)J(z) +
+X
+i
+∇iF(x)∇2ϕ−1
+i (z),
+x = ϕ−1(z).
+(95)
+Taking operator norms under ∥J∥≤B1, ∥∇2ϕ−1∥≤B2, and ∥∇2F∥≤LF gives the local
+sufficient bound
+Lz ≤LF B2
+1 + B2 sup
+x∈X
+∥∇F(x)∥.
+(96)
+For the stationarity-transfer statement, the chain rule gives
+∥∇H(z)∥2 = ∇F(x)⊤∇ϕ−1(z)∇ϕ−1(z)⊤∇F(x),
+x = ϕ−1(z).
+(97)
+Applying mϕI ⪯∇ϕ−1(z)∇ϕ−1(z)⊤⪯B2
+ϕI gives the gradient-norm transfer in Eq. (16). Thus
+Lz can increase with expander curvature and conditioning when it is derived from separate bounds
+on F and ϕ−1. The main theorem instead assumes the local composite smoothness constant Lz
+directly; this is the smooth-optimization price of making the query geometry exactly on-grid in the
+z-coordinate.
+F
+Algorithmic Details
+CAQ-ZO’s compander-aligned query geometry uses two implementation invariants. First, the current
+iterate is represented by a z-coordinate grid point zt. Second, every evaluation point is generated as
+zt ± ∆r before mapping back to x. These two invariants make Q equal the identity at the queried
+points. After the transformed-coordinate update, the intermediate point zt+1/2 = zt −η ˆ∇t(F ◦ϕ−1)
+is quantized back to the z-grid. This update-time projection is distinct from query-time quantization-
+perturbation coupling: it can create a projection floor, but it does not invalidate the on-grid query
+identity.
+For the uniform special case ϕ = id, CAQ-ZO queries xt ± ∆r, where ∆is the uniform grid spacing.
+This recovers the same on-grid identity without any coordinate transformation.
+G
+Additional Empirical Details
+G.1
+Synthetic Estimator Residual
+Figure 3 directly measures the query-time residual that appears in Theorems 2 and 3. The setting is
+the same one used for the main synthetic convergence comparison: d = 10000, K = 4, T = 10000,
+three start-matched initializations, Quadratic/Levy/Rosenbrock/Ackley objectives, FP-master states,
+per-block scale calibration, dynamic scale recalibration, Adam, clipping, deterministic endpoint
+rounding, and fixed η = 0.005. Each one-step probe subtracts the unrounded estimator computed
+with identical directions, so the plotted quantity isolates endpoint rounding from optimizer state and
+random-direction sampling.
+G.2
+LLM Fine-Tuning Details
+The LLM fine-tuning experiment follows the few-shot sampling convention used in the MeZO
+evaluation suite: each task uses 1,000 training examples, 500 validation examples, and 1,000 test
+examples. Each table entry is the validation-selected test result for that method. SST-2, RTE, BoolQ,
+CB, and COPA report accuracy; SQuAD reports F1. Table 2 lists the grid used for batch size and
+learning rate.
+The Qwen-2.5-1.5B runs were executed on an NVIDIA RTX 4090 worker, and the Llama-2-7B runs
+were executed on an NVIDIA RTX A6000 worker. After selecting the hyperparameters from the
+22
+
+
+12
+8
+4
+0
+4
+log10 query residual
+-law 2-bit
+Quadratic
+12
+8
+4
+0
+4
+Levy
+12
+8
+4
+0
+4
+Rosenbrock
+12
+8
+4
+0
+4
+Ackley
+12
+8
+4
+0
+4
+log10 query residual
+NF4-style 4-bit
+12
+8
+4
+0
+4
+12
+8
+4
+0
+4
+12
+8
+4
+0
+4
+CAQ-ZO
+Vanilla
+QuZO
+Figure 3: Query-time estimator residual under the shared synthetic setting used by the main conver-
+gence figure. Rows show µ-law 2-bit and NF4-style 4-bit companders; columns show Quadratic,
+Levy, Rosenbrock, and Ackley objectives. Each bar reports log10(∥ˆgmeas −ˆgunrounded∥2/∥g⋆∥2) for
+one-step K = 4 estimators, averaged over three start-matched initializations and 32 independent
+probes per start, with mean ± 2 standard errors. The target g⋆is ∇(F ◦ϕ−1)(z) for CAQ-ZO and
+∇F(x) for weight-space baselines. CAQ-ZO queries on-grid compander-coordinate endpoints, so its
+query-time residual is zero and plotted at the 10−12 numerical floor.
+Table 2: Hyperparameter search grids for the LLM fine-tuning experiment.
+Method
+Hyperparameter
+Values
+MeZO
+Batch size
+{8, 16}
+Learning rate
+{10−5, 10−6}
+QuZO
+Batch size
+{8, 16}
+Learning rate
+{5 · 10−5, 10−5, 10−6}
+CAQ-ZO
+Batch size
+{8, 16}
+Learning rate
+{5 · 10−5, 10−5, 10−6}
+validation grid, each selected LLM configuration was run at least twice. These repeats were used to
+check that the matched NF4 comparison was stable under the selected setting; the current table reports
+the validation-selected test results rather than confidence intervals or wall-clock measurements.
+The scoped Qwen/Llama NF4 fine-tuning table supports the real-task query-geometry comparison
+under matched quantizer and evaluation budget. Broader large-model claims would require seed
+aggregation, wall-clock measurements, memory measurements, and additional codebook families.
+H
+Broader Impacts
+This work is foundational optimization research. Its main positive impact is to reduce the memory
+needed for model adaptation when gradients are unavailable or too expensive to store, which can
+make experimentation with large models more accessible. The same efficiency improvements could
+also lower the cost of adapting models for harmful or low-quality applications. The work does
+not release a model, dataset, or deployment system, and the controlled experiments use synthetic
+objectives; concrete downstream risks therefore depend on future applications of the optimizer.
+23

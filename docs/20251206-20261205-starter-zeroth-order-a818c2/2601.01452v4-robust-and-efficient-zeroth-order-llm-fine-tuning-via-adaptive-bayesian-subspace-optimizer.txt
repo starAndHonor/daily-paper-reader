@@ -1,0 +1,2604 @@
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via
+Adaptive Bayesian Subspace Optimizer
+Jian Feng 1 Zhihong Huang 1 *
+Abstract
+Fine-tuning large language models (LLMs) with
+zeroth-order (ZO) optimization reduces memory
+by approximating gradients through function eval-
+uations. However, existing methods essentially
+perform updates in a one-dimensional space, and
+suffer from collapse or substantial performance
+degradation under low-precision training. We in-
+troduce BSZO, an adaptive Bayesian Subspace
+Zeroth-Order Optimizer, which applies Kalman
+filtering to combine finite-difference information
+across multiple perturbation directions within a
+subspace. By treating each finite-difference mea-
+surement as a noisy observation, BSZO builds a
+posterior distribution over the subspace-projected
+gradient and updates it through Bayesian infer-
+ence, with a residual-based adaptive mechanism
+to adapt to noise variations. Theoretical analysis
+shows that BSZO improves the convergence rate
+by a factor of k/γ compared to standard ZO meth-
+ods. Experiments on RoBERTa, Mistral, and OPT
+models show that BSZO outperforms the base-
+lines across various tasks, achieving up to 6.67%
+absolute average improvement on OPT-13B while
+remaining robust under fp16/bf16 precision and
+keeping memory usage close to inference-only
+baselines (1.00×–1.08× of MeZO).
+1. Introduction
+Large language models (LLMs) are getting increasingly
+important in natural language understanding and generation
+(Devlin et al., 2019; Brown et al., 2020; Touvron et al.,
+2023). However, adapting these models to downstream tasks
+through fine-tuning remains challenging due to their large
+scale. The standard approach, using first-order optimizers
+like Adam, requires consuming a large amount of GPU
+memory. For a 13B-parameter model, this translates to over
+1School
+of
+Mathematics,
+Sun
+Yat-sen
+University,
+Guangzhou, China.
+Correspondence to:
+Zhihong Huang
+<stswzh@mail.sysu.edu.cn>.
+Preprint. January 19, 2026.
+100GB of GPU memory, roughly 10× the cost of inference
+alone (Malladi et al., 2023). Such requirements put full fine-
+tuning out of reach for most people, no matter in academia
+or industry.
+Several strategies have been proposed to reduce memory
+burden. Parameter-efficient fine-tuning (PEFT) methods,
+including LoRA (Hu et al., 2022) and Adapters (Houlsby
+et al., 2019), freeze the base model and only update a small
+set of additional parameters. But these methods still rely
+on backpropagation and may underperform full fine-tuning
+on difficult tasks. An alternative direction is zeroth-order
+(ZO) optimization, which estimates gradients using only
+forward passes. MeZO (Malladi et al., 2023) demonstrated
+that this approach can match the memory footprint of in-
+ference, while achieving reasonable accuracy. The catch?
+ZO methods converge slowly and require significantly more
+iterations than their first-order counterparts, due to the high
+variance inherent in finite-difference gradient estimates.
+This raises a question: how can we achieve a better trade-
+off between convergence speed and memory usage? We
+observe that the existing ZO methods have three main weak-
+nesses. First, most existing ZO optimizers essentially per-
+form updates along a single random direction within each
+batch. Even with increased forward passes and perturba-
+tion directions, they process each perturbation in isolation,
+simply averaging or using them independently—throwing
+away information about how these measurements relate to
+each other. Second, the noise level in ZO estimates varies
+significantly during training, yet most methods do not ac-
+count for this effect. This rigidity leads to poor adaptation:
+updates may oscillate wildly around local minima, jump
+out of the basin, and finally cause training collapse. More-
+over, reduced-precision training (fp16/bf16) can cause these
+methods to collapse or suffer substantial performance degra-
+dation, as we show in Figure 1 and Table 3.
+We propose Bayesian Subspace Zeroth-order Optimiza-
+tion (BSZO) to address these limitations. The main idea
+is to treat gradient estimation as an inference problem. At
+each step, we sample k random directions to form a low-
+dimensional subspace (Zhang, 2025) and model the pro-
+jected gradient as a latent variable. Instead of treating
+each finite-difference query as providing an independent
+1
+arXiv:2601.01452v4  [cs.LG]  16 Jan 2026
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Step
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+0.8
+0.9
+Loss
+(a) MeZO / MeZO-Adam
+MeZO, lr=5e-7
+MeZO, lr=1e-7
+MeZO, lr=5e-8
+MeZO-Adam, lr=5e-5
+MeZO-Adam, lr=1e-5
+MeZO-Adam, lr=5e-6
+BSZO, lr=1e-7
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Step
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+0.8
+0.9
+Loss
+(b) LOZO / HiZOO
+LOZO, lr=5e-7
+LOZO, lr=1e-7
+LOZO, lr=5e-8
+HiZOO, lr=5e-6
+HiZOO, lr=1e-6
+HiZOO, lr=5e-7
+BSZO, lr=1e-7
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Step
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+0.8
+0.9
+Loss
+(c) Best Comparison
+MeZO
+MeZO-Adam
+LOZO
+HiZOO
+BSZO
+Figure 1. Training loss on SST-2 with OPT-13B under bf16 precision. (a)–(b) Existing ZO methods exhibit erratic loss curves across
+different learning rates, with some runs failing to converge or even diverging. BSZO achieves smooth and steady convergence. (c)
+Comparison under each method’s best-tuned learning rate.
+estimate, we use Kalman filtering to aggregate observa-
+tions—essentially asking: given what we have measured
+so far, what is our best guess of the true gradient? This
+Bayesian formulation accounts for measurement noise and
+produces more accurate estimates from the same number of
+forward passes. We further introduce an adaptive mecha-
+nism that tracks prediction residuals and adjusts the noise
+variance on the fly, allowing the algorithm to respond to
+changing curvature conditions during training.
+Our contributions can be summarized as follows:
+1. We propose BSZO, a zeroth-order optimizer that uses
+Bayesian inference to aggregate gradient information
+across multiple perturbation directions within a sub-
+space. To our knowledge, this is the first application
+of Bayesian inference and Kalman filtering to ZO opti-
+mization for LLMs.
+2. We design a residual-based adaptive scheme that en-
+ables BSZO to adjust the parameter update scale adap-
+tively without manual tuning.
+3. We analyze the convergence of BSZO and show that the
+rate improves by a factor of k/γ compared to standard
+ZO methods.
+4. Experiments on multiple LLMs and benchmarks show
+that BSZO achieves strong performance across diverse
+tasks while remaining robust under low-precision train-
+ing and maintaining memory consumption comparable
+to MeZO.
+2. Related Work
+Zeroth-Order
+Optimization
+for
+LLMs.
+Classical
+derivative-free methods achieve strong sample efficiency
+via surrogate modeling, but their per-iteration cost grows
+rapidly with dimension, making them impractical at LLM
+scale (Zhang, 2025). The SPSA estimator (Spall, 1992)
+offers a scalable alternative by approximating gradients
+through random perturbations. Building on this, MeZO
+(Malladi et al., 2023) introduced memory-efficient ZO
+fine-tuning for LLMs, matching inference-time memory by
+regenerating perturbations from random seeds. Follow-up
+methods target different bottlenecks: Sparse-MeZO (Liu
+et al., 2024) restricts updates to influential parameters,
+HiZOO (Zhao et al., 2025) leverages diagonal Hessian
+estimates for adaptive preconditioning, LOZO (Chen et al.,
+2024) exploits low-rank gradient structure, and TeZO
+(Sun et al., 2025) captures temporal correlations across
+iterations. Despite these advances, most methods adhere
+to the “one batch, one update” paradigm, overlooking
+the possibility that multiple function evaluations within a
+batch could support multiple parameter updates. Moreover,
+some of these methods incur substantial memory overhead;
+while still lower than full fine-tuning, this conflicts with
+the original motivation of ZO optimization—minimizing
+memory consumption. Since low-precision fine-tuning is
+essential in memory-constrained scenarios, the robustness
+of these methods also warrants further evaluation.
+Population-Based Gradient Estimation.
+An alternative
+strategy evaluates multiple perturbations per iteration and
+aggregates them into a single update. Evolution Strategies
+(Salimans et al., 2017) and Augmented Random Search
+(Mania et al., 2018) popularized this paradigm in reinforce-
+ment learning. However, these methods typically require
+a large number of function evaluations per batch to obtain
+reliable gradient estimates. Given that each forward pass
+through an LLM is already computationally expensive, such
+sample-intensive approaches become impractical for lan-
+guage model fine-tuning. This raises a natural question:
+how can we extract more information from a limited num-
+ber of function evaluations? Our work addresses this by
+treating finite-difference measurements as noisy linear ob-
+servations of the underlying gradient and applying Bayesian
+2
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+inference to fuse information across directions.
+Bayesian Inference for Optimization.
+Bayesian methods
+provide a principled way to integrate observations with prior
+knowledge while quantifying uncertainty. Kalman filtering
+(Kalman, 1960) is the canonical example: it sequentially
+updates a Gaussian belief over a hidden state as new mea-
+surements arrive. Gaussian processes extend this idea to
+function-space modeling and underpin Bayesian optimiza-
+tion (Shahriari et al., 2016; Rasmussen & Williams, 2006).
+Our work adapts the Kalman perspective to ZO gradient es-
+timation: we model the projected gradient as a hidden state,
+interpret each perturbation query as a noisy linear measure-
+ment, and update a posterior that pools information across
+all sampled directions within an iteration. Leveraging the
+flexibility of the Bayesian framework, we further design an
+adaptive residual mechanism that effectively fuses both his-
+torical and current-batch information. This yields improved
+gradient estimates without additional memory overhead.
+3. Method
+In this section, we present the Bayesian Subspace Zeroth-
+order Optimization (BSZO) algorithm, which controls the
+step size of subspace by the Bayesian method.
+3.1. Preliminaries
+We consider the stochastic optimization problem:
+min
+θ∈Rn L(θ) := Eξ∼D[L(θ; ξ)],
+(1)
+where θ ∈Rn denotes the model parameters, D is the
+training dataset, and L(θ; ξ) is the loss on a minibatch ξ.
+We denote the optimal value by L∗:= minθ L(θ).
+Assumption 3.1. The function L is L-smooth, i.e., there
+exists L > 0 such that for all θ, θ′ ∈Rn,
+∥L(θ) −L(θ′)∥≤L∥θ −θ′∥.
+(2)
+Equivalently,
+L(θ) ≤L(θ′) + ∇L(θ′)⊤(θ −θ′) + L
+2 ∥θ −θ′∥2.
+(3)
+Assumption 3.2. The stochastic gradient ∇L(θ, ξ) has
+bounded variance, i.e., there exists σ2
+g ≥0 such that:
+Eξ[∥∇L(θ; ξ) −∇L(θ)∥2] ≤σ2
+g,
+∀θ ∈Rn
+(4)
+Definition 3.3. Given a set of k perturbation vectors
+{z1, z2, . . . , zk}, where zi ∈Rn is from Gaussian distri-
+bution N(0, In), define the subspace basis matrix B =
+[z1, z2, . . . , zk] ∈Rn×k.
+Algorithm 1 Bayesian Subspace Zeroth-Order Optimization
+(BSZO)
+Input: parameters θ, learning rate η, perturbation scale ε,
+subspace dimension k, sampling steps m, prior variance
+σ2
+p, noise variance σ2
+e, smoothing factor α, max step T
+for t = 1 to T do
+Sample k random seeds {si}k
+i=1
+Initialize µ ←0k, Σ ←σ2
+pIk, f0 ←L(θ)
+Initialize cache Y ←{}
+for τ = 1 to m do
+if τ ≤k then
+d ←eτ
+θ ←θ + ε · RANDN(n, sτ)
+y ←(L(θ) −f0)/ε
+θ ←θ −ε · RANDN(n, sτ)
+Y [τ] ←y
+▷Cache directional derivative
+else
+r ←(y −d⊤µ)/∥d∥,
+σ2
+e ←(1 −α)σ2
+e + αr2
+j ←arg maxi Σii
+▷Find max uncertainty axis
+d ←ej
+y ←Y [j]
+▷Reuse cached value
+end if
+K ←Σd/(d⊤Σd + σ2
+e)
+µ ←µ + K(y −d⊤µ),
+Σ ←Σ −Kd⊤Σ
+end for
+for i = 1 to k do
+θ ←θ −η · µi · RANDN(n, si)
+end for
+end for
+return θ
+RANDN(n, s): returns n-dim Gaussian vector seeded by s
+Definition 3.4. The one-side difference of L along the dis-
+placement d ∈Rk in subspace B on minibatch ξ is defined
+as follows:
+ˆy(θ; ξ, d) = L(θ + εBd; ξ) −L(θ; ξ)
+ε
+,
+(5)
+where ε > 0 is a small constant.
+3.2. Bayesian Gradient Estimation
+For the L(θ + εBd), the subspace gradient can be obtained
+through the chain rule:
+gd := ∇dL(θ + εBd | d = 0) = εBT g,
+(6)
+where g := ∇L is the real gradient of L. In order to keep
+numerical accuracy controllable, we introduce the concept
+of normalized subspace gradient as ˜g := B⊤g = gs
+ε ∈Rk.
+Lemma 3.5. For any direction d ∈Rk of subspace B, the
+expectation of one-side difference ˆy(d) satisfies:
+E[ˆy(d)] = d⊤B⊤g + O(εL) ≈d⊤˜g.
+(7)
+3
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+Table 1. Test accuracy (%) on RoBERTa-large (355M). We report the mean±std over 5 runs. The top two results are highlighted in bold.
+BSZO-B is the baseline version of BSZO without caching optimization.
+METHOD
+SST-2
+RTE
+CB
+WIC
+TREC
+AVG
+MEZO
+92.22 (±0.42)
+66.35 (±3.06)
+86.07 (±5.56)
+55.20 (±3.73)
+85.36 (±2.33)
+77.04
+MEZO-ADAM
+92.34 (±0.50)
+63.61 (±1.41)
+81.07 (±2.71)
+52.85 (±4.19)
+78.80 (±5.76)
+73.73
+HIZOO
+91.44 (±0.45)
+59.21 (±2.46)
+76.43 (±1.96)
+53.60 (±2.93)
+63.44 (±2.61)
+68.82
+LOZO
+91.83 (±0.30)
+62.60 (±2.31)
+84.29 (±3.87)
+54.20 (±1.32)
+77.76 (±2.15)
+74.14
+BSZO
+92.66 (±0.21)
+67.80 (±1.52)
+85.71 (±1.79)
+56.05 (±1.47)
+84.16 (±0.54)
+77.28
+BSZO-B
+92.27 (±0.41)
+68.38 (±1.94)
+84.29 (±1.49)
+57.21 (±0.98)
+84.80 (±1.57)
+77.39
+Based on Lemma3.5, we can model the one-side difference
+ˆy(d) as a linear observation of the normalized subspace
+gradient ˜g with Gaussian noise:
+ˆy(d) = d⊤˜g + ν,
+ν ∼N(0, σ2
+e∥d∥2),
+(8)
+where ν represents comprehensive noise term. The justifica-
+tion of the variance definition is provided in Appendix B.2.
+Then, we adopt a Bayesian approach by placing a Gaussian
+prior on ˜g, i.e., ˜g ∼N(0, σ2
+pIk) which make the posterior
+computable in closed-form (Kalman, 1960).
+3.3. Posterior Update In Subspace
+According to the standard Bayesian linear regression the-
+ory (Rasmussen & Williams, 2006), after m perturbations
+and observations (d(1), ˆy(1)), . . . , (d(m), ˆy(m)), the poste-
+rior ˜g|Y ∼N(µ(m), Σ(m)) is also a Gaussian distribution,
+where
+Σ(m) =
+ σ−2
+p Ik + D⊤R−1D
+−1 ,
+µ(m) = Σ(m)D⊤R−1Y.
+(9)
+Here, D = [d(1), . . . , d(m)]⊤∈Rm×k is the design matrix,
+Y = [ˆy(1), . . . , ˆy(m)]⊤∈Rm is the observation vector, and
+R = diag(σ2
+e∥d(1)∥2, . . . , σ2
+e∥d(m)∥2) is the noise covari-
+ance matrix. When m > k or Σ is already full-rank, we set
+the new sampling direction to the principal eigenvector of
+the covariance matrix, i.e., d(j) = vmax(Σ(j−1)).
+After getting the posterior mean µ(m), we can use it as the
+final displacement in subspace B, which means the parame-
+ters updated by:
+∆θ = −ηBµ(k),
+(10)
+where η > 0 is learning rate. In this way, we can use the
+finite k forward passes to update the parameters k times,
+with µ(k) controlling the step size in subspace. This means
+that, for the same batch, the parameters move along a
+”diagonal” direction rather than a single direction.
+Corollary 3.6. Under coordinate-axis sampling, i.e., m =
+k and d(i) = ei (the i-th standard basis vector), then the
+posterior mean and covariance reduce to:
+Σ(k) = γIk,
+µ(k) = γY,
+(11)
+where γ :=
+σ2
+p
+σ2p+σ2e ∈(0, 1) is the shrinkage factor.
+Corollary3.6 simplifies the form of the posterior distribu-
+tion, thereby making the analysis and update easier. Thus,
+we adopt coordinate-axis sampling as the default sampling
+strategy in BSZO (for the first k sampling directions).
+Theorem 3.7. Let ∆θ = −ηBµ(k). Under Assumptions
+3.1 and Assumption3.2, we have:
+E[∆θ] = −ηγk · ∇L(θ) + O(ε3)
+(12)
+The above theorem shows that the expected update direc-
+tion aligns with the negative gradient under coordinate-axis
+sampling. Furthermore, the analysis of the expected direc-
+tion under adaptive sampling is provided in Theorem B.6
+(Appendix B.5).
+3.4. Algorithm
+Clearly, the choice of γ is crucial. We observe that the norm
+of the projected gradient estimated via finite differences
+remains stable during the early and middle stages of opti-
+mization, but tends to grow in later stages due to numerical
+precision limitations, which restricts the achievable conver-
+gence accuracy. To this end, we design a residual-based
+mechanism that adaptively adjusts σe after the τ-th sample:
+rτ := ˆy(τ) −d(τ)⊤µ(τ−1)
+∥d(τ)∥
+,
+(σ(τ)
+e )2 =(1 −α)(σ(τ−1)
+e
+)2 + αr2
+τ,
+(13)
+where α ∈(0, 1) is the smoothing factor.
+Corollary 3.6 shows that under coordinate-axis sampling,
+the posterior covariance Σ degenerates into a diagonal ma-
+trix with a single distinct eigenvalue, implying that any
+axis-aligned direction may serve as the adaptive sampling
+4
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+Table 2. Memory complexity comparison of different methods.
+Method
+Memory
+Additional Space
+MeZO-SGD
+O(n)
+O(1)
+MeZO-Adam
+O(n)
+O(n)
+HiZOO
+O(n)
+O(n)
+LOZO
+O(n)
+O(1)
+BSZO (Ours)
+O(n)
+O(k2)
+direction when j > k. The residual-based adaptation breaks
+this degeneracy by differentiating the diagonal entries of
+Σ, thereby producing a meaningful adaptive sampling di-
+rection. However, the diagonal structure implies that the
+adaptive sampling direction always coincides with one of
+the coordinate axes, which can lead to redundant computa-
+tion. To address this, we cache the (d, y) pairs from the first
+k samples within each batch. When j > k, we directly reuse
+the cached pair corresponding to the largest diagonal entry
+of Σ, eliminating the need for an additional forward pass.
+This extra sample leverages the updated residual to more
+precisely correct the step size along the direction of greatest
+uncertainty. In practice, we set m = k + 1 by default.
+The main procedure of BSZO is summarized in Algorithm 1.
+Following MeZO (Malladi et al., 2023), we store perturba-
+tion vectors via random seeds rather than explicitly, requir-
+ing only O(k2) additional space. A basic version without
+caching is provided in Algorithm 2 (Appendix A), which
+supports arbitrary initial sampling directions and additional
+adaptive sampling steps. In this version, the adaptive sam-
+pling performs extra forward passes to obtain new func-
+tion values. Typically, the result of this forward pass co-
+incides with the cached value. However, under reduced
+precision (fp16 or bf16), certain GPU operations use non-
+deterministic algorithms (PyTorch Team, 2024), causing
+function evaluations to differ across calls even with identi-
+cal inputs and random seeds. Moreover, due to numerical
+errors, parameters do not fully recover after perturbation and
+restoration. As a result, the extra forward pass in the basic
+version yields a value different from the cached one, better
+reflecting the local landscape at the perturbed point and lead-
+ing to improved performance (as confirmed in Section 5.3).
+To examine this effect, we include the coordinate-axis sam-
+pling variant of Algorithm 2 as an experimental baseline
+(denoted as BSZO-B). Table 2 compares the memory com-
+plexity of different methods, showing that BSZO is also
+memory-efficient. We analyze the convergence properties
+of BSZO in the next section.
+4. Theoretical Analysis
+Definition 4.1. Let Σ = Cov(ζ) be the covariance matrix of
+the gradient noise, the effective noise σ2
+e can be decomposed
+OPT-1.3B
+Mistral-7B
+OPT-13B
+0
+20
+40
+60
+80
+Memory (GB)
+2.0x
+2.5x
+2.7x
+MeZO
+MeZO-Adam
+HiZOO
+LOZO
+BSZO
+Figure 2. GPU memory usage comparison across different mod-
+els. BSZO maintains memory consumption comparable to MeZO,
+while MeZO-Adam and HiZOO require significantly more mem-
+ory due to storing optimizer states or Hessian estimates.
+as:
+σ2
+e = σ2
+ε + tr(Σ),
+(14)
+where tr(Σ) ≤σ2
+g (Assumption 3.2). The justification for
+this definition is provided by Lemma B.5 in Appendix B.2.
+For analytical tractability, we assume that σe is fixed (taking
+the worst-case noise across batches gives the same result).
+The convergence of BSZO is characterized by the following
+theorem:
+Theorem 4.2. Under Assumptions 3.1 and 3.2, let ˜n =
+n + k + 1 be effective dimension. Suppose m = k and
+η <
+2
+Lγ˜n. Then, after T iterations, the following inequality
+holds:
+1
+T
+T −1
+X
+t=0
+E[∥∇L(θt)∥2] ≤L(θ0) −L∗
+β(η)ηγkT +Lηγ(˜n · tr(Σ) + nσ2
+ε)
+2β(η)
+,
+(15)
+where β(η) := 1 −Lηγ˜n
+2
+and σ2
+e = σ2
+ε + tr(Σ).
+Corollary 4.3. Let η =
+1
+Lγ˜n, then β = 1/2, which simpli-
+fies Theorem 4.2 to:
+1
+T
+T −1
+X
+t=0
+E[∥∇L(θt)∥2] ≤2Lγ˜n∆0
+kT
++ tr(Σ) + n
+˜nσ2
+ε, (16)
+where ∆0 := L(θ0) −L∗.
+According to Corollary 4.3, the convergence rate of BSZO is
+improved by the factor of subspace dimension k. Although
+γ slightly reduces the convergence rate, it is crucial for
+training stability. We also analyze the convergence under
+adaptive sampling in Theorem B.7 (Appendix B.6).
+5. Experiments
+In this section, we evaluate the performance of BSZO and
+BSZO-B (Section 3.4) on various fine-tuning tasks in dif-
+5
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+Table 3. Experiments on three different models (OPT-1.3B, Mistral-7B, OPT-13B). We show the test accuracy (%) of MeZO, MeZO-Adam,
+HiZOO, LOZO, BSZO, and BSZO-B on them, with the top two results highlighted in bold. BSZO-B is the baseline version of BSZO.
+Since fp16 can cause training crashes with Adam, we did not record the results of ZO-Adam for Mistral-7B. * indicates training collapse
+due to numerical overflow under fp16 precision.
+MODEL
+METHOD
+SST-2
+RTE
+COPA
+WIC
+WSC
+TREC
+AVG
+SENTIMENT
+NLI
+REASONING
+TOPIC
+OPT-1.3B
+MEZO
+91.74
+64.98
+76.0
+58.78
+59.62
+80.6
+71.95
+OPT-1.3B
+MEZO-ADAM
+93.35
+60.29
+75.0
+56.58
+62.50
+79.4
+71.19
+OPT-1.3B
+HIZOO
+91.51
+62.09
+77.0
+56.58
+63.46
+66.2
+69.48
+OPT-1.3B
+LOZO
+92.66
+63.18
+75.0
+56.58
+57.69
+75.8
+70.15
+OPT-1.3B
+BSZO
+92.43
+66.79
+79.0
+59.88
+64.42
+87.0
+74.92
+OPT-1.3B
+BSZO-B
+93.01
+64.98
+81.0
+59.09
+61.54
+87.4
+74.50
+MISTRAL-7B
+MEZO
+90.94
+64.26
+88.0
+56.58
+63.46
+88.6
+75.31
+MISTRAL-7B
+HIZOO
+93.01
+63.90
+90.0
+55.64
+63.46
+*
+73.20
+MISTRAL-7B
+LOZO
+92.43
+61.37
+86.0
+57.83
+63.46
+*
+72.22
+MISTRAL-7B
+BSZO
+94.50
+75.81
+87.0
+60.03
+59.62
+90.0
+77.83
+MISTRAL-7B
+BSZO-B
+94.04
+78.70
+87.0
+59.72
+60.58
+91.0
+78.51
+OPT-13B
+MEZO
+85.89
+62.09
+80.0
+54.55
+60.58
+59.4
+67.09
+OPT-13B
+MEZO-ADAM
+79.82
+61.73
+81.0
+54.39
+57.69
+62.2
+66.14
+OPT-13B
+HIZOO
+72.71
+62.46
+80.0
+52.35
+46.15
+19.8
+55.58
+OPT-13B
+LOZO
+86.12
+57.04
+80.0
+55.96
+59.62
+60.4
+66.52
+OPT-13B
+BSZO
+93.23
+69.31
+83.0
+56.27
+61.54
+79.2
+73.76
+OPT-13B
+BSZO-B
+91.86
+71.84
+85.0
+53.14
+64.42
+80.8
+74.51
+ferent language models, comparing them with several base-
+lines: MeZO (Malladi et al., 2023), MeZO-Adam (Mal-
+ladi et al., 2023), HiZOO (Zhao et al., 2025), and LOZO
+(Chen et al., 2024). Our experiments show that both vari-
+ants achieve excellent robustness and strong accuracy across
+most scenarios, requiring only the GPU memory needed for
+forward propagation, making them more cost-effective than
+HiZOO and MeZO-Adam.
+5.1. Experimental Setup
+Language Models. The experiments in this paper center
+on two categories of models: masked Language Models
+(mLMs) and decoder-only Large Language Models (LLMs).
+For mLMs, we adopt RoBERTa-large (355M) (Liu et al.,
+2019) as the backbone model. For decoder-only LLMs, we
+select OPT-1.3B and OPT-13B (Zhang et al., 2022), as well
+as Mistral-7B (Jiang et al., 2023).
+Datasets. We full fine-tune the above models on tasks
+from the GLUE (Wang et al., 2018), SuperGLUE (Wang
+et al., 2019) and TREC (Li & Roth, 2002) benchmarks,
+including Stanford Sentiment Treebank (SST-2), Boolean
+Questions (BoolQ) (Clark et al., 2019), Recognizing
+Textual Entailment (RTE) (Dagan et al., 2005), Choice of
+Plausible Alternatives (COPA) (Roemmele et al., 2011),
+Word-in-Context (WIC) (Pilehvar & Camacho-Collados,
+2019), Winograd Schema Challenge (WSC) (Levesque
+et al., 2012), CommitmentBank (CB) (De Marneffe et al.,
+2019), and TREC. Following HiZOO (Zhao et al., 2025),
+we use the first n1 samples (up to 1000) from the training
+set for training and the next n2 samples for validation. The
+original validation set serves as the test set. See Table 6 in
+Appendix C for specific values of n1 and n2.
+Hyperparameters. For BSZO and BSZO-B, we set the de-
+fault subspace dimension k = 2 and the number of samples
+m = k + 1. This results in 3 forward passes per step for
+BSZO (with caching) and 4 for BSZO-B (without caching).
+BSZO matches HiZOO’s forward pass count. As discussed
+in Section 3.4, we report results for both BSZO and BSZO-
+B across all models, with particular focus on comparing
+them under reduced precision (Mistral-7B in fp16 and OPT-
+13B in bf16) to examine the caching effect. Other methods
+use their default hyperparameters. Given the slower conver-
+gence of zeroth-order methods, all experiments are trained
+for up to 20,000 steps (Zhang et al., 2024), with early stop-
+ping applied when validation performance does not improve
+for 8 evaluations (4,000 steps). For every experiment, we
+set the perturbation scale to ε = 10−4 and the batch size to
+16. Hyperparameters are tuned via grid search. We select
+the best configuration based on validation performance and
+report its test accuracy. Due to memory constraints, we
+load OPT-13B in bf16 precision and Mistral-7B in fp16
+precision, while other models use fp32. All experiments are
+conducted on a single H200 GPU. More details are provided
+in Appendix C.
+6
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+5.2. Performance in Masked Language Models
+BSZO achieves stable and competitive performance on
+mLMs. As shown in Table 1, BSZO-B reaches 77.39%
+average accuracy on RoBERTa-large, surpassing MeZO
+(77.04%, +0.35%), MeZO-Adam (73.73%, +3.66%), Hi-
+ZOO (68.82%, +8.57%), and LOZO (74.14%, +3.25%).
+BSZO achieves 77.28% average accuracy, second only to
+BSZO-B. BSZO secures top result on SST-2 (92.66%),
+while BSZO-B excels on RTE (68.38%) and WIC (57.21%).
+Moreover, BSZO exhibits notably lower variance across
+tasks (see Table 11 for raw results). Both variants demon-
+strate strong and consistent performance across all tasks.
+5.3. Performance in decoder-only models
+BSZO performs well on larger LLMs. Table 3 shows that
+BSZO outperforms baselines on decoder-only models, with
+gains increasing as model size grows. BSZO-B typically
+maintains a small lead over BSZO.
+OPT-1.3B. BSZO achieves 74.92% average accuracy,
+the highest among all methods, beating MeZO (71.95%,
++2.97%),
+MeZO-Adam (71.19%,
++3.73%),
+HiZOO
+(69.48%, +5.44%), and LOZO (70.15%, +4.77%). BSZO-B
+reaches 74.50% average accuracy. BSZO secures top re-
+sults on RTE (66.79%), WIC (59.88%), and WSC (64.42%),
+while BSZO-B excels on COPA (81.0%) and TREC (87.4%).
+Both variants perform well across most tasks.
+Mistral-7B (fp16). BSZO reaches 77.83% on average,
+ahead of MeZO (75.31%, +2.52%), HiZOO (73.20%,
++4.63%), and LOZO (72.22%, +5.61%). It also achieves
+the best results on SST-2 (94.50%, +1.49% vs HiZOO) and
+WIC (60.03%, +3.45% vs MeZO). BSZO-B reaches 78.51%
+on average, excelling on RTE (78.70%) and TREC (91.0%).
+The small 0.68% gap shows that the two variants perform
+very similarly.
+OPT-13B (bf16).
+The gains grow larger here.
+BSZO
+reaches 73.76% on average, up 6.67% over MeZO (67.09%),
+7.62% over MeZO-Adam (66.14%), and 7.24% over LOZO
+(66.52%). BSZO achieves strong results across tasks, includ-
+ing top performance on WIC (56.27%), with particularly
+notable gains on SST-2 (93.23%, +7.34% vs MeZO) and
+TREC (79.2%, +19.8% vs MeZO). BSZO-B reaches 74.51%
+on average (+7.42% vs MeZO), with stronger balance across
+tasks. BSZO-B maintains a slight edge with one additional
+forward pass, though the gap in average accuracy remains
+very small (0.75%).
+Robustness. Reduced precision exposes fragility in sev-
+eral baselines (Table 3) and Figure 1. HiZOO and LOZO
+are particularly affected: on Mistral-7B (fp16), both meth-
+ods suffer from TREC training overflow (*). On OPT-13B
+(bf16), all baseline methods show varying degrees of per-
+formance degradation compared to OPT-1.3B, with HiZOO
+being especially severe—its average accuracy drops from
+69.48% to 55.58%, with TREC collapsing to 19.8% and
+Table 4. Memory usage (GB) and per-step time (ms) across differ-
+ent models.
+OPT-1.3B
+Mistral-7B
+OPT-13B
+Method
+Mem Time Mem Time Mem Time
+MeZO
+9.1
+109.7
+18.3
+283.9
+30.0
+464.2
+MeZO-Adam
+19.7
+135.1
+47.6
+373.1
+82.1
+614.5
+HiZOO
+15.7
+188.0
+34.3
+540.2
+58.9
+877.1
+LOZO
+9.3
+102.0
+18.3
+274.2
+30.0
+452.0
+BSZO
+9.8
+97.0
+18.8
+275.7
+30.1
+440.5
+WSC to 46.15%. We suspect H200’s default TF32 mode
+introduces errors in Hessian-based estimates. In contrast,
+BSZO and BSZO-B remain stable throughout all precision
+settings, with BSZO-B even maintaining performance (from
+74.50% to 74.51%).
+5.4. Memory and Time Efficiency
+BSZO keeps memory usage low. As shown in Figure 2
+and Table 4, BSZO’s memory footprint stays close to MeZO
+across three model scales—ranging from 1.00× to 1.08× of
+MeZO’s usage. In contrast, HiZOO and MeZO-Adam need
+1.73×–1.96× and 2.16×–2.74× more memory because they
+store additional optimizer states (momentum, Hessian es-
+timates). BSZO avoids this overhead by using only O(k2)
+extra space for the posterior covariance and adaptive noise
+estimation.
+BSZO runs fast. Table 4 also reports per-step time. BSZO
+and LOZO are the fastest—both under 100ms per step on
+OPT-1.3B. HiZOO is roughly 2× slower due to Hessian esti-
+mation, and MeZO-Adam incurs extra cost from momentum
+updates.
+5.5. Ablation Study
+Table 5 shows ablation results on OPT-1.3B for two design
+choices of BSZO: subspace dimension k and sample count
+m. In Table 5(a), when m = k, RTE accuracy climbs from
+60.29% (k = 1) to 67.51% (k = 4), while SST-2 peaks
+at k = 8 (93.23%), suggesting that increasing k generally
+improves performance. In Table 5(b), with extra refine-
+ment (m = k + 1), RTE performance improves consistently.
+Comparing to Table 5(a), m = k + 1 boosts RTE by 1-2%
+at most k levels (e.g., from 64.26% to 66.79% at k = 2,
+from 66.07% to 68.59% at k = 8). This confirms that the
+adaptive sampling step refines the posterior estimate (see
+Table 12 for more details). Table 5(c) investigates adaptive
+noise under bf16 precision on OPT-1.3B. As k grows, the
+gap between w/ and w/o adaptive noise becomes more pro-
+nounced: at k = 8, the adaptive variant leads by 8.67%
+on RTE, indicating that adaptive noise yields substantial
+gains in low-precision settings. Table 5(d) validates this on
+7
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+Table 5. Ablation studies. (a) Effect of subspace dimension k with
+m = k on OPT-1.3B. (b) Effect of m = k + 1 on OPT-1.3B. (c)
+Effect of adaptive noise on OPT-1.3B (bf16). (d) Effect of adaptive
+noise on OPT-13B (bf16). Best results in bold. Full results in fp32
+are in Table 12.
+(a) Effect of k
+(b) Effect of m
+(c) Adaptive Noise
+k
+SST-2
+RTE
+k
+SST-2
+RTE
+k
+w/
+w/o
+1
+92.32
+60.29
+1
+91.74
+61.37
+1
+54.15
+55.24
+2
+92.78
+64.26
+2
+92.43
+66.79
+2
+57.76
+56.32
+4
+92.66
+67.51
+4
+93.58
+66.43
+4
+61.73
+56.32
+8
+93.23
+66.07
+8
+93.23
+68.59
+8
+66.43
+57.76
+(d) Adaptive Noise on OPT-13B (bf16)
+Method
+SST-2
+RTE
+WSC
+COPA
+TREC
+WIC
+w/ adaptive
+93.23
+69.31
+61.54
+83.00
+79.20
+56.27
+w/o adaptive
+91.97
+63.18
+58.65
+85.00
+75.00
+54.70
+OPT-13B (bf16), where adaptive noise brings improvements
+on 5 out of 6 tasks, with RTE gaining 6.13%.
+6. Conclusion
+In this work, we introduce BSZO, which is the first zeroth-
+order optimizer that applies Kalman filtering to aggregate
+gradient information across multiple perturbation direc-
+tions for LLM fine-tuning. By treating finite-difference
+measurements as noisy observations of the true gradient,
+BSZO builds a posterior distribution over the projected gra-
+dient and refines it through Bayesian updates. We design a
+residual-based adaptive mechanism to adjust the perturba-
+tion scale adaptively without manual tuning. Our theoretical
+analysis shows that BSZO improves the convergence rate
+by a factor of k/γ over standard ZO methods. Experiments
+on RoBERTa, Mistral, and OPT show that BSZO achieves
+strong accuracy across various tasks, remains stable under
+fp16/bf16 precision where existing methods often collapse,
+and keeps memory usage close to inference-only baselines.
+Software and Data
+Our implementation is available at https://github.
+com/AeonianQuill/BSZO. Datasets used in this work
+(GLUE, SuperGLUE, TREC) are publicly accessible and
+should be downloaded separately. Pre-trained models can
+also be obtained from Hugging Face.
+Impact Statement
+This paper presents work whose goal is to advance the field
+of machine learning. There are many potential societal
+consequences of our work, none of which we feel must be
+specifically highlighted here.
+References
+Brown, T., Mann, B., Ryder, N., Subbiah, M., Kaplan, J. D.,
+Dhariwal, P., Neelakantan, A., Shyam, P., Sastry, G.,
+Askell, A., et al. Language models are few-shot learners.
+Advances in Neural Information Processing Systems, 33:
+1877–1901, 2020.
+Chen, Y., Zhang, Y., Cao, L., Yuan, K., and Wen, Z. Enhanc-
+ing zeroth-order fine-tuning for language models with
+low-rank structures. arXiv preprint arXiv:2410.07698,
+2024.
+Clark, C., Lee, K., Chang, M.-W., Kwiatkowski, T., Collins,
+M., and Toutanova, K. BoolQ: Exploring the surprising
+difficulty of natural yes/no questions. In Proceedings of
+NAACL-HLT, pp. 2924–2936, 2019.
+Dagan, I., Glickman, O., and Magnini, B. The PASCAL
+recognising textual entailment challenge. In Machine
+Learning Challenges Workshop, pp. 177–190. Springer,
+2005.
+De Marneffe, M.-C., Simons, M., and Tonhauser, J. The
+CommitmentBank: Investigating projection in naturally
+occurring discourse. In Proceedings of Sinn und Bedeu-
+tung, volume 23, pp. 107–124, 2019.
+Devlin, J., Chang, M.-W., Lee, K., and Toutanova, K. BERT:
+Pre-training of deep bidirectional transformers for lan-
+guage understanding. Proceedings of NAACL-HLT, pp.
+4171–4186, 2019.
+Houlsby, N., Giurgiu, A., Jastrzebski, S., Morrone, B.,
+De Laroussilhe, Q., Gesmundo, A., Attariyan, M., and
+Gelly, S. Parameter-efficient transfer learning for NLP.
+In International Conference on Machine Learning, pp.
+2790–2799, 2019.
+Hu, E. J., Shen, Y., Wallis, P., Allen-Zhu, Z., Li, Y., Wang,
+S., Wang, L., and Chen, W. LoRA: Low-rank adaptation
+of large language models. In International Conference
+on Learning Representations, 2022.
+Jiang, A. Q., Sablayrolles, A., Mensch, A., Bamford, C.,
+Chaplot, D. S., de Las Casas, D., Bressand, F., Lengyel,
+G., Lample, G., Saulnier, L., Lavaud, L. R., Lachaux,
+M.-A., Stock, P., Le Scao, T., Lavril, T., Wang, T.,
+Lacroix, T., and El Sayed, W. Mistral 7b. arXiv preprint
+arXiv:2310.06825, 2023.
+Kalman, R. E. A new approach to linear filtering and pre-
+diction problems. Journal of Basic Engineering, 82(1):
+35–45, 1960.
+Levesque, H. J., Davis, E., and Morgenstern, L. The Wino-
+grad schema challenge. In Proceedings of the Thirteenth
+International Conference on Principles of Knowledge
+Representation and Reasoning, 2012.
+8
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+Li, X. and Roth, D. Learning question classifiers. In COL-
+ING 2002: The 19th International Conference on Com-
+putational Linguistics, 2002.
+Liu, Y., Ott, M., Goyal, N., Du, J., Joshi, M., Chen, D.,
+Levy, O., Lewis, M., Zettlemoyer, L., and Stoyanov, V.
+RoBERTa: A robustly optimized BERT pretraining ap-
+proach. arXiv preprint arXiv:1907.11692, 2019.
+Liu, Y., Zhu, Z., Gong, C., Cheng, M., Hsieh, C.-J., and
+You, Y. Sparse MeZO: Less parameters for better perfor-
+mance in zeroth-order LLM fine-tuning. arXiv preprint
+arXiv:2402.15751, 2024.
+Malladi, S., Gao, T., Nichani, E., Damian, A., Lee, J. D.,
+Chen, D., and Arora, S. Fine-tuning language models
+with just forward passes. Advances in Neural Information
+Processing Systems, 36:53038–53075, 2023.
+Mania, H., Guy, A., and Recht, B. Simple random search
+of static linear policies is competitive for reinforcement
+learning. In Advances in Neural Information Processing
+Systems, volume 31, 2018.
+Pilehvar, M. T. and Camacho-Collados, J. WiC: the word-
+in-context dataset for evaluating context-sensitive mean-
+ing representations. In Proceedings of NAACL-HLT, pp.
+1267–1273, 2019.
+PyTorch Team. Reproducibility. https://pytorch.
+org/docs/stable/notes/randomness.html,
+2024. Accessed: 2026-01-02.
+Rasmussen, C. E. and Williams, C. K. I. Gaussian Processes
+for Machine Learning. MIT Press, 2006.
+Roemmele, M., Bejan, C. A., and Gordon, A. S. Choice
+of plausible alternatives: An evaluation of commonsense
+causal reasoning. In AAAI Spring Symposium on Logical
+Formalizations of Commonsense Reasoning, 2011.
+Salimans, T., Ho, J., Chen, X., Sidor, S., and Sutskever,
+I. Evolution strategies as a scalable alternative to rein-
+forcement learning. arXiv preprint arXiv:1703.03864,
+2017.
+Shahriari, B., Swersky, K., Wang, Z., Adams, R. P., and
+De Freitas, N. Taking the human out of the loop: A
+review of Bayesian optimization. Proceedings of the
+IEEE, 104(1):148–175, 2016.
+Spall, J. C. Multivariate stochastic approximation using a
+simultaneous perturbation gradient approximation. IEEE
+Transactions on Automatic Control, 37(3):332–341, 1992.
+Sun, Y., Huang, T., Ding, L., Shen, L., and Tao, D. TeZO:
+Empowering the low-rankness on the temporal dimension
+in the zeroth-order optimization for fine-tuning LLMs.
+arXiv preprint arXiv:2501.19057, 2025.
+Touvron, H., Lavril, T., Izacard, G., Martinet, X., Lachaux,
+M.-A., Lacroix, T., Rozi`ere, B., Goyal, N., Hambro, E.,
+Azhar, F., et al. LLaMA: Open and efficient founda-
+tion language models. arXiv preprint arXiv:2302.13971,
+2023.
+Wang, A., Singh, A., Michael, J., Hill, F., Levy, O., and
+Bowman, S. GLUE: A multi-task benchmark and analysis
+platform for natural language understanding. In Proceed-
+ings of the 2018 EMNLP Workshop BlackboxNLP, pp.
+353–355, 2018.
+Wang, A., Pruksachatkun, Y., Nangia, N., Singh, A.,
+Michael, J., Hill, F., Levy, O., and Bowman, S. R. Su-
+perGLUE: A stickier benchmark for general-purpose lan-
+guage understanding systems. In Advances in Neural
+Information Processing Systems, volume 32, 2019.
+Zhang, S., Roller, S., Goyal, N., Artetxe, M., Chen, M.,
+Chen, S., Dewan, C., Diab, M., Li, X., Lin, X. V., Mi-
+haylov, T., Ott, M., Shleifer, S., Shuster, K., Simig, D.,
+Koura, P. S., Sridhar, A., Wang, T., and Zettlemoyer,
+L. OPT: Open pre-trained transformer language models.
+arXiv preprint arXiv:2205.01068, 2022.
+Zhang, Y., Li, P., Hong, J., Li, J., Zhang, Y., Zheng, W.,
+Chen, P.-Y., Lee, J. D., Yin, W., Hong, M., Wang, Z., Liu,
+S., and Chen, T. Revisiting zeroth-order optimization
+for memory-efficient LLM fine-tuning: A benchmark. In
+International Conference on Machine Learning, 2024.
+Zhang, Z.
+Scalable derivative-free optimization algo-
+rithms with low-dimensional subspace techniques. arXiv
+preprint arXiv:2501.04536, 2025.
+Zhao, Y., Dang, S., Ye, H., Dai, G., Qian, Y., and Tsang,
+I. W. Second-order fine-tuning without pain for LLMs: A
+Hessian informed zeroth-order optimizer. In International
+Conference on Learning Representations, 2025.
+9
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+A. BSZO Basic Algorithm
+We provide a basic version of BSZO without caching optimization, which supports arbitrary sampling directions when
+m > k.
+Algorithm 2 Bayesian Subspace Zeroth-Order Optimization (Basic Version)
+Input: parameters θ, learning rate η, perturbation scale ε, subspace dimension k, sampling steps m, prior variance σ2
+p,
+noise variance σ2
+e, smoothing factor α, max step T
+for t = 1 to T do
+Sample k random seeds {si}k
+i=1
+Initialize µ ←0k, Σ ←σ2
+pIk, f0 ←L(θ)
+for τ = 1 to m do
+d ←dτ if τ ≤k, else d ←arg max∥v∥=1 v⊤Σv
+for i = 1 to k do
+θ ←θ + ε · di · RANDN(n, si) if di > 10−10
+end for
+y ←(L(θ) −f0)/ε
+for i = 1 to k do
+θ ←θ −ε · di · RANDN(n, si) if di > 10−10
+end for
+r ←(y −d⊤µ)/∥d∥,
+σ2
+e ←(1 −α)σ2
+e + αr2
+K ←Σd/(d⊤Σd + σ2
+e)
+µ ←µ + K(y −d⊤µ),
+Σ ←Σ −Kd⊤Σ
+end for
+for i = 1 to k do
+θ ←θ −η · µi · RANDN(n, si)
+end for
+end for
+return θ
+RANDN(n, s): returns n-dim Gaussian vector seeded by s
+B. Theoretical Proofs
+B.1. Auxiliary Lemmas
+Lemma B.1 (Expectation of Direction Derivative). Under Assumption 3.1, the one-sided difference satisfies:
+E[ˆy(d)] = d⊤B⊤g + O(εL)
+(17)
+Proof. By E[L(θ; ξ)] = L(θ):
+E[ˆy(d)] = L(θ0 + εBd) −L(θ0)
+ε
+(18)
+By Taylor expansion at θ0:
+L(θ0 + εBd) = L(θ0) + ε⟨∇L(θ0), Bd⟩+ ε2
+2 (Bd)⊤H(Bd) + O(ε3)
+(19)
+where H = ∇2L(θ0) is the Hessian.
+Substituting:
+E[ˆy(d)] = εd⊤B⊤g + ε2
+2 d⊤B⊤HBd + O(ε3)
+ε
+= d⊤B⊤g + ε
+2d⊤B⊤HBd + O(ε2)
+(20)
+By Assumption 3.1, ∥H∥≤L, so |d⊤B⊤HBd| ≤L∥Bd∥2. Thus the bias is O(εL).
+10
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+Lemma B.2 (Variance of Direction Derivative). Let Σ = Cov(ζ) where ζ = ∇L(θ; ξ) −∇L(θ). When using the same
+mini-batch ξ for both function evaluations:
+(a) Conditional variance: Var(ˆy(d)|B) = (Bd)⊤Σ(Bd) + O(ε4)
+(b) Unconditional variance: EB[Var(ˆy(d)|B)] = tr(Σ) + O(ε4)
+Proof. Key insight: Using the same mini-batch ξ for both evaluations causes the noise to be correlated, not independent.
+(a) Conditional variance derivation:
+For fixed ξ, Taylor expand the random loss L(θ; ξ) at θ0:
+L(θ0 + εBd; ξ) = L(θ0; ξ) + ε⟨∇L(θ0; ξ), Bd⟩+ O(ε2)
+(21)
+Since both evaluations use the same ξ, the base term L(θ0; ξ) cancels:
+ˆy(d) = L(θ0 + εBd; ξ) −L(θ0; ξ)
+ε
+= ⟨∇L(θ0; ξ), Bd⟩+ O(ε)
+(22)
+Let ∇L(θ0; ξ) = ∇L(θ0) + ζ where ζ is zero-mean noise with Cov(ζ) = Σ. Given B:
+Var(ˆy(d)|B) = Var(⟨ζ, Bd⟩|B) = (Bd)⊤Cov(ζ)(Bd) = (Bd)⊤Σ(Bd) + O(ε2)
+(23)
+(b) Unconditional variance derivation:
+For coordinate-axis sampling d = ei, we have Bd = zi ∼N(0, In).
+Taking expectation over B:
+EB[(Bd)⊤Σ(Bd)] = E[z⊤
+i Σzi]
+(24)
+By the trace trick:
+E[z⊤
+i Σzi] = E[tr(Σziz⊤
+i )] = tr(Σ · E[ziz⊤
+i ]) = tr(Σ · In) = tr(Σ)
+(25)
+By Assumption 3.2, tr(Σ) = E[∥ζ∥2] ≤σ2
+g.
+Lemma B.3 (High-Dimensional Approximate Orthogonality). Let z1, . . . , zk
+iid
+∼N(0, In). When n ≫k2:
+(a) ∥zi∥2 = n ± O(√n)
+(b) For i̸ = j:
+z⊤
+i zj
+∥zi∥∥zj∥= O(1/√n)
+Proof. (a) Norm concentration:
+Since ∥zi∥2 = Pn
+j=1 z2
+ij ∼χ2(n), we have:
+E[∥zi∥2] = n,
+Var(∥zi∥2) = 2n
+(26)
+By Chebyshev inequality or sub-Gaussian concentration:
+P
+ ∥zi∥2 −n
+ > t√n
+
+≤2e−ct2
+(27)
+Thus ∥zi∥2 = n ± O(√n) with high probability.
+(b) Approximate orthogonality:
+11
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+For independent zi, zj ∼N(0, In), the inner product z⊤
+i zj = Pn
+l=1 zilzjl is a sum of n independent random variables with:
+E[z⊤
+i zj] = 0,
+Var(z⊤
+i zj) =
+n
+X
+l=1
+Var(zilzjl) = n
+(28)
+Thus z⊤
+i zj = O(√n) with high probability. Since ∥zi∥∥zj∥= O(n):
+cos θij =
+z⊤
+i zj
+∥zi∥∥zj∥= O
+√n
+n
+
+= O
+ 1
+√n
+
+→0
+(29)
+This shows that random Gaussian vectors are approximately orthogonal in high dimensions.
+Lemma B.4 (Isserlis’ Theorem Application). For z ∼N(0, In) and symmetric matrices A, B:
+E[(z⊤Az)(z⊤Bz)] = tr(A)tr(B) + 2tr(AB)
+(30)
+In particular, for A = In and B = Σ:
+E[∥z∥2 · z⊤Σz] = (n + 2)tr(Σ)
+(31)
+Proof. By Isserlis’ theorem (Wick’s theorem), for z ∼N(0, In):
+E[zizjzkzl] = δijδkl + δikδjl + δilδjk
+(32)
+Expanding the quadratic forms:
+(z⊤Az)(z⊤Bz) =
+X
+i,j,k,l
+AijBklzizjzkzl
+(33)
+Taking expectation:
+E[(z⊤Az)(z⊤Bz)] =
+X
+i,j,k,l
+AijBkl(δijδkl + δikδjl + δilδjk)
+(34)
+=
+X
+i,k
+AiiBkk +
+X
+i,j
+AijBij +
+X
+i,j
+AijBji
+(35)
+= tr(A)tr(B) + tr(AB) + tr(AB⊤)
+(36)
+For symmetric A, B: tr(AB⊤) = tr(AB), thus:
+E[(z⊤Az)(z⊤Bz)] = tr(A)tr(B) + 2tr(AB)
+(37)
+Setting A = In, B = Σ:
+E[∥z∥2 · z⊤Σz] = n · tr(Σ) + 2tr(Σ) = (n + 2)tr(Σ)
+(38)
+B.2. Noise Variance Justification
+The observation model ˆy(d) = d⊤˜g + ν with ν ∼N(0, σ2
+e∥d∥2) is justified as follows.
+Lemma B.5 (Effective Noise Decomposition). The effective noise variance decomposes as:
+σ2
+e = σ2
+ε + tr(Σ)
+(39)
+where σ2
+ε is the finite-difference approximation error and tr(Σ) is the gradient noise variance.
+12
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+Proof. Step 1: Decomposition of the observation.
+For coordinate-axis sampling with d = ei, the direction in parameter space is zi = Bd = Bei (the i-th column of B), where
+zi ∼N(0, In).
+The observation can be decomposed as:
+yi =
+z⊤
+i g
+|{z}
+true signal
++
+z⊤
+i ζ
+|{z}
+gradient noise
++
+ϵi
+|{z}
+finite-diff error
+(40)
+where:
+• g = ∇L(θ) is the true gradient
+• ζ = ∇L(θ; ξ) −∇L(θ) is the stochastic gradient noise with E[ζ] = 0 and Cov(ζ) = Σ
+• ϵi ∼N(0, σ2
+ε) is the finite-difference truncation error, independent of ζ and zi
+Step 2: Identifying the noise term.
+The observation noise is defined as νi := yi −z⊤
+i g = z⊤
+i ζ + ϵi.
+Since E[ζ] = 0 and E[ϵi] = 0, we have E[νi|zi] = 0.
+Step 3: Conditional variance (given zi).
+Since ζ and ϵi are independent:
+Var(νi|zi) = Var(z⊤
+i ζ|zi) + Var(ϵi) = z⊤
+i Σzi + σ2
+ε
+(41)
+Step 4: Unconditional variance (taking expectation over zi).
+Using the trace trick from Lemma B.2(b):
+Ezi[z⊤
+i Σzi] = E[tr(Σziz⊤
+i )] = tr(Σ · E[ziz⊤
+i ]) = tr(Σ · In) = tr(Σ)
+(42)
+Therefore, the effective noise variance is:
+σ2
+e := Ezi[Var(νi|zi)] = tr(Σ) + σ2
+ε
+(43)
+By Assumption 3.2, tr(Σ) = E[∥ζ∥2] ≤σ2
+g, so σ2
+e ≤σ2
+g + σ2
+ε.
+B.3. Proof of Main Convergence Theorem
+Proof of Theorem 4.2. Step 1: Single-step descent.
+By Assumption 3.1 (L-smoothness):
+L(θt+1) ≤L(θt) + ⟨gt, ∆θt⟩+ L
+2 ∥∆θt∥2
+(44)
+where gt = ∇L(θt) and ∆θt = −ηBtµ(k)
+t
+.
+Step 2: Inner product term.
+By Lemma B.2, the observation model is yi = z⊤
+i gt + z⊤
+i ζ + ϵi, where ζ is gradient noise with Cov(ζ) = Σ, and
+ϵi ∼N(0, σ2
+ε) is finite-difference error.
+Let ˜g = gt + ζ and ϵ = [ϵ1, . . . , ϵk]⊤. Then:
+Y = B⊤
+t ˜g + ϵ,
+µ(k)
+t
+= γY = γ(B⊤
+t ˜g + ϵ)
+(45)
+13
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+The parameter update becomes:
+Btµ(k)
+t
+= γBtB⊤
+t (gt + ζ) + γ
+k
+X
+i=1
+ziϵi
+(46)
+Computing the expectation of the inner product. Since E[ζ] = 0, E[ϵi] = 0, and ζ, ϵi are independent of Bt:
+E[⟨gt, Btµ(k)
+t
+⟩|θt] = γE[g⊤
+t BtB⊤
+t gt] + γE[g⊤
+t BtB⊤
+t ζ] + γ
+k
+X
+i=1
+E[(g⊤
+t zi)ϵi]
+(47)
+The second term: E[g⊤
+t BtB⊤
+t ζ] = g⊤
+t E[BtB⊤
+t ]E[ζ] = 0.
+The third term: E[(g⊤
+t zi)ϵi] = E[g⊤
+t zi]E[ϵi] = 0 (independence).
+The first term: E[g⊤
+t BtB⊤
+t gt] = E[∥B⊤
+t gt∥2] = Pk
+i=1 E[(z⊤
+i gt)2] = k∥gt∥2.
+Therefore:
+E[⟨gt, ∆θt⟩|θt] = −ηγk∥gt∥2
+(48)
+Step 3: Second moment (detailed computation).
+From Step 2, Btµ(k)
+t
+= γBtB⊤
+t ˜g + γ P
+i ziϵi. Thus:
+∥Btµ(k)
+t
+∥2 = γ2∥BtB⊤
+t ˜g∥2 + γ2
+
+X
+i
+ziϵi
+
+2
++ 2γ2
+*
+BtB⊤
+t ˜g,
+X
+i
+ziϵi
++
+(49)
+Cross term vanishes: Since ϵi is independent of Bt and ˜g, and E[ϵi] = 0:
+E
+"*
+BtB⊤
+t ˜g,
+X
+i
+ziϵi
++#
+=
+X
+i
+E[ϵi] · E[⟨BtB⊤
+t ˜g, zi⟩] = 0
+(50)
+First term: We compute E[∥BtB⊤
+t ˜g∥2] by first conditioning on Bt, then taking expectation over Bt.
+(A) Given Bt, taking expectation over ζ (using E[ζ] = 0):
+E[∥BtB⊤
+t ˜g∥2|Bt] = ∥BtB⊤
+t gt∥2 + E[∥BtB⊤
+t ζ∥2|Bt]
+(51)
+where E[∥BtB⊤
+t ζ∥2|Bt] = tr((BtB⊤
+t )2Σ).
+(B) Taking expectation over Bt. For E[∥BtB⊤
+t g∥2]:
+∥BtB⊤
+t g∥2 =
+k
+X
+i,j=1
+(z⊤
+i g)(z⊤
+j g)(z⊤
+i zj)
+(52)
+Diagonal terms (i = j): E[(z⊤
+i g)2∥zi∥2] = (n + 2)∥g∥2 (by Lemma B.4).
+Off-diagonal terms (i̸ = j): By independence of zi and zj:
+E[(z⊤
+i g)(z⊤
+j g)(z⊤
+i zj)] =
+X
+a,b,c
+gagbE[(zi)a(zi)c]E[(zj)b(zj)c]
+(53)
+=
+X
+a,b,c
+gagbδacδbc =
+X
+c
+g2
+c = ∥g∥2
+(54)
+Thus:
+E[∥BtB⊤
+t g∥2] = k(n + 2)∥g∥2 + k(k −1)∥g∥2 = k(n + k + 1)∥g∥2 = k˜n∥g∥2
+(55)
+14
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+For E[tr((BtB⊤
+t )2Σ)], let P = BtB⊤
+t :
+tr(P 2Σ) =
+X
+i,j
+(z⊤
+i zj)(z⊤
+i Σzj)
+(56)
+Diagonal (i = j): By Lemma B.4, E[∥z∥2 · z⊤Σz] = (n + 2)tr(Σ).
+Off-diagonal (i̸ = j): By independence of zi and zj:
+E[(z⊤
+i zj)(z⊤
+i Σzj)] =
+X
+a,b,c
+ΣbcE[(zi)a(zi)b]E[(zj)a(zj)c]
+(57)
+=
+X
+a,b,c
+Σbcδabδac =
+X
+a
+Σaa = tr(Σ)
+(58)
+Thus:
+E[tr(P 2Σ)] = k(n + 2)tr(Σ) + k(k −1)tr(Σ) = k˜n · tr(Σ)
+(59)
+Second term: For the finite-difference noise:
+E
+
+
+
+k
+X
+i=1
+ziϵi
+
+2
+=
+X
+i,j
+E[ϵiϵj]E[z⊤
+i zj] =
+X
+i
+σ2
+ε · n = knσ2
+ε
+(60)
+Total second moment:
+E[∥Btµ(k)
+t
+∥2] = γ2k
+ ˜n(∥gt∥2 + tr(Σ)) + nσ2
+ε
+
+(61)
+Step 4: Combining.
+Substituting into the descent inequality:
+E[∥∆θt∥2] = η2γ2k˜n∥gt∥2 + η2γ2k(˜n · tr(Σ) + nσ2
+ε)
+(62)
+Thus:
+E[L(θt+1)] ≤E[L(θt)] −ηγk∥gt∥2 + Lη2γ2k
+2
+
+˜n∥gt∥2 + ˜n · tr(Σ) + nσ2
+ε
+
+(63)
+Collecting terms in ∥gt∥2:
+E[L(θt+1)] ≤E[L(θt)] −ηγk
+
+1 −Lηγ˜n
+2
+
+|
+{z
+}
+:=β(η)
+∥gt∥2 + Lη2γ2k(˜n · tr(Σ) + nσ2
+ε)
+2
+(64)
+Step 5: Telescoping sum.
+When η <
+2
+Lγ˜n, we have β(η) > 0. Rearranging:
+∥gt∥2 ≤
+1
+β(η)ηγk (L(θt) −L(θt+1)) + Lηγ(˜n · tr(Σ) + nσ2
+ε)
+2β(η)
+(65)
+Summing over t = 0, . . . , T −1 and dividing by T:
+1
+T
+T −1
+X
+t=0
+E[∥gt∥2] ≤L(θ0) −L∗
+β(η)ηγkT + Lηγ(˜n · tr(Σ) + nσ2
+ε)
+2β(η)
+(66)
+15
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+B.4. Proof of Expected Update Direction
+Proof of Theorem 3.7. Step 1: Posterior mean unbiasedness.
+By Corollary 3.6, for coordinate-axis sampling (d(i) = ei), the posterior mean is:
+µ(k) = γY = γ[y(1), . . . , y(k)]⊤
+(67)
+where γ =
+σ2
+p
+σ2p+σ2e .
+Each observation satisfies y(i) = e⊤
+i ˜g + ν(i) = ˜gi + ν(i), where ˜g = B⊤g is the true normalized subspace gradient and ν(i)
+is zero-mean noise.
+Taking conditional expectation given B and g (so ˜g∗= B⊤g is fixed):
+E[y(i)|B, g] = ˜g∗
+i + E[ν(i)] = ˜g∗
+i
+(68)
+Thus:
+E[µ(k)|B, g] = γE[Y |B, g] = γ˜g∗= γB⊤g
+(69)
+Step 2: Conditional expectation of update.
+The parameter update is ∆θ = −ηBµ(k). Taking conditional expectation:
+E[∆θ|B] = −ηBE[µ(k)|B] = −ηγBB⊤g
+(70)
+Step 3: Expectation over subspace basis.
+Taking expectation over B = [z1, . . . , zk] where zi
+iid
+∼N(0, In):
+E[∆θ] = −ηγE[BB⊤]g
+(71)
+Computing E[BB⊤]:
+BB⊤=
+k
+X
+i=1
+ziz⊤
+i
+(72)
+E[BB⊤] =
+k
+X
+i=1
+E[ziz⊤
+i ] =
+k
+X
+i=1
+In = kIn
+(73)
+Therefore:
+E[∆θ] = −ηγk · In · g = −ηγk · ∇L(θ0)
+(74)
+Step 4: Higher-order bias.
+By Lemma B.1, the finite-difference estimator has O(εL) bias. After multiplication by ε in the update, this becomes O(ε2L).
+Since ε is typically small (∼10−3), we write:
+E[∆θ] = −ηγk · ∇L(θ0) + O(ε3)
+(75)
+This proves that the expected update direction aligns with the negative gradient, with effective learning rate ηeff = ηγk.
+B.5. Adaptive Sampling Analysis
+Theorem B.6 (Conditional Unbiasedness of Posterior Mean under Adaptive Sampling). Let µ(m) denote the posterior mean
+after m adaptive sampling steps. Given the subspace basis B and the true gradient g, for any adaptive sampling strategy π
+(where d(j) is Dj−1-measurable), we have:
+E[µ(m)|B, g] = E
+h
+Σ(m)D⊤
+mR−1
+m Dm | B
+i
+˜g∗= E[Γm|B] · ˜g∗
+(76)
+16
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+In particular, if Σ(m) is deterministic given B (e.g., coordinate-axis sampling or any strategy that depends only on Dm−1),
+then:
+E[µ(m)|B, g, Dm] = Γm · ˜g∗
+(77)
+where Γm := Ik −σ−2
+p Σ(m) is the shrinkage matrix.
+Proof. Step 1: Expression for the posterior mean.
+By the standard Bayesian linear regression formula:
+µ(m) = Σ(m)D⊤
+mR−1
+m Ym
+(78)
+where Ym = [y(1), . . . , y(m)]⊤.
+Step 2: Computing the conditional expectation.
+Note that Σ(m) and Dm are both Dm-measurable. The key is to compute E[Ym|B, g, Dm].
+For each y(j):
+E[y(j)|B, g, Dm] = E[y(j)|B, g, d(j)] = d(j)⊤˜g∗
+(79)
+The first equality holds because given d(j), y(j) is conditionally independent of other d(i) (i̸ = j).
+Therefore:
+E[Ym|B, g, Dm] = Dm˜g∗
+(80)
+Step 3: Substituting into the posterior mean.
+E[µ(m)|B, g, Dm] = Σ(m)D⊤
+mR−1
+m E[Ym|B, g, Dm] = Σ(m)D⊤
+mR−1
+m Dm˜g∗
+(81)
+Step 4: Simplifying the shrinkage matrix.
+By the definition of Σ(m):
+(Σ(m))−1 = σ−2
+p Ik + D⊤
+mR−1
+m Dm
+(82)
+Therefore:
+D⊤
+mR−1
+m Dm = (Σ(m))−1 −σ−2
+p Ik
+(83)
+Substituting:
+E[µ(m)|B, g, Dm] = Σ(m) h
+(Σ(m))−1 −σ−2
+p Ik
+i
+˜g∗=
+
+Ik −σ−2
+p Σ(m)
+˜g∗
+(84)
+Defining the shrinkage matrix Γm := Ik −σ−2
+p Σ(m), we obtain:
+E[µ(m)|B, g, Dm] = Γm˜g∗
+(85)
+B.6. Convergence Rate under Adaptive Sampling
+Theorem B.7 (Convergence Rate under Adaptive Sampling). Under Assumptions 3.1, 3.2, and isotropic noise, consider
+the BSZO algorithm with adaptive sampling (m samples, where the first k samples use coordinate-axis sampling). Let
+˜n = n + k + 1 be the effective dimension. Suppose η <
+2
+L¯γ˜n, and define β(η) := 1 −Lη¯γ˜n
+2
+. Then, after T iterations, the
+following inequality holds:
+1
+T
+T −1
+X
+t=0
+E[∥∇L(θt)∥2] ≤
+∆0
+β(η)η¯γkT + Lη¯γ(˜nσ2
+g + nσ2
+n)
+2β(η)
+,
+(86)
+where:
+17
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+• ¯γ := mint ¯γt ≥γ is the minimum effective shrinkage factor,
+• σ2
+g is the gradient noise variance, σ2
+n is the finite-difference approximation noise variance,
+• ∆0 := L(θ0) −L∗.
+Corollary B.8. Let η =
+1
+L¯γ˜n. Then β = 1/2, and the convergence bound simplifies to:
+1
+T
+T −1
+X
+t=0
+E[∥∇L(θt)∥2] ≤2L¯γ˜n∆0
+kT
++ σ2
+g + n
+˜nσ2
+n.
+(87)
+Remark B.9. When n ≫k, we have ˜n ≈n, so the noise floor σ2
+g + n
+˜nσ2
+n ≈σ2
+e becomes decoupled from the dimension n.
+Proof. The proof follows the same structure as Theorem 4.2, with the fixed γ replaced by the adaptive effective shrinkage
+factor ¯γt.
+Step 1: Single-step descent.
+By Assumption 3.1 (L-smoothness):
+L(θt+1) ≤L(θt) + ⟨gt, ∆θt⟩+ L
+2 ∥∆θt∥2
+(88)
+Step 2: Inner product term under adaptive sampling.
+By the adaptive sampling theorem (Theorem B.6), the expected update direction satisfies:
+E[⟨gt, ∆θt⟩|θt] = −ηE[tr(Γ(t)
+m )]∥gt∥2 = −η¯γtk∥gt∥2
+(89)
+where ¯γt = 1
+ktr(Γ(t)
+m ) = 1 −U (t)
+m
+kσ2p is the effective shrinkage factor at iteration t.
+Step 3: Second moment (same structure as main theorem).
+Following the same derivation as Theorem 4.2, with γ replaced by ¯γt:
+E[∥∆θt∥2|θt] = η2¯γ2
+t k˜n∥gt∥2 + η2¯γ2
+t k(˜nσ2
+g + nσ2
+n)
+(90)
+The key observation is that the second moment structure remains unchanged because:
+• The gradient noise σ2
+g interacts with Bt to produce the ˜n factor
+• The finite-difference noise σ2
+n is independent of Bt, producing only the n factor
+Step 4: Combining and bounding.
+Substituting into the descent inequality:
+E[L(θt+1)] ≤E[L(θt)] −η¯γtk
+
+1 −Lη¯γt˜n
+2
+
+E[∥gt∥2] + Lη2¯γ2
+t k(˜nσ2
+g + nσ2
+n)
+2
+(91)
+Since ¯γt ≥¯γ := mint ¯γt ≥γ (by Lemma in Theorem B.6), and assuming η <
+2
+L¯γ˜n, we define β(η) = 1 −Lη¯γ˜n
+2
+> 0.
+Rearranging:
+E[∥gt∥2] ≤
+1
+β(η)η¯γk (E[L(θt)] −E[L(θt+1)]) + Lη¯γ(˜nσ2
+g + nσ2
+n)
+2β(η)
+(92)
+Step 5: Telescoping sum.
+18
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+Summing over t = 0, . . . , T −1 and dividing by T:
+1
+T
+T −1
+X
+t=0
+E[∥∇L(θt)∥2] ≤
+∆0
+β(η)η¯γkT + Lη¯γ(˜nσ2
+g + nσ2
+n)
+2β(η)
+(93)
+For the special learning rate η =
+1
+L¯γ˜n, we have β = 1/2, and the bound simplifies to:
+1
+T
+T −1
+X
+t=0
+E[∥∇L(θt)∥2] ≤2L¯γ˜n∆0
+kT
++ σ2
+g + n
+˜nσ2
+n
+(94)
+When n ≫k, we have ˜n ≈n, so the noise floor σ2
+g + n
+˜nσ2
+n ≈σ2
+e becomes decoupled from dimension n.
+C. Experiment Details
+Table 6. Number of training and validation samples for each dataset.
+SPLIT
+SST-2
+BOOLQ
+RTE
+COPA
+WIC
+WSC
+CB
+TREC
+TRAINING
+1000
+1000
+1000
+300
+1000
+450
+200
+1000
+VALIDATION
+500
+500
+500
+100
+500
+100
+50
+500
+Table 7. Hyperparameter configurations for fine-tuning RoBERTa-large.
+Algorithm
+Hyperparameter
+Values
+MeZO
+Batch size
+16
+Learning rate
+{1 × 10−4, 1 × 10−5, 1 × 10−6, 1 × 10−7, 1 × 10−8}
+ε
+10−4
+MeZO-Adam
+Batch size
+16
+Learning rate
+{1 × 10−4, 1 × 10−5, 1 × 10−6, 1 × 10−7, 1 × 10−8}
+ε
+10−4
+HiZOO
+Batch size
+16
+Learning rate
+{1 × 10−4, 1 × 10−5, 1 × 10−6, 1 × 10−7, 1 × 10−8}
+ε
+10−4
+LOZO
+Batch size
+16
+Learning rate
+{1 × 10−4, 1 × 10−5, 1 × 10−6, 1 × 10−7, 1 × 10−8}
+ε
+10−4
+Rank
+2
+Interval
+50
+BSZO
+Batch size
+16
+Learning rate
+{1 × 10−4, 1 × 10−5, 1 × 10−6, 1 × 10−7, 1 × 10−8}
+ε
+10−4
+k (Subspace dim)
+2
+m (Samples)
+3
+BSZO-B
+Batch size
+16
+Learning rate
+{1 × 10−4, 1 × 10−5, 1 × 10−6, 1 × 10−7, 1 × 10−8}
+ε
+10−4
+k (Subspace dim)
+2
+m (Samples)
+3
+All Methods
+Early stopping patience
+4,000
+19
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+Table 8. Hyperparameter configurations for fine-tuning OPT-1.3B.
+Algorithm
+Hyperparameter
+Values
+MeZO
+Batch size
+16
+Learning rate
+{1 × 10−6, 5 × 10−7, 1 × 10−7, 5 × 10−8, 1 × 10−8}
+ε
+10−4
+MeZO-Adam
+Batch size
+16
+Learning rate
+{1 × 10−4, 5 × 10−5, 1 × 10−5, 5 × 10−6, 1 × 10−6}
+ε
+10−4
+HiZOO
+Batch size
+16
+Learning rate
+{1 × 10−5, 5 × 10−6, 1 × 10−6, 5 × 10−7, 1 × 10−7}
+ε
+10−4
+LOZO
+Batch size
+16
+Learning rate
+{1 × 10−6, 5 × 10−7, 1 × 10−7, 5 × 10−8, 1 × 10−8}
+ε
+10−4
+Rank
+2
+Interval
+50
+BSZO
+Batch size
+16
+Learning rate
+{1 × 10−5, 5 × 10−6, 1 × 10−6, 5 × 10−7, 1 × 10−7}
+ε
+10−4
+k (Subspace dim)
+2
+m (Samples)
+3
+BSZO-B
+Batch size
+16
+Learning rate
+{1 × 10−5, 5 × 10−6, 1 × 10−6, 5 × 10−7, 1 × 10−7}
+ε
+10−4
+k (Subspace dim)
+2
+m (Samples)
+3
+All Methods
+Early stopping patience
+4,000
+20
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+Table 9. Hyperparameter configurations for fine-tuning Mistral-7B.
+Algorithm
+Hyperparameter
+Values
+MeZO
+Batch size
+16
+Learning rate
+{5 × 10−7, 1 × 10−7, 5 × 10−8, 1 × 10−8, 5 × 10−9}
+ε
+10−4
+HiZOO
+Batch size
+16
+Learning rate
+{1 × 10−6, 5 × 10−7, 1 × 10−6, 5 × 10−8, 1 × 10−8}
+ε
+10−4
+LOZO
+Batch size
+16
+Learning rate
+{5 × 10−7, 1 × 10−7, 5 × 10−8, 1 × 10−8, 5 × 10−9}
+ε
+10−4
+Rank
+2
+Interval
+50
+BSZO
+Batch size
+16
+Learning rate
+{1 × 10−6, 5 × 10−7, 1 × 10−7, 5 × 10−8, 1 × 10−8}
+ε
+10−4
+k (Subspace dim)
+2
+m (Samples)
+3
+BSZO-B
+Batch size
+16
+Learning rate
+{1 × 10−6, 5 × 10−7, 1 × 10−7, 5 × 10−8, 1 × 10−8}
+ε
+10−4
+k (Subspace dim)
+2
+m (Samples)
+3
+All Methods
+Early stopping patience
+4,000
+21
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+Table 10. Hyperparameter configurations for fine-tuning OPT-13B.
+Algorithm
+Hyperparameter
+Values
+MeZO
+Batch size
+16
+Learning rate
+{5 × 10−6, 1 × 10−6, 5 × 10−7, 1 × 10−7, 5 × 10−8}
+ε
+10−4
+MeZO-Adam
+Batch size
+16
+Learning rate
+{1 × 10−4, 5 × 10−5, 1 × 10−5, 5 × 10−6, 1 × 10−6}
+ε
+10−4
+HiZOO
+Batch size
+16
+Learning rate
+{1 × 10−5, 5 × 10−6, 1 × 10−6, 5 × 10−7, 1 × 10−7}
+ε
+10−4
+LOZO
+Batch size
+16
+Learning rate
+{5 × 10−6, 1 × 10−6, 5 × 10−7, 1 × 10−7, 5 × 10−8}
+ε
+10−4
+Rank
+2
+Interval
+50
+BSZO
+Batch size
+16
+Learning rate
+{5 × 10−6, 1 × 10−6, 5 × 10−7, 1 × 10−7, 5 × 10−8}
+ε
+10−4
+k (Subspace dim)
+2
+m (Samples)
+3
+BSZO-B
+Batch size
+16
+Learning rate
+{1 × 10−5, 5 × 10−6, 1 × 10−6, 5 × 10−7, 1 × 10−7}
+ε
+10−4
+k (Subspace dim)
+2
+m (Samples)
+3
+All Methods
+Early stopping patience
+4,000
+D. Raw Experimental Results
+We provide the complete raw results of 5 independent runs for each method on RoBERTa-large in Table 11. The mean and
+standard deviation reported in Table 1 are computed from these results.
+22
+
+
+Robust and Efficient Zeroth-Order LLM Fine-Tuning via Adaptive Bayesian Subspace Optimizer
+Table 11. Raw test accuracy (%) of 5 runs on RoBERTa-large (355M).
+DATASET
+METHOD
+RUN 1
+RUN 2
+RUN 3
+RUN 4
+RUN 5
+SST-2
+MEZO
+92.43
+92.32
+91.74
+92.78
+91.86
+MEZO-ADAM
+92.32
+92.66
+91.51
+92.43
+92.78
+HIZOO
+91.97
+91.86
+91.28
+91.17
+90.94
+LOZO
+91.63
+92.09
+91.74
+91.51
+92.20
+BSZO
+92.89
+92.43
+92.78
+92.43
+92.78
+BSZO-B
+92.66
+91.74
+92.32
+91.97
+92.66
+RTE
+MEZO
+69.68
+68.95
+65.70
+65.34
+62.09
+MEZO-ADAM
+62.09
+64.26
+64.62
+64.98
+62.09
+HIZOO
+59.21
+63.18
+57.76
+56.68
+59.21
+LOZO
+59.57
+63.90
+61.01
+65.34
+63.18
+BSZO
+68.59
+68.23
+69.68
+66.07
+66.43
+BSZO-B
+67.87
+70.04
+70.76
+66.43
+66.79
+CB
+MEZO
+87.50
+85.71
+91.07
+76.79
+89.29
+MEZO-ADAM
+82.14
+83.93
+80.36
+82.14
+76.79
+HIZOO
+78.57
+75.00
+75.00
+78.57
+75.00
+LOZO
+87.50
+82.14
+82.14
+89.29
+80.36
+BSZO
+83.93
+85.71
+87.50
+87.50
+83.93
+BSZO-B
+85.71
+83.93
+82.14
+85.71
+83.93
+WIC
+MEZO
+49.69
+58.31
+52.98
+57.52
+57.52
+MEZO-ADAM
+54.39
+51.10
+54.70
+46.55
+57.52
+HIZOO
+50.31
+54.39
+51.10
+54.70
+57.52
+LOZO
+54.55
+54.55
+51.88
+55.17
+54.86
+BSZO
+57.68
+57.52
+55.64
+54.70
+54.70
+BSZO-B
+57.99
+57.99
+55.80
+56.58
+57.68
+TREC
+MEZO
+81.20
+86.40
+86.40
+86.20
+86.60
+MEZO-ADAM
+84.80
+74.20
+71.40
+83.00
+80.60
+HIZOO
+65.20
+65.20
+65.20
+62.20
+59.40
+LOZO
+80.40
+74.80
+77.20
+79.20
+77.20
+BSZO
+83.40
+84.60
+84.40
+83.80
+84.60
+BSZO-B
+85.80
+84.60
+85.20
+82.20
+86.20
+Table 12. Full ablation studies on OPT-1.3B (fp32). (a) Effect of subspace dimension k with m = k. (b) Effect of observation count m
+with m = k + 1. (c) Noise-free adaptive sampling. Best per row in bold.
+(a) Effect of k
+(b) Effect of m
+(c) NF-Adaptive
+k
+SST-2
+RTE
+k
+SST-2
+RTE
+k
+SST-2
+RTE
+1
+92.32
+60.29
+1
+91.74
+61.37
+1
+91.28
+63.58
+2
+92.78
+64.26
+2
+92.43
+66.79
+2
+92.43
+65.34
+4
+92.66
+67.51
+4
+93.58
+66.43
+4
+93.12
+66.07
+8
+93.23
+66.07
+8
+93.23
+68.59
+8
+93.35
+69.31
+23
