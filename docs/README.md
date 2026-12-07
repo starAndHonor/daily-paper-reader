@@ -11,59 +11,94 @@
     </div>
   </div>
   <div class="dpr-home-notice-entry">
-    <time class="dpr-home-notice-date" datetime="2026-07-19">07.19</time>
+    <time class="dpr-home-notice-date" datetime="2026-12-01">12.01</time>
     <div>
-      <strong class="dpr-home-notice-entry-title">首页新增社区统计</strong>
-      <span class="dpr-home-notice-entry-summary">现在可以看到今天看论文的人数和项目加入人数。</span>
+      <strong class="dpr-home-notice-entry-title">精读生成容错升级，拦截「假绿」空壳发布</strong>
+      <span class="dpr-home-notice-entry-summary">修复 Summary 模型配置异常导致任务报绿但精读全文 0 篇生成的故障：新增向 Step 4 可用密钥/模型的自动回退，未产出精读正文的论文将真实降级至速读区，并在全批精读生成失败时报错拦截，不再静默发布空壳精读。</span>
+    </div>
+  </div>
+  <div class="dpr-home-notice-entry">
+    <time class="dpr-home-notice-date" datetime="2026-11-30">11.30</time>
+    <div>
+      <strong class="dpr-home-notice-entry-title">论文页 AI 对话优化：思考过程可折叠、回复不再被遮挡</strong>
+      <span class="dpr-home-notice-entry-summary">修复思考过程无法折叠的问题，点击按钮或标题栏即可展开/收起，正文开始输出时自动折叠思考块；动态适配底部输入框高度并修复自动跟随滚动，流式回答不再被底部对话框挡住。</span>
     </div>
   </div>
   <div class="dpr-home-site-stats" data-dpr-site-stats hidden aria-live="polite">
     <span>今天有 <strong class="dpr-home-site-stat-value" data-dpr-daily-readers>--</strong> 人在看论文</span>
     <span class="dpr-home-site-stat-separator" aria-hidden="true">·</span>
+    <span>昨天有 <strong class="dpr-home-site-stat-value" data-dpr-yesterday-readers>--</strong> 人在看论文</span>
+    <span class="dpr-home-site-stat-separator" aria-hidden="true">·</span>
     <span>已有 <strong class="dpr-home-site-stat-value" data-dpr-fork-count>--</strong> 人加入 Daily Paper Reader</span>
+    <span class="dpr-home-history">
+      <button type="button" class="dpr-home-history-trigger" data-dpr-history-trigger aria-label="查看最近 14 天阅读趋势"><span aria-hidden="true">🔍</span></button>
+      <span class="dpr-home-history-popover" data-dpr-history-popover role="tooltip">
+        <span class="dpr-home-history-header">近 14 天阅读趋势</span>
+        <span class="dpr-home-history-meta">
+          <span data-dpr-history-range>--</span>
+          <span>峰值 <strong data-dpr-history-peak>--</strong></span>
+        </span>
+        <span class="dpr-home-history-chart" data-dpr-history-chart></span>
+      </span>
+    </span>
   </div>
 </div>
 
-## 每次日报
-- 最新运行日期：2026-11-06 ~ 2026-12-05
-- 运行时间：2026-12-05 19:01:52 UTC
-- 运行状态：成功
-- 本次总论文数：8
-- 精读区：6
-- 速读区：2
+<div class="dpr-home-dashboard-grid">
+<section class="dpr-home-dashboard-card dpr-home-report-card">
+  <div class="dpr-home-dashboard-header">
+    <div>
+      <span class="dpr-home-dashboard-kicker">2026-12-07</span>
+      <h3 class="dpr-home-dashboard-title">今日汇总</h3>
+    </div>
+    <strong class="dpr-home-dashboard-count">共 0 篇</strong>
+  </div>
+  <dl class="dpr-home-dashboard-stats">
+    <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>0</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>0</dd></div>
+  </dl>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-07 00:45:53 UTC<br>状态：成功</p>
+</section>
+<section class="dpr-home-dashboard-card dpr-home-brief-card">
+  <div class="dpr-home-dashboard-header">
+    <div>
+      <span class="dpr-home-dashboard-kicker">合并后生成</span>
+      <h3 class="dpr-home-dashboard-title">今日简报</h3>
+    </div>
+    <strong class="dpr-home-dashboard-count">AI</strong>
+  </div>
+  <div class="dpr-home-dashboard-body">
+<p>今日无新推荐，系统未产出可展示论文。</p>
+  </div>
+</section>
+<section class="dpr-home-dashboard-card dpr-home-deep-card">
+  <div class="dpr-home-dashboard-header">
+    <div>
+      <span class="dpr-home-dashboard-kicker">今日累计</span>
+      <h3 class="dpr-home-dashboard-title">精读推荐</h3>
+    </div>
+    <strong class="dpr-home-dashboard-count">0 篇</strong>
+  </div>
+  <div class="dpr-home-dashboard-body">
+<p class="dpr-home-dashboard-empty">今日暂无推荐。</p>
+  </div>
 
-### 今日简报（AI）
-本期日报精读6篇、速读2篇，共筛出8篇聚焦零阶优化与大模型微调的前沿工作；其中《Wanda-Guided Sparse Perturbations for Efficient Zeroth-Order Optimization》以满分10.0领跑，《Zeroth-Order Riemannian Optimization on Fixed-Rank Manifolds for LLM Fine-Tuning》以9.0分紧随其后。最值得关注的方向是稀疏扰动与固定秩流形上的零阶优化，即用更少计算量换取高效微调。普通读者可先读这两篇精读论文，再速览8.0分的AutoClip-DPZO，了解隐私裁剪的实用选择。
-- 详情：[/20261106-20261205/README](/20261106-20261205/README)
+</section>
+<section class="dpr-home-dashboard-card dpr-home-skim-card">
+  <div class="dpr-home-dashboard-header">
+    <div>
+      <span class="dpr-home-dashboard-kicker">今日累计</span>
+      <h3 class="dpr-home-dashboard-title">速读推荐</h3>
+    </div>
+    <strong class="dpr-home-dashboard-count">0 篇</strong>
+  </div>
+  <div class="dpr-home-dashboard-body">
+<p class="dpr-home-dashboard-empty">今日暂无推荐。</p>
+  </div>
 
-### 精读区论文标签
-1. [Wanda-Guided Sparse Perturbations for Efficient Zeroth-Order Optimization](/20261106-20261205/2611.16317v1-wanda-guided-sparse-perturbations-for-efficient-zeroth-order-optimization)  
-   标签：评分：10.0/10、query:zeroth-order
-   evidence：基于 MeZO 构造任务相关稀疏扰动掩码的零阶大模型微调
-2. [Zeroth-Order Riemannian Optimization on Fixed-Rank Manifolds for LLM Fine-Tuning](/20261106-20261205/2611.10792v1-zeroth-order-riemannian-optimization-on-fixed-rank-manifolds-for-llm-fine-tuning)  
-   标签：评分：9.0/10、query:zeroth-order
-   evidence：面向大语言模型微调的固定秩流形零阶优化，使用低秩约束的梯度估计
-3. [Contrastive Activation-Guided Zeroth-Order Preference Optimisation for Memory-Efficient LLM Alignment](/20261106-20261205/2611.20635v1-contrastive-activation-guided-zeroth-order-preference-optimisation-for-memory-efficient-llm-alignment)  
-   标签：评分：9.0/10、query:zeroth-order
-   evidence：无需反向传播的零阶偏好优化，采用低秩激活引导子空间扰动
-4. [PAMS: Preconditioned Activation-Metric Subspace for Zeroth-Order LLM Fine-tuning](/20261106-20261205/2611.28476v1-pams-preconditioned-activation-metric-subspace-for-zeroth-order-llm-fine-tuning)  
-   标签：评分：9.0/10、query:zeroth-order
-   evidence：零阶大模型微调，基于低秩激活子空间扰动，无需梯度
-5. [Understanding Clipping In Zeroth-Order Optimization](/20261106-20261205/2611.33062v1-understanding-clipping-in-zeroth-order-optimization)  
-   标签：评分：9.0/10、query:zeroth-order
-   evidence：面向大语言模型微调的零阶两点梯度估计，无需反向传播，并系统研究逐样本裁剪
-6. [Stabilizing Zeroth-Order Fine-Tuning of Mixture-of-Experts via One-Sided Estimation and Expert Replay](/20261106-20261205/2612.03361v1-stabilizing-zeroth-order-fine-tuning-of-mixture-of-experts-via-one-sided-estimation-and-expert-replay)  
-   标签：评分：9.0/10、query:zeroth-order
-   evidence：面向MoE的零阶微调，仅用前向损失查询、单侧估计与专家重放
-
-### 速读区论文标签
-1. [AutoClip-DPZO: Practical Private Clipping Selection for Differentially Private Zeroth-Order LLM Fine-Tuning](/20261106-20261205/2611.30352v1-autoclip-dpzo-practical-private-clipping-selection-for-differentially-private-zeroth-order-llm-fine-tuning)  
-   标签：评分：8.0/10、query:zeroth-order
-   evidence：差分隐私零阶大模型微调及裁剪阈值自动选择
-2. [Efficient LLM Adaptation with Forward-Only Passes](/20261106-20261205/2611.10610v1-efficient-llm-adaptation-with-forward-only-passes)  
-   标签：评分：6.0/10、query:zeroth-order
-   evidence：仅前向传播的LLM适配
-
+</section>
+</div>
 
 <div class="dpr-home-promo-card dpr-home-panel">
   <div class="dpr-home-panel-header">
@@ -73,6 +108,6 @@
   <div class="dpr-home-promo-meta">
     <span>QQ群 <strong>583867967</strong></span>
     <span class="dpr-home-promo-separator" aria-hidden="true">·</span>
-    <span>已有 <strong>1,491</strong> 人参与交流</span>
+    <span>已有 <strong>1,641</strong> 人参与交流</span>
   </div>
 </div>
