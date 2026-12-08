@@ -1,0 +1,3094 @@
+GANSZO: GAUSS-NEWTON STEP-SIZED ZEROTH-ORDER
+OPTIMIZATION FOR MEMORY-EFFICIENT LLM FINE-TUNING
+Xuanlin Yang†
+Peking University
+xuanlinyang@stu.pku.edu.cn
+Zhoutong Wu†
+Peking University
+ztwu@stu.pku.edu.cn
+Pengyun Yue
+Peking University
+yuepy@pku.edu.cn
+Kun Yuan∗
+Peking University
+kunyuan@pku.edu.cn
+Zhouchen Lin∗
+Peking University
+ZLIN@pku.edu.cn
+ABSTRACT
+Fine-tuning large language models at scale is increasingly constrained by the memory cost of
+backpropagation. Zeroth-order (ZO) optimizers (e.g., MeZO) alleviate this bottleneck by relying
+solely on forward passes, but they often suffer from slow convergence. Recent works such as HiZOO
+utilize diagonal Hessian estimators as preconditioner for acceleration, yet this incurs additional
+memory costs comparable to training parameters. Moreover, the noisy diagonal Hessian estimates
+often lead to training instabilities. In this work, we introduce the Gauss-Newton stepsized Zeroth-
+Order (GaNsZO) algorithm, a memory- and computation-efficient ZO optimizer. GaNsZO estimates
+the directional second derivative along the descent direction and uses it as a stepsize scaling factor,
+reducing memory overhead while improving robustness. To estimate efficiently, GaNsZO exploits
+the model’s composite structure and computes Gauss-Newton quadratic form along that direction,
+saving one forward pass compared to standard central-difference schemes. Empirically, on OPT and
+Llama models, GaNsZO consistently outperforms HiZOO in terms of accuracy and training stability.
+In certain tasks (e.g., SST-2), GaNsZO approaches the performance of first-order fine-tuning. In
+terms of efficiency, GaNsZO reduces memory consumption by up to 43% compared to HiZOO, while
+requiring significantly fewer forward passes to reach comparable loss, leading to up to 6× end-to-end
+speedup in selected settings. Finally, we show that GaNsZO combines naturally with PEFT and
+recent ZO techniques (e.g., LOZO) and produces further improvements.
+1
+Introduction
+Fine-tuning large language models (LLMs) has become a central component in adapting large pretrained models to
+specific downstream tasks [1]. While first-order optimizers such as Adam [2] and AdamW [3] are commonly used in
+fine-tuning, they require full backpropagation through the model and thus incur substantial memory overhead as the
+activations have to be stored. These limitations have driven increasing interest in parameter- and memory-efficient
+approaches [4, 5, 6]. Zeroth-order (ZO) optimization [7], exemplified by MeZO [8], provides a promising alternative by
+replacing gradient computation with forward-pass-only perturbation estimates. As a result, MeZO reduces memory
+consumption to the level of inference, making large-scale fine-tuning feasible under tight memory budgets.
+Despite these advantages, ZO methods typically exhibit slow convergence due to the noisy gradient estimates in
+high-dimensional, ill-conditioned loss landscapes. To accelerate MeZO, recent work has proposed Hessian-informed
+zeroth-order optimizers such as HiZOO [9]. These methods inject curvature information—commonly via diagonal
+Hessian approximations—to accelerate training. While effective, they introduce new practical challenges. First, tracking
+moving averages of diagonal Hessian estimates requires storing a value per parameter, resulting in O(#parameters)
+memory overhead that undermines one of the primary benefits of ZO algorithms. Second, Hessian estimation in high
+† Equal contribution.
+∗Corresponding author.
+arXiv:2612.07143v1  [cs.LG]  4 Dec 2026
+
+
+dimension is notoriously noisy. The large variance in Hessian estimation can induce significant training instabilities,
+forcing practitioners to rely on delicate hyperparameter selection or additional heuristics such as clipping [10, 11]
+to stabilize the estimator. Besides, most Hessian-informed ZO methods use central-difference estimators for second
+derivatives, which requires three forward passes per iteration and thus increases per-step cost. This motivates the
+following question: Can we robustly incorporate second-order information into ZO with minimal memory and
+computation overhead?
+We begin by examining the behavior of true Hessian and the diagonal Hessian estimators used in HiZOO. We find that
+the empirical distribution of estimated diagonal entries deviates substantially from that of true diagonal Hessian and
+attribute this to the inherent curvature structure of LLMs: most LLM diagonal Hessian entries are near zero, while a
+small fraction dominate in magnitude. Stabilizing diagonal estimation therefore requires conservative initialization
+and small exponential moving average (EMA) coefficients, which inevitably limit the estimator’s ability to track true
+diagonal Hessian. On the other hand, we find that the estimated diagonal Hessian in HiZOO concentrates near a single
+scalar, suggesting that fully estimating the diagonal may be unnecessary. Taken together, these findings motivate shifting
+focus from costly per-parameter preconditioning to a stepsize-centric strategy that exploits second-order information.
+In this paper, we introduce Gauss-Newton stepsized Zeroth-Order (GaNsZO) optimizer, a memory- and computation-
+efficient ZO optimizer. The main contributions are:
+1. GaNsZO avoids storing a full diagonal Hessian and instead estimates the curvature only along the current
+descent direction, using this scalar quantity as a stepsize scaling factor. This drastically reduces the memory
+requirement while improving robustness to estimation noise.
+2. GaNsZO leverages the composite structure of LLMs: by approximating the output-layer Jacobian using
+ZO perturbations and combining it with low-cost backpropagation of the final layer, GaNsZO computes the
+Gauss-Newton quadratic form along the descent direction. This produces an effective curvature estimate while
+saving one forward pass per iteration compared to central-difference methods, offering a significant reduction
+in wall-clock time.
+3. On multiple fine-tuning benchmarks, GaNsZO empirically reduces memory consumption by up to 43%
+compared to Hessian-informed ZO baselines such as HiZOO, while consistently improving accuracy and
+stability. In terms of wall-clock time, GaNsZO delivers up to a 6× speedup over HiZOO.
+We also demonstrate that GaNsZO integrates effectively with modern ZO algorithms, yielding additional gains and
+highlighting its practicality and broad applicability for LLM fine-tuning.
+2
+Related Works
+Fine-tuning LLMs.
+Full finetune LLMs with standard first-order optimizer is effective but memory-inefficient.
+This motivates parameter- and memory-efficient fine-tuning methods. Parameter-efficient fine-tuning (PEFT) reduces
+trainable parameters by updating only a small subset of weights or introducing lightweight modules, including adapters
+[12], low-rank updates such as LoRA [4], and prompt or prefix tuning [13, 14]. Low-rank optimization methods like
+GaLore reduce optimizer memory by projecting gradients into a compact subspace while preserving full-parameter
+updates [6, 15]. Despite their effectiveness, these approaches still rely on backpropagation and maintain optimizer
+states.
+Zeroth-Order Optimization.
+Zeroth-order optimization methods, which utilize objective function value oracle to
+estimate the gradient, have been applied in various fields in machine learning, including adversarial attack and defense
+[16, 17], automated ML [18] and reinforcement learning [19]. Recently, MeZO [8] demonstrated the practicality of
+ZO fine-tuning at scale, and subsequent work improved convergence or efficiency via momentum, variance reduction,
+and structured perturbations [20, 21, 22, 23]. Among these, a promising direction is to incorporate second-order
+information into ZO optimization. For example, HiZOO [9] accelerates convergence by estimating diagonal Hessian
+via central-difference. However, such methods require storing per-parameter Hessian statistics and often suffer from
+instability due to noisy Hessian estimates. Variants such as block-coordinate HiZOO [24] and HELENE [10] partially
+mitigate memory or stability issues. In this work, we close this gap by proposing a Gauss-Newton stepsized ZO
+optimizer that preserves low memory and computation costs while improving estimation robustness and training
+stability.
+Second-Order Ideas for Training Neural Networks.
+Second-order methods can accelerate convergence but exact
+Newton-type or natural-gradient approaches are typically infeasible for large models due to high computational and
+memory costs. As a result, practical approximations such as Kronecker-factored methods [25, 26] and diagonal
+2
+
+
+0
+100
+200
+300
+400
+500
+Index
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+1.2
+1.4
+|Diagonal Hessian|
+Step 10
+Step 100
+Step 1000
+(a) Top-500 sorted absolute diagonal Hes-
+sian values across training steps.
+0
+2000
+4000
+6000
+8000
+10000
+Step
+1.0
+1.2
+1.4
+1.6
+1.8
+2.0
+2.2
+2.4
+Hessian Value
+Min
+Mean
+Max
+99.9th Percentile
+(b) HiZOO’s Hessian values estimation
+with α = 1e −8.
+0
+2000
+4000
+6000
+8000
+10000
+Step
+0
+500
+1000
+1500
+2000
+2500
+3000
+Hessian Value
+NaN regions shaded in red
+Min
+Mean
+Max
+99.9th Percentile
+(c) HiZOO’s Hessian values estimation
+with α = 1e −6.
+Figure 1: Top-500 sorted absolute diagonal Hessian values and HiZOO estimator statistics for the 5th-layer self-
+attention WQ in OPT-1.3B on the CB task. (a) Ground-truth top-500 |diag(∇2L)|. (b)–(c) HiZOO estimated
+min/mean/max/99.9th percentile for α = 10−8 and α = 10−6 respectively.
+curvature estimators [27, 28, 11] have been proposed. Beyond diagonal preconditioning, several works have shown
+that direction-wise, locally optimal stepsizes can effectively incorporate second-order information and accelerate
+optimization [29, 30]. Our work extends this stepsize-centric perspective to the zeroth-order setting.
+3
+Motivation and Analysis
+3.1
+Preliminaries
+We denote the network parameters as θ ∈Rd, the empirical training loss as L(θ) = g ◦h(θ), where h : Rd →Rm
+denotes the network function without the output linear layer and g : Rm →R the map from the linear layer input to the
+scalar loss. ZO methods only query L(·) at chosen parameter values and form gradient estimates. Let z ∈Rd denote a
+random perturbation (e.g., ∼N(0, I)) vector and µ > 0 a smoothing scale. Two common gradient estimators are the
+forward and central estimators:
+ˆ∇Lfwd(θ; z) = L(θ + µz) −L(θ)
+µ
+z,
+ˆ∇Lctr(θ; z) = L(θ + µz) −L(θ −µz)
+2µ
+z.
+With learning rate η, MeZO utilizes a random number generator and updates the parameters as θt+1 = θt −η ˆ∇L(θt).
+To accelerate MeZO, many works propose to incorporate second-order information, mainly through approximating
+diagonal Hessian and updating with such precondition. For instance, HiZOO builds a diagonal preconditioner Σ from
+ZO queries so that Σ−1 ≈∇2L(θ). Σ is estimated using three-point central differences from three function evaluations
+L(θ + µΣ
+1
+2 z), L(θ), L(θ −µΣ
+1
+2 z). Concretely, the diagonal Hessian estimation at θ is calculated as
+ˆΣt(θ) = ∆L
+2µ2
+
+Σ−1/2
+t
+zzT Σ−1/2
+t
+−Σ−1
+t
+
+,
+∆L = L(θ + µΣ
+1
+2 z) + L(θ −µΣ
+1
+2 z) −2L(θ).
+Then Σ is updated through exponential moving average (EMA) to mitigate the estimation noise:
+Σ−1
+t+1 = (1 −αt)Σ−1
+t
++ αt
+ ˆΣt
+ ,
+where αt is a smoothing scale. In practice, this scheme requires three forward passes per iteration and the storage of Σt.
+3.2
+Revisiting HiZOO Estimators and True Hessian
+While HiZOO empirically achieves faster convergence than MeZO by harnessing second-order information, perhaps
+surprisingly, we observe that nearly all entries of HiZOO estimators concentrate near 1 (see Figure 1b) during training
+under the default EMA coefficient αt = 10−8 in [9]. This implies that the diagonal preconditioner in HiZOO may
+provide only limited additional information relative to a scalar scaling factor. When enlarging αt, we encounter certain
+training instabilities. The updates become extremely noisy in magnitude, and as shown in Figure 8 in [9], the loss
+increases when αt is larger than 10−6.
+Moreover, we examine the ground-truth Hessian in Figure 1a: most diagonal entries are near zero while a small fraction
+dominate in magnitude1. In fact, since most entries of the true diagonal Hessian are near zero, a small perturbation
+1This structure is also observed for the eigenvalues of the Hessian [31, 32].
+3
+
+
+on the estimated entry σi can result in a substantial change in σ−1
+i
+. This inherent structure poses an essential stability
+issue in approximating diagonal Hessian not only for HiZOO but also for other precondition methods. For example,
+beyond ZO optimizer, Sophia [11] also uses diagonal Hessian estimation. For stability, it utilizes clipping to upper
+bound the update magnitudes, where the reported clip rates can exceed 60%. For HiZOO, as shown in Figure 1c, when
+αt = 10−6, due to the unstable diagonal Hessian estimate, optimization becomes numerically unstable and encounters
+loss explosion in our setting. To ensure stability, HiZOO has to take very small EMA coefficient and conservative
+initialization (e.g., initialized as 1), which results in the coarse approximation and yields only partial acceleration.
+4
+Our Method
+4.1
+Motivation
+While diagonal preconditioning struggles to capture accurate Hessian information, another important factor in opti-
+mization - the stepsize - has received relatively less attention in the zeroth-order setting. In the first-order literature it
+has been shown that a single stepsize can effectively incorporate second-order information and accelerate convergence
+[29, 30]. The main idea is to choose a stepsize that is (locally) optimal along the current descent direction. Specifically,
+for a fixed descent direction z ∈Rd, consider the one-dimensional subproblem
+min
+η
+L(θ −ηz).
+(1)
+Approximating L by its second-order Taylor expansion around θ gives
+L(θ −ηz) ≈L(θ) −η⟨z, ∇L(θ)⟩+ 1
+2η2 z⊤∇2L(θ)z.
+(2)
+Minimizing the quadratic right-hand side yields the locally optimal stepsize
+η⋆=
+⟨z, ∇L(θ)⟩
+z⊤∇2L(θ)z.
+(3)
+Motivated by this stepsize-centric view, we aim to obtain a robust, low-memory estimate of the directional second
+derivative
+˜σt :=
+∂2
+∂µ2 L(θt + µzt)
+
+µ=0
+= z⊤
+t ∇2L(θt) zt,
+(4)
+and use it as a curvature-aware stepsize scaling factor. Note that Ez[˜σt] = tr(∇2L(θt)) when E[zz⊤] = Id. Con-
+sequently, ˜σt can be regarded as an aggregate measure of the diagonal Hessian, which is less sensitive to noise in
+individual coordinates compared to the diagonal Hessian estimator.
+4.2
+Gauss-Newton Stepsized ZO
+In practice, inspired by PseuZO [22], we further exploit the composite structure of L = g ◦h to approximate ˜σt in
+Eq. (4). Writing h = h(θt) and letting Jh(θt) denote the Jacobian of h at θt, a straightforward application of the chain
+rule yields
+˜σt =
+ Jh(θt)zt
+⊤∇2g
+ h
+  Jh(θt)zt
+
++
+m
+X
+i=1
+∂g
+∂hi
+ h
+
+z⊤
+t ∇2hi(θt) zt,
+(5)
+where ∇2hi(θt) is the Hessian of the i-th output coordinate of h. The first term is the Gauss-Newton quadratic form
+along zt and often dominates Hessian [33]. So we only estimate the first term and neglect the second term. For more
+empirical evidence, please refer to Appendix B.5.
+To compute the Gauss-Newton term efficiently, we first form the finite-difference output increment
+∆ot := h(θt + µzt) −h(θt)
+µ
+≈Jh(θt)zt.
+Then the Gauss-Newton scalar can be approximated by ∆o⊤
+t ∇2g(h)∆ot. Crucially, ∇2g(h) ∆ot can be obtained by
+automatic differentiation restricted to the outer loss g:
+∇2g(h) ∆ot = ∂
+∂h
+ ∂
+∂hg(h) · detach(∆ot)
+
+.
+Thus the Gauss-Newton term can be computed by (i) evaluating h(θt + µzt) and h(θt) to obtain ∆ot, (ii) computing
+∇g(h) and the scalar ϕ = ∇hg(h)⊤∆ot, and (iii) backpropagating ϕ through g while treating ∆ot as a constant vector
+4
+
+
+Algorithm 1 GaNsZO
+Require: Parameters θ, loss L, network h, outer loss g, steps T, µ, η, α, σ0 = 1, distribution D
+1: for t = 0, . . . , T −1 do
+2:
+Sample batch B and seed s
+(A) Two forward evaluations
+3:
+Compute h ←h(θ; B), l ←L(θ; B); perturb θ ←PerturbParameters(θ, µ, s)
+4:
+Compute h+ ←h(θ; B), l+ ←L(θ; B); restore θ ←PerturbParameters(θ, −µ, s)
+5:
+Form ∆o ←(h+ −h)/µ
+(B) Gauss-Newton directional curvature
+6:
+gh ←∇hg(h); ∆odet ←detach(∆o)
+7:
+ϕ ←gh · ∆odet; u ←∇hϕ
+8:
+ˆσ ←∆o⊤u
+(C) Smoothing & ZO gradient & update
+9:
+σ ←(1 −α)σ + α ˆσ
+10:
+Reset random number generator with seed s; sample z ∼D; ˆg ←l+ −l
+µ
+z
+11:
+θ ←θ −η σ−1ˆg
+Function PerturbParameters(θ, µ, s):
+12:
+Reset random number generator with seed s
+13:
+Sample z ∼D
+(e.g., Gaussian or Rademacher)
+14:
+θ ←θ + µz
+15:
+return θ
+16: end for
+to obtain ∇hϕ = ∇2g(h) ∆ot. The final quadratic form is then ˆσt = ∆o⊤
+t ∇2g(h) ∆ot. This procedure requires only
+two forward passes of the network plus two cheap auto-diff passes through the outer g, and negligible extra memory of
+the storage of the activation at the output of h. The scalar scaling factor can also be updated through EMA to enhance
+stability, i.e.,
+σt+1 = (1 −αt)σt + αtˆσt.
+(6)
+The overall algorithm is summarized in Algorithm 1. More discussions are provided in Appendix D.
+4.3
+Theoretical analysis
+This section establishes the convergence of the proposed GaNsZO under mild assumptions. For simplicity we study
+the limiting case µ →0 of Algorithm 1, and clip σt−1 to [c0, c1] prior to the EMA step in theoretical analysis, based
+on the experimental observation that σt remains stable. We assume that the eigenvalues of the Hessian matrix decay
+rapidly and employ the effective dimension deff ≈supθ
+tr(∇2L(θ))
+L1
+≪d to characterize the convergence rate, where
+L1 = ∥∇2L(θ)∥op denotes the smoothness constant. Furthermore, the stochastic noise in gradients and Hessians
+induced by the batch B is assumed to be bounded. The complete set of assumptions is detailed in Appendix C.
+Theorem 4.1 provides the convergence rate of the proposed algorithm ignoring constants. The formal statement and
+proof is presented in Appendix C.
+Theorem 4.1 (Informal). Under the assumptions specified in Appendix C, the proposed algorithm finds an ϵ-stationary
+point in O
+
+deff · max
+n
+∆L1
+ϵ2 , δL1σ2
+ϵ4
+o
+iterations, where deff is the effective dimension.
+5
+Experiments
+Overview.
+We evaluate GaNsZO on autoregressive LLMs including OPT series and Llama3.1-8B across classification,
+multiple-choice, and generation benchmarks on GLUE and SuperGLUE data. We compare GaNsZO to MeZO, HiZOO
+and standard first-order fine-tuning baselines, and report accuracy, memory usage, and wall-clock training time.
+Empirically, GaNsZO achieves higher accuracy and faster convergence than HiZOO and MeZO, while reducing
+memory use by over 40% relative to HiZOO and incurring only marginal additional memory compared to MeZO. We
+also demonstrate GaNsZO’s compatibility and superiority with PEFT methods (LoRA and prefix-tuning). Furthermore,
+we also evaluate the robustness of GaNsZO to different perturbation distributions (Gaussian, Rademacher) and structured
+low-rank directions, demonstrating the potential to combine it with other ZO distribution-based algorithms, such as
+DAP [34] and LOZO [35]. Finally we perform ablations on the EMA coefficient and alternative g and h splits to
+validate the stability and effectiveness of GaNsZO.
+5
+
+
+Table 1: Evaluation on OPT-1.3B and Llama3.1-8B using 1,024 training and 512 validation samples per task (for WSC,
+CB and COPA we reserve 100 validation samples and use the remainder for training). With the exception of the DROP
+task, where f1 is used, all other figures refer to accuracy (%). Each model block lists zeroth-order (ZO) methods first,
+followed by the first-order (FO) baseline separated by a rule. Bold entries indicate the best score among ZO methods;
+FO rows are provided for reference. Detailed results with std are in Appendix B.1.
+Model
+Method
+SST-2
+RTE
+CB
+BoolQ
+WSC
+WiC
+MultiRC
+COPA
+ReCoRD
+DROP
+AVG
+Task type
+classification
+multiple choice
+generation
+OPT-1.3B
+MeZO
+88.8
+62.2
+68.4
+63.5
+58.6
+57.9
+56.2
+74.3
+71.2
+22.1
+62.3
+HiZOO
+89.6
+62.0
+69.0
+63.1
+60.2
+59.2
+58.1
+73.7
+71.6
+22.5
+62.9
+GaNsZOα=1
+90.8
+62.4
+70.2
+64.7
+59.0
+59.7
+59.1
+75.3
+72.2
+24.8
+63.8
+GaNsZO
+91.2
+63.3
+70.2
+64.0
+58.4
+60.1
+59.4
+76.0
+72.0
+24.8
+63.9
+FO-Adam
+93.0
+68.3
+70.8
+69.4
+63.2
+63.0
+61.3
+76.7
+71.7
+26.6
+66.4
+Llama3.1-8B
+MeZO
+90.9
+71.7
+70.2
+78.6
+61.2
+57.5
+75.2
+88.7
+84.8
+60.2
+73.9
+HiZOO-L
+90.9
+71.8
+70.8
+77.9
+60.5
+57.4
+75.1
+89.3
+84.8
+58.5
+73.7
+GaNsZOα=1
+93.2
+76.8
+72.0
+82.7
+61.9
+57.3
+79.5
+87.0
+85.1
+60.4
+75.6
+GaNsZO
+93.7
+77.0
+70.8
+83.4
+61.5
+58.7
+80.3
+88.7
+85.2
+60.8
+76.0
+FO-Adam
+94.6
+87.7
+87.3
+86.1
+63.4
+70.4
+80.7
+87.7
+85.3
+65.8
+80.9
+0
+10000
+20000
+30000
+40000
+50000
+60000
+Forward Passes
+0.2
+0.4
+0.6
+0.8
+1.0
+Loss
+5.0×
+GaNsZO
+MeZO
+HiZOO
+(a) Training loss versus forward passes on SST-2.
+0
+10000
+20000
+30000
+40000
+50000
+60000
+Forward Passes
+0.4
+0.5
+0.6
+0.7
+0.8
+0.9
+1.0
+1.1
+Loss
+4.9×
+GaNsZO
+MeZO
+HiZOO
+(b) Training loss versus forward passes on CB.
+Figure 2: Training loss versus forward passes on OPT-1.3B for (a) SST-2 and (b) CB, comparing MeZO, HiZOO and
+GaNsZO. GaNsZO reaches the same losses with fewer forward passes than the baselines.
+Setup.
+We implement MeZO, HiZOO, LOZO and our GaNsZO algorithm on top of the MeZO codebase to ensure
+a consistent training pipeline (identical data loading, prompt templates, batching, and evaluation). We finetune
+autoregressive LLMs (OPT series and Llama3.1-8B) on task suites derived from GLUE and SuperGLUE, using the
+same prompt templates as in the MeZO experiments. Unless stated otherwise, each experiment is trained for 20K steps
+with evaluations every 2K steps. For the primary experiments we use a batch size of 16 and, for controlled comparisons,
+operate on fixed random subsets of the data (1,024 examples for training and 512 for validation), with the same subsets
+reused across methods. Hyperparameters (learning rate η and ZO step size µ) are selected via a small grid search on the
+validation split. Additional details are provided in Appendix A.
+5.1
+Auto-Regressive Model Performance
+We perform experiments on OPT-1.3B and Llama3.1-8B models on classification, multiple choice, and generation
+tasks. We also conduct experiments on Roberta-large in Appendix B. Specifically, we implement two versions of
+GaNsZO: the default GaNsZO with EMA smoothing and GaNsZOα=1 (no EMA) and compare them to MeZO, HiZOO
+(HiZOO-L for Llama3.1-8B to avoid OOM), and first-order fine-tuning baselines. Unless otherwise specified, we use
+Gaussian perturbations as the default noise distribution. Table 1 reports task-level and average accuracies. Detailed
+results with standard deviation over multiple seeds are provided in Appendix B.1 due to page limit. GaNsZO attains
+the highest average accuracy and outperforms MeZO and HiZOO on the majority of tasks. Notably, even without
+EMA operation, the EMA-free variant GaNsZOα=1 still outperforms the baselines in many settings, indicating that
+our directional curvature estimator is inherently robust. Adding EMA further reduces run-to-run variance and offers
+6
+
+
+Model
+Algorithm
+SST-2
+WIC
+COPA
+OPT-1.3B
+MeZO
+0.15s
+0.17s
+0.12s
+HiZOO
+0.30s
+0.34s
+0.25s
+HiZOO-L
+0.33s
+0.37s
+0.28s
+GaNsZO
+0.16s
+0.18s
+0.13s
+Llama3.1-8B
+MeZO
+0.73s
+0.85s
+0.56s
+HiZOO
+1.52s
+1.70s
+1.23s
+HiZOO-L
+1.62s
+1.80s
+1.33s
+GaNsZO
+0.73s
+0.85s
+0.56s
+Table 2: Per-iteration wall-clock time (seconds) for
+different models and training methods on a single
+NVIDIA 5880 (48 GiB). All methods use batch size 16.
+The reported time is averaged over 100 steps.
+opt1.3b
+opt2.7b
+opt6.7b
+llama3.1-8B
+0
+10
+20
+30
+40
+50
+Memory Usage (GiB)
+4.1
+6.8
+14.8
+20.6
+7.3
+13.0
+29.4
+38.4
+4.6
+7.7
+16.6
+23.4
+4.4
+7.4
+16.0
+21.9
+27.1
+38.3
+>48.0
+>48.0
+Memory Limit (48.0 GiB)
+MeZO
+HiZOO
+HiZOO-L
+GaNsZO
+FO
+Figure 3: Peak GPU memory usage (GiB) on the MultiRC
+task (average input length ≈400 tokens) for a range of model
+scales. We compare zeroth-order methods (MeZO, HiZOO,
+GaNsZO) and first-order (FO) Adam; all runs use batch size
+1. Bars indicate measured peak memory per method, where
+FO-Adam for OPT-6.7B and Llama3.1-8B exceed the 48 GiB
+device limit.
+additional improvement. Furthermore, GaNsZO exhibits significantly faster convergence when measured in terms of
+forward-pass efficiency. As shown in Figure 2, on SST-2 and CB, GaNsZO reaches the same training loss using up to
+5.0× fewer forward passes than MeZO and HiZOO. We additionally measure the time-to-target: the total wall-clock
+training time each method requires to first reach a common target loss (MeZO’s final smoothed training loss), obtained
+by combining the per-iteration runtime with the iteration at which the target is first attained. This provides a direct,
+end-to-end view of optimization efficiency. As detailed in Appendix B.4, GaNsZO reaches the target substantially
+faster than the baselines, yielding a geometric-mean speedup of roughly 6× over HiZOO on OPT-1.3B and 4.5× over
+HiZOO-L on Llama-3.1-8B.
+5.2
+Memory Overhead Comparison
+Next, we compare the peak GPU memory usage of GaNsZO, HiZOO, HiZOO-L, MeZO and FO-Adam on MultiRC
+task on OPT series and Llama3.1-8B models. Results are shown in Figure 3. As expected, full backprop (FO-Adam)
+incurs substantially higher memory because it has to retain activations and the full computation graph. Among ZO
+algorithms, GaNsZO uses considerably less memory than HiZOO (and even less than HiZOO-L in our measurements)
+because it does not maintain an O(d) diagonal curvature state. Compared to MeZO, GaNsZO incurs only marginal
+additional memory, primarily for storing output-layer activations needed to compute the Gauss-Newton quadratic
+form; this overhead is small across model scales. These results confirm GaNsZO’s memory-efficiency advantage while
+delivering the performance improvements reported in Section 5.1. For a more detailed breakdown of the autodiff
+memory (and computation) overhead, please see Appendix B.3.
+5.3
+Wall Clock Time Comparison
+We measure the wall-clock time on identical hardware and implementation settings and report per-iteration time in
+Table 2. GaNsZO’s per-iteration time is nearly identical to that of MeZO since GaNsZO requires only two forward
+evaluations for gradient estimation and a lightweight backprop through the top layer (the scalar stepsize adds negligible
+overhead). By contrast, HiZOO and HiZOO-L incur noticeably higher per-iteration costs because they require three
+forward passes per iteration to form diagonal curvature estimates. HiZOO-L further increases cost through extra
+low-rank estimator processing. Combining these with the convergence curves (Figure 2), it suggests that GaNsZO
+yields a substantial reduction in total wall-clock training time to reach a given training loss.
+5.4
+Compatible with PEFT Methods
+Parameter-efficient fine-tuning (PEFT) methods reduce the number of trainable parameters and pair naturally with
+zeroth-order optimization. To evaluate compatibility, we apply GaNsZO, MeZO and HiZOO to PEFT settings (LoRA
+and prefix-tuning) on OPT-1.3B and report task performance in Table 3. The results show that GaNsZO integrates
+seamlessly with both PEFT mechanisms and yields consistently higher average task accuracy than the ZO baselines
+under the same PEFT configurations. In particular, GaNsZO with LoRA achieves the best average performance in our
+runs, while GaNsZO with prefix-tuning also improves over MeZO and HiZOO on most tasks.
+7
+
+
+Table 3: Experiments on OPT-1.3B comparing PEFT methods (prefix, LoRA), alternative perturbation distributions
+(Rademacher), and structural update assumption (LOZO). The bold entry denotes the best score within that sub-block.
+“LOZO w/ GaNsZO” indicates applying GaNsZO’s step-sizing inside the LOZO low-rank perturbation framework.
+Task
+SST-2
+RTE
+CB
+BoolQ
+WSC
+WIC
+MultiRC
+COPA
+ReCoRD
+DROP
+AVG
+Task type
+classification
+multiple choice
+generation
+MeZO (prefix)
+88.7
+64.6
+69.6
+64.4
+57.7
+57.9
+56.5
+72.0
+70.3
+22.9
+62.5
+HiZOO (prefix)
+88.7
+65.0
+69.6
+63.6
+54.8
+57.5
+54.5
+72.0
+70.2
+21.7
+61.8
+GaNsZO (prefix)
+90.8
+65.0
+71.5
+63.8
+59.6
+57.7
+56.5
+72.0
+70.8
+23.6
+63.1
+MeZO (LoRA)
+88.5
+59.9
+69.6
+63.0
+54.8
+58.2
+58.2
+76.0
+70.6
+23.2
+62.2
+HiZOO (LoRA)
+88.5
+64.6
+69.6
+63.1
+54.8
+60.6
+58.2
+76.0
+72.5
+23.1
+63.1
+GaNsZO (LoRA)
+90.4
+63.7
+73.4
+62.8
+57.7
+59.2
+58.2
+77.0
+71.7
+24.1
+63.8
+MeZO (Rademacher)
+86.6
+61.3
+67.8
+62.6
+58.7
+53.6
+58.4
+75.0
+70.6
+22.5
+61.7
+HiZOO (Rademacher)
+87.1
+61.5
+67.8
+61.4
+54.8
+57.4
+59.4
+74.0
+70.8
+23.1
+61.7
+GaNsZO (Rademacher)
+90.1
+61.8
+67.8
+63.2
+58.7
+56.6
+59.4
+75.0
+72.3
+25.4
+63.0
+LOZO
+90.4
+61.3
+67.8
+60.8
+56.7
+55.1
+58.6
+73.0
+71.2
+21.9
+61.7
+LOZO w/ GaNsZO
+91.2
+61.0
+67.8
+64.9
+58.7
+57.2
+59.2
+73.0
+70.6
+24.6
+62.8
+5.5
+Robustness across Perturbation Distributions and Low-Rank Directions
+We further exmaine GaNsZO’s potential to combine with other ZO algorithms as a learning rate scheduler. Specifically,
+we evaluate GaNsZO under different perturbation distributions (Rademacher; the default is Gaussian) and under
+structured, low-rank perturbations inspired by LOZO. Rademacher perturbation, which takes values ±1 with equal
+probability, offers a computationally efficient alternative to Gaussian noise, particularly in hardware-accelerated settings.
+Under Rademacher perturbation, GaNsZO maintains or improves its gains over MeZO and HiZOO (see the Rademacher
+block in Table 3) on OPT-1.3B model, showing its robustness and potential to be utilized in other settings. More details
+are provided in Appendix A.
+Additional, we evaluate GaNsZO under the setting of LOZO to examine the effectiveness under structural perturbation
+assumption. LOZO samples low-rank perturbations by decomposing matrix-shaped perturbations as z = UV⊤with
+U ∈Rm×r, V ∈Rn×r (with r ≪m, n), which better aligns with low-rank gradient structure. Because GaNsZO
+treats the curvature estimate as a stepsize scaling factor, it can be applied directly on top of LOZO. Table 3 reports that
+combining GaNsZO with LOZO improves average accuracy and convergence speed relative to LOZO alone. These
+results demonstrate GaNsZO’s flexibility as a lightweight, distribution-agnostic curvature-aware scheduler.
+5.6
+Analysis and Ablations
+Behavior of the Curvature Scalar.
+We examine the evolution of the curvature scalar σt and the corresponding
+effective learning rate η/σt during training. Figure 4a and 4b shows these quantities during training of OPT-1.3B on
+SST-2. We observe that σt exhibits some fluctuations over iterations, as it inherently depends on the stochastic sampling.
+However, it is noted that σt exhibits substantially lower variance than HiZOO: over 10k training iterations, the ratio
+maxt σt/ mint σt ≈8 for OPT-1.3B under EMA 0.9, while the HiZOO estimator shows much larger variation across
+coordinates under EMA 10−6, with maxi ht,i/ mini ht,i ≈60 (Figure 1c). The corresponding effective learning rate
+also exhibits a relatively smooth decay trend. More experiments are provided in Appendix B.6.
+Learning rate scheduler comparison.
+Figure 4b shows that the effective learning rate of GaNsZO, generally
+decreases over training. This motivated us to test how much of the observed improvement could be reproduced by
+applying a prespecified decay schedule to MeZO. In MeZO, the learning rate directly scales the estimated directional
+derivative multiplying the sampled perturbation, so changing its schedule can substantially affect the update magnitude
+even when the gradient estimator is unchanged. In Table 4, as expected, empirical linear and cosine decay both improve
+the average score over constant-rate MeZO. The scheduled MeZO results confirm that LR decay is effective. GaNsZO
+achieves a higher average score by producing a naturally decaying effective LR through online curvature estimates,
+without requiring a separate scheduler or its schedule-specific hyperparameters.
+Ablations on EMA coefficients.
+As shown in Table 1, GaNsZOα=1 achieves better average accuracy than MeZO and
+HiZOO. To further assess robustness, we sweep the EMA coefficient α across a broad range and report performance
+on representative tasks (SST-2 on Llama3.1-8B and DROP on OPT-1.3B). Figure 4c plots per-task performance as a
+function of α. Note that α = 1 corresponds to the EMA-free variant, while α = 0 freezes the scalar (no update). As
+8
+
+
+0
+2500 5000 7500 1000012500150001750020000
+Step
+10000
+20000
+30000
+40000
+50000
+60000
+70000
+80000
+= 0.2
+max = 5.5e4 for
+= 0.2
+min = 1.2e4 for
+= 0.2
+= 0.9
+max = 8.1e4 for
+= 0.9
+min = 1.1e4 for
+= 0.9
+(a) Dynamics of σt.
+0
+2500
+5000
+7500 10000 12500 15000 17500 20000
+Step
+0.2
+0.4
+0.6
+0.8
+1.0
+lreff
+1e
+6
+lreff (
+= 0.2)
+lreff (
+= 0.9)
+(b) Effective LR of GaNsZO.
+0.0001
+0.0010
+0.01
+0.10
+0.50
+0.80
+0.90
+0.99
+1
+EMA Coefficient (α)
+-20.0
+0.0
+20.0
+22.0
+40.0
+60.0
+80.0
+88.2
+100.0
+Accuracy (%)
+No EMA (α=1)
+SST2
+DROP
+SST2 (MeZO)
+DROP (MeZO)
+(c) Performance vs. α
+Figure 4: (Left) Evolution of σt in GaNsZO under different EMA coefficient α. (Middle) Evolution of the effective LR
+of GaNsZO for the same settings. (Right) Task performance on SST-2 (Llama3.1-8B) and DROP (OPT-1.3B) for 10k
+steps across α ∈[10−4, 1].
+Table 4: Learning-rate scheduling vs. curvature-based step scaling on OPT-1.3B (10 tasks, 3-seed mean). All MeZO
+arms share peak lr 10−6 decayed to 0.1× over 20k steps; GaNsZO uses α=0.9 and is quoted from Table 1. DROP is
+F1, others accuracy. Detailed results with std are in Appendix B.1.
+Method
+SST-2
+RTE
+CB
+BoolQ
+WSC
+WiC
+MultiRC
+COPA
+ReCoRD
+DROP
+AVG
+MeZO (const)
+88.8
+62.2
+68.4
+63.5
+58.6
+57.9
+56.2
+74.3
+71.2
+22.1
+62.3
++ linear
+89.9
+62.7
+69.6
+64.3
+58.3
+60.1
+59.6
+73.7
+71.0
+23.4
+63.3
++ cosine
+89.8
+62.5
+70.2
+64.1
+57.4
+60.8
+59.0
+73.3
+71.2
+23.6
+63.2
+GaNsZO (α=0.9)
+91.2
+63.3
+70.2
+64.0
+58.4
+60.1
+59.4
+76.0
+72.0
+24.8
+63.9
+long as α lies within a wide practical range (e.g., [0.1, 1]), GaNsZO remains stable and consistently outperforms MeZO.
+This range is substantially less restrictive than the small decay values required by HiZOO. This corroborates that our
+directional curvature estimator is both low-variance and robust in practice, simplifying hyperparameter tuning for real
+tasks.
+6
+Conclusions
+We present GaNsZO, a memory- and computation-efficient ZO optimizer that uses a scalar formed from the directional
+Gauss–Newton quadratic form to scale stepsize. GaNsZO eliminates the need to store O(d) diagonal curvature state and
+reduces per-iteration forward evaluations, yielding faster convergence and substantially lower memory and wall-clock
+cost than existing Hessian-informed ZO baselines. Future directions include a more accurate Hessian approximation,
+combining GaNsZO with quantization or other system optimizations, and a deeper theoretical analysis of estimator
+variance and convergence.
+Reproducibility statement
+Our source code, including the optimizer implementations and the training and evaluation scripts, is available at
+https://github.com/YangBigMn/GaNsZO.
+References
+[1] C. Raffel, N. Shazeer, A. Roberts, K. Lee, S. Narang, M. Matena, Y. Zhou, W. Li, and P. J. Liu, “Exploring the
+limits of transfer learning with a unified text-to-text transformer,” Journal of Machine Learning Research, 2020.
+[2] D. P. Kingma and J. Ba, “Adam: A method for stochastic optimization,” in International Conference on Learning
+Representations, 2015.
+[3] I. Loshchilov and F. Hutter, “Decoupled weight decay regularization,” in International Conference on Learning
+Representations, 2019.
+[4] E. J. Hu, Y. Shen, P. Wallis, Z. Allen-Zhu, Y. Li, S. Wang, L. Wang, and W. Chen, “LoRA: Low-rank adaptation
+of large language models,” in International Conference on Learning Representations, 2022.
+9
+
+
+[5] N. Ding, Y. Qin, G. Yang, F. Wei, Z. Yang, Y. Su, S. Hu, Y. Chen, C.-M. Chan, W. Chen et al., “Parameter-efficient
+fine-tuning of large-scale pre-trained language models,” Nature Machine Intelligence, 2023.
+[6] J. Zhao, Z. Zhang, B. Chen, Z. Wang, A. Anandkumar, and Y. Tian, “GaLore: Memory-efficient LLM training by
+gradient low-rank projection,” in International Conference on Machine Learning, 2024.
+[7] Y. Nesterov and V. Spokoiny, “Random gradient-free minimization of convex functions,” Foundations of Compu-
+tational Mathematics, 2017.
+[8] S. Malladi, T. Gao, E. Nichani, A. Damian, J. D. Lee, D. Chen, and S. Arora, “Fine-tuning language models with
+just forward passes,” Advances in Neural Information Processing Systems, 2023.
+[9] Y. Zhao, S. Dang, H. Ye, G. Dai, Y. Qian, and I. W. Tsang, “Second-order fine-tuning without pain for LLMs: A
+Hessian informed zeroth-order optimizer,” in International Conference on Learning Representations, 2025.
+[10] H. Zhao, J. Li, Y. Pan, S. Liang, X. Yang, F. Dou, T. Liu, and J. Lu, “Helene: Hessian layer-wise clipping and
+gradient annealing for accelerating fine-tuning LLM with zeroth-order optimization,” in Conference on Empirical
+Methods in Natural Language Processing, 2025.
+[11] H. Liu, Z. Li, D. L. W. Hall, P. Liang, and T. Ma, “Sophia: A scalable stochastic second-order optimizer for
+language model pre-training,” in International Conference on Learning Representations, 2024.
+[12] N. Houlsby, A. Giurgiu, S. Jastrzebski, B. Morrone, Q. De Laroussilhe, A. Gesmundo, M. Attariyan, and S. Gelly,
+“Parameter-efficient transfer learning for nlp,” in International Conference on Machine Learning, 2019.
+[13] B. Lester, R. Al-Rfou, and N. Constant, “The power of scale for parameter-efficient prompt tuning,” in Conference
+on Empirical Methods in Natural Language Processing, 2021.
+[14] X. L. Li and P. Liang, “Prefix-tuning: Optimizing continuous prompts for generation,” in Annual Meeting of the
+Association for Computational Linguistics and the 11th International Joint Conference on Natural Language
+Processing, 2021.
+[15] Y. He, P. Li, Y. Hu, C. Chen, and K. Yuan, “Subspace optimization for large language models with convergence
+guarantees,” in International Conference on Machine Learning, 2025.
+[16] P.-Y. Chen, H. Zhang, Y. Sharma, J. Yi, and C.-J. Hsieh, “Zoo: Zeroth order optimization based black-box
+attacks to deep neural networks without training substitute models,” in Proceedings of the 10th ACM Workshop on
+Artificial Intelligence and Security, 2017.
+[17] A. Ilyas, L. Engstrom, A. Athalye, and J. Lin, “Black-box adversarial attacks with limited queries and information,”
+in International Conference on Machine Learning, 2018.
+[18] X. Wang, W. Guo, J. Su, X. Yang, and J. Yan, “Zarts: On zero-order optimization for neural architecture search,”
+Advances in Neural Information Processing Systems, 2022.
+[19] A. Vemula, W. Sun, and J. Bagnell, “Contrasting exploration in parameter and action space: A zeroth-order
+optimization perspective,” in International Conference on Artificial Intelligence and Statistics, 2019.
+[20] S. Jiang, Q. Chen, Y. Pan, Y. Xiang, Y. Lin, X. Wu, C. Liu, and X. Song, “Zo-Adamu optimizer: Adapting
+perturbation by the momentum and uncertainty in zeroth-order optimization,” in AAAI Conference on Artificial
+Intelligence, 2024.
+[21] T. Gautam, Y. Park, H. Zhou, P. Raman, and W. Ha, “Variance-reduced zeroth-order methods for fine-tuning
+language models,” in International Conference on Machine Learning, 2024.
+[22] P. Yue, X. Yang, M. Xiao, and Z. Lin, “PseuZO: Pseudo-zeroth-order algorithm for training deep neural networks,”
+in Conference on Neural Information Processing Systems, 2025.
+[23] H. Seung, J. Lee, and H. Ko, “Low-rank curvature for zeroth-order optimization in LLM fine-tuning,” in AAAI
+Conference on Artificial Intelligence, 2026.
+[24] Z. Yu, Y. Cheng, L. Ding, X. Tian, L. Shen, and D. Tao, “Memory efficient block coordinate descent method for
+forward-only second-order finetuning of LLM models,” OpenReview preprint, 2025.
+[25] J. Martens and R. Grosse, “Optimizing neural networks with Kronecker-factored approximate curvature,” in
+International Conference on Machine Learning, 2015.
+[26] L. Zhang, S. Shi, and B. Li, “Eva: Practical second-order optimization with Kronecker-vectorized approximation,”
+in International Conference on Learning Representations, 2023.
+[27] Z. Yao, A. Gholami, S. Shen, M. Mustafa, K. Keutzer, and M. Mahoney, “AdaHessian: An adaptive second order
+optimizer for machine learning,” in AAAI conference on artificial intelligence, 2021.
+10
+
+
+[28] M. Jahani, S. Rusakov, Z. Shi, P. Richtárik, M. W. Mahoney, and M. Takác, “Doubly adaptive scaled algorithm for
+machine learning using second-order information,” in International Conference on Learning Representations,
+2022.
+[29] T. Schaul, S. Zhang, and Y. LeCun, “No more pesky learning rates,” in International Conference on Machine
+Learning, 2013.
+[30] G. Yehudai, A. Cohen, A. Daniely, Y. Drori, T. Koren, and M. Schain, “Locally optimal descent for dynamic
+stepsize scheduling,” ArXiv preprint arXiv:2311.13877, 2023.
+[31] L. Sagun, L. Bottou, and Y. LeCun, “Eigenvalues of the Hessian in deep learning: Singularity and beyond,” ArXiv
+preprint arXiv:1611.07476, 2016.
+[32] L. Wu, Z. Zhu et al., “Towards understanding generalization of deep learning: Perspective of loss landscapes,”
+ArXiv preprint arXiv:1706.10239, 2017.
+[33] A. R. Sankar, Y. Khasbage, R. Vigneswaran, and V. N. Balasubramanian, “A deeper look at the Hessian eigenspec-
+trum of deep neural networks and its applications to regularization,” in Proceedings of the AAAI Conference on
+Artificial Intelligence, 2021.
+[34] S. Ma and H. Huang, “Revisiting zeroth-order optimization: Minimum-variance two-point estimators and
+directionally aligned perturbations,” in International Conference on Learning Representations, 2025.
+[35] Y. Chen, Y. Zhang, L. Cao, K. Yuan, and Z. Wen, “Enhancing zeroth-order fine-tuning for language models with
+low-rank structures,” in International Conference on Learning Representations, 2025.
+[36] A. Wang, A. Singh, J. Michael, F. Hill, O. Levy, and S. Bowman, “GLUE: A multi-task benchmark and analysis
+platform for natural language understanding,” in Proceedings of the 2018 EMNLP workshop BlackboxNLP:
+Analyzing and interpreting neural networks for NLP, 2018.
+[37] A. Wang, Y. Pruksachatkun, N. Nangia, A. Singh, J. Michael, F. Hill, O. Levy, and S. Bowman, “SuperGLUE:
+A stickier benchmark for general-purpose language understanding systems,” Advances in Neural Information
+Processing Systems, 2019.
+[38] R. Socher, A. Perelygin, J. Wu, J. Chuang, C. D. Manning, A. Y. Ng, and C. Potts, “Recursive deep models for
+semantic compositionality over a sentiment treebank,” in Conference on Empirical Methods in Natural Language
+Processing, 2013.
+[39] I. Dagan, O. Glickman, and B. Magnini, “The pascal recognising textual entailment challenge,” in Machine
+Learning Challenges Workshop, 2005.
+[40] M.-C. De Marneffe, M. Simons, and J. Tonhauser, “The commitmentbank: Investigating projection in naturally
+occurring discourse,” in proceedings of Sinn und Bedeutung, 2019.
+[41] C. Clark, K. Lee, M. Chang, T. Kwiatkowski, M. Collins, and K. Toutanova, “BoolQ: Exploring the surprising
+difficulty of natural yes/no questions,” in Conference of the North American Chapter of the Association for
+Computational Linguistics: Human Language Technologies, 2019.
+[42] H. J. Levesque, E. Davis, and L. Morgenstern, “The Winograd schema challenge.” KR, 2012.
+[43] M. T. Pilehvar and J. Camacho-Collados, “WiC: the word-in-context dataset for evaluating context-sensitive
+meaning representations,” in Conference of the North American Chapter of the Association for Computational
+Linguistics: Human Language Technologies, 2019.
+[44] D. Khashabi, S. Chaturvedi, M. Roth, S. Upadhyay, and D. Roth, “Looking beyond the surface: A challenge
+set for reading comprehension over multiple sentences,” in Conference of the North American Chapter of the
+Association for Computational Linguistics: Human Language Technologies, 2018.
+[45] M. Roemmele, C. A. Bejan, and A. S. Gordon, “Choice of plausible alternatives: An evaluation of commonsense
+causal reasoning.” in AAAI Spring Symposium: Logical Formalizations of Commonsense Reasoning, 2011.
+[46] S. Zhang, X. Liu, J. Liu, J. Gao, K. Duh, and B. Van Durme, “Record: Bridging the gap between human and
+machine commonsense reading comprehension,” ArXiv preprint arXiv:1810.12885, 2018.
+[47] D. Dua, Y. Wang, P. Dasigi, G. Stanovsky, S. Singh, and M. Gardner, “DROP: A reading comprehension benchmark
+requiring discrete reasoning over paragraphs,” arXiv preprint arXiv:1903.00161, 2019.
+[48] S. Dang, Y. Guo, Y. Zhao, H. Ye, X. Zheng, G. Dai, and I. Tsang, “FZOO: Fast zeroth-order optimizer for
+fine-tuning large language models towards adam-scale speed,” arXiv preprint arXiv:2506.09034, 2025.
+[49] Q. Liang, J. Song, Y. Liu, J. Gore, I. Fiete, R. Miikkulainen, and X. Qiu, “The blessing of dimensionality in llm
+fine-tuning: A variance-curvature perspective,” arXiv preprint arXiv:2602.00170, 2026.
+11
+
+
+[50] Q.-Y. Tang, Y. Gu, Y. Cai, M. Sun, P. Li, Z. Xie et al., “Investigating the overlooked hessian structure: From
+CNNs to LLMs,” in International Conference on Machine Learning, 2025.
+[51] H. Ye, Z. Huang, C. Fang, C. J. Li, and T. Zhang, “Hessian-aware zeroth-order optimization for black-box
+adversarial attack,” ArXiv preprint arXiv:1812.11377, 2018.
+12
+
+
+A
+Details of Experiments in Main Text
+Datasets.
+We evaluate on classification, multiple-choice and generative tasks drawn from GLUE and SuperGLUE
+[36, 37]. The individual tasks are SST-2 [38], RTE [39], CB [40], BoolQ [41], WSC [42], WiC [43], MultiRC [44],
+COPA [45], ReCoRD [46] and DROP [47]. For each task, we randomly select 1024 training samples and 512 validation
+samples. For small datasets with very limited examples (WSC, CB and COPA) we reserve 100 examples for validation
+and use the remainder for training. We also adopt the same prompt design approach as MeZO [8], following GPT-3
+and PromptSource with minor modifications. Most experiments are conducted on a single NVIDIA 5880 48GiB GPU,
+while some experiments requiring full finetune are conducted on a single NVIDIA H800 80GiB GPU.
+Hyperparameters.
+Unless otherwise noted, each zeroth-order (ZO) algorithm is trained for 20K optimization steps
+and FO-Adam is trained for 5 epochs. For tokenization, we set a uniform maximum length MAX_LEN = 2048. For
+ZO methods we use a batch size of 16, and for FO-Adam we use the largest batch size that fits the GPU under identical
+system settings. To ensure a fair comparison, hyperparameters such as perturbation length µ and learning rate η are
+selected by a small grid search for each Zeroth-order algorithm. Specifically, for HiZOO and HiZOO-L, we sweep
+Hessian smoothing coefficients and decay factors, and for LOZO we sweep the low-rank dimension r and perturbation
+interval. For GaNsZO we use an EMA coefficient of α = 0.9 by default (ablation in Figure 4c shows that GaNsZO is
+insensitive to α over a wide range). Final hyperparameter settings and search ranges are listed in Table 5.
+Rademacher Distribution and LOZO.
+A Rademacher perturbation z ∈Rd has independent entries taking values
+±1 with equal probability:
+Pr(zi = 1) = Pr(zi = −1) = 1
+2,
+i = 1, . . . , d.
+Rademacher vectors satisfy E[z] = 0 and E[zz⊤] = Id, so standard finite-difference ZO estimators (e.g., SPSA-style or
+two-point quotients) remain asymptotically unbiased in the small-µ limit. There are two complementary motivations
+for considering Rademacher directions. From a theoretical perspective, recent analyses suggest settings in which
+Rademacher perturbations can match or even improve statistical properties of Gaussian probes [34]. From a systems
+perspective, Rademacher sampling is often easier and more hardware-friendly to generate on common ML stacks,
+enabling faster and more memory-efficient implementations in practice [48].
+In our experiments, we evaluate GaNsZO, MeZO and HiZOO using both Gaussian and Rademacher perturbations.
+Empirically, Rademacher perturbations perform slightly worse than Gaussian in our controlled fine-tuning setup (See
+Table 3); however, GaNsZO’s relative advantage over MeZO and HiZOO becomes even more pronounced under
+Rademacher sampling. We do not yet fully characterize the cause of this effect, but the result underscores GaNsZO’s
+practical compatibility with alternative perturbation schemes.
+In LLM training, it has been observed that the gradients of the matrix-shaped parameters demonstrate certain low-
+rankness. To facilitate this inherent property, LOZO (low-rank ZO) [35] replaces dense matrix-shaped perturbations by
+low-rank factors: for a weight matrix W ∈Rm×n, LOZO samples U ∈Rm×r and V ∈Rn×r with r ≪min(m, n)
+and uses the rank-r perturbation UV⊤. The corresponding low-rank finite-difference gradient estimator for the
+collection of weight matrices W := {Wk}K
+k=1 may be written compactly as
+ˆ∇WkL(W) := L
+ {Wk + µUkVk}K
+k=1
+
+−L
+ {Wk −µUkVk}K
+k=1
+
+2µ
+·
+ UkV⊤
+k /rk
+
+.
+(7)
+In order to leverage momentum and reduce memory usage, in practice, LOZO updates V periodically and only samples
+U within each period.
+Importantly, the choice of perturbation distribution or structural updates is orthogonal to our curvature-based scalar
+preconditioner. Empirically (Table 3), combining GaNsZO with Rademacher or LOZO perturbations preserves or
+improves accuracy and convergence speed relative to the corresponding baselines, demonstrating GaNsZO’s versatility
+as a distribution-agnostic, lightweight curvature-aware optimizer.
+B
+Additional Experiments
+B.1
+More Finetune Results
+Complete Results of Table 1.
+We report full experimental results with standard deviations across three random seeds:
+{0, 42, 2026}. For each seeds, we run independent experiments under identical hyperparameter settings and compute the
+mean and standard deviation over seeds. The multi-seed evaluation validates that the improvements of GaNsZO over
+MeZO and HiZOO are consistent and statistically reliable, rather than arising from favorable initialization or stochastic
+effects.
+13
+
+
+Table 5: The hyperparameter grids for OPT-1.3B and Llama3.1-8B; the weight decay is set to zero.
+Experiment
+Hyperparameters
+Values
+MeZO
+Batch size
+16
+Learning rate
+{1e −6, 1e −7}
+µ
+1e −3
+MeZO (prefix)
+Batch size
+16
+Learning rate
+{1e −2, 1e −3}
+µ
+1e −1
+#prefix tokens
+5
+MeZO (LoRA)
+Batch size
+16
+Learning rate
+{1e −4, 5e −5}
+µ
+1e −2
+(r, α)
+(8,16)
+HiZOO, HiZOO-L
+Batch size
+16
+Learning rate
+{1e −6, 1e −7}
+µ
+1e −3
+αHiZOO
+{1e −7, 1e −8}
+HiZOO (prefix)
+Batch size
+16
+Learning rate
+{1e −2, 1e −3}
+µ
+1e −1
+#prefix tokens
+5
+αHiZOO
+{1e −7, 1e −8}
+HiZOO (LoRA)
+Batch size
+16
+Learning rate
+{1e −4, 5e −5}
+µ
+1e −2
+(r, α)
+(8,16)
+αHiZOO
+{1e −7, 1e −8}
+LOZO
+Batch size
+16
+Learning rate
+{1e −6, 1e −7}
+µ
+1e −3
+r
+{1, 2}
+Step interval
+{50, 100}
+GaNsZO
+Batch size
+16
+Learning rate
+{1e −2, 1e −3}
+µ
+1e −3
+αEMA
+0.9
+GaNsZO (prefix)
+Batch size
+16
+Learning rate
+{1e −2, 1e −3}
+µ
+1e −1
+#prefix tokens
+5
+αEMA
+0.9
+GaNsZO (LoRA)
+Batch size
+16
+Learning rate
+{1e −2, 1e −3}
+µ
+1e −2
+(r, α)
+(8,16)
+αEMA
+0.9
+FO-Adam (OPT-1.3B)
+Batch size
+4,8
+Learning rate
+{1e −4, 5e −5}
+FO-Adam+LoRA (Llama3.1-8B)
+Batch size
+1,2
+Learning rate
+{1e −4, 5e −5}
+14
+
+
+Table 6: Complete results with standard deviations of Table 1. All models are run using three random seeds:{0, 42,
+2026}. GaNsZO1 is the abbreviation of GaNsZOα=1.
+Model
+Method
+SST-2
+RTE
+CB
+BoolQ
+WSC
+WiC
+MultiRC
+COPA
+ReCoRD
+DROP
+AVG
+Task type
+classification
+multiple choice
+generation
+OPT-1.3B
+MeZO
+88.8 ± 0.6
+62.2 ± 3.4
+68.4 ± 1.0
+63.5 ± 1.2
+58.6 ± 1.0
+57.9 ± 1.7
+56.2 ± 1.4
+74.3 ± 1.5
+71.2 ± 1.0
+22.1 ± 0.6
+62.3 ± 0.5
+HiZOO
+89.6 ± 0.8
+62.0 ± 2.5
+69.0 ± 1.0
+63.1 ± 2.2
+60.2 ± 2.0
+59.2 ± 3.2
+58.1 ± 1.6
+73.7 ± 0.6
+71.6 ± 0.8
+22.5 ± 0.7
+62.9 ± 0.6
+GaNsZO1
+90.8 ± 0.6
+62.4 ± 1.4
+70.2 ± 1.0
+64.7 ± 0.6
+59.0 ± 2.6
+59.7 ± 2.0
+59.1 ± 0.3
+75.3 ± 1.5
+72.2 ± 0.5
+24.8 ± 0.5
+63.8 ± 0.4
+GaNsZO
+91.2 ± 0.7
+63.3 ± 1.3
+70.2 ± 1.0
+64.0 ± 1.6
+58.4 ± 2.3
+60.1 ± 3.0
+59.4 ± 0.8
+76.0 ± 1.0
+72.0 ± 0.8
+24.8 ± 0.9
+63.9 ± 0.5
+FO-Adam
+93.0 ± 1.0
+68.3 ± 3.1
+70.8 ± 2.7
+69.4 ± 3.5
+63.2 ± 1.4
+63.0 ± 1.2
+61.3 ± 2.5
+76.7 ± 2.1
+71.7 ± 0.8
+26.6 ± 1.1
+66.4 ± 0.7
+Llama3.1-8B
+MeZO
+90.9 ± 1.4
+71.7 ± 2.9
+70.2 ± 1.0
+78.6 ± 1.7
+61.2 ± 2.0
+57.5 ± 1.8
+75.2 ± 2.7
+88.7 ± 2.1
+84.8 ± 0.9
+60.2 ± 3.6
+73.9 ± 0.7
+HiZOO-L
+90.9 ± 1.2
+71.8 ± 2.4
+70.8 ± 1.0
+77.9 ± 1.5
+60.5 ± 2.6
+57.4 ± 2.3
+75.1 ± 2.9
+89.3 ± 2.3
+84.8 ± 0.9
+58.5 ± 2.3
+73.7 ± 0.7
+GaNsZO1
+93.2 ± 0.6
+76.8 ± 1.3
+72.0 ± 2.7
+82.7 ± 0.9
+61.9 ± 1.4
+57.3 ± 2.7
+79.5 ± 2.8
+87.0 ± 1.0
+85.1 ± 1.0
+60.4 ± 2.3
+75.6 ± 0.6
+GaNsZO
+93.7 ± 0.8
+77.0 ± 1.7
+70.8 ± 1.0
+83.4 ± 0.6
+61.5 ± 1.9
+58.7 ± 1.7
+80.3 ± 2.3
+88.7 ± 2.1
+85.2 ± 1.1
+60.8 ± 2.2
+76.0 ± 0.5
+FO-Adam
+94.6 ± 1.0
+87.7 ± 2.7
+87.3 ± 2.1
+86.1 ± 2.1
+63.4 ± 1.0
+70.4 ± 3.6
+80.7 ± 1.8
+87.7 ± 1.2
+85.3 ± 1.2
+65.8 ± 1.2
+80.9 ± 0.6
+Table 7: Complete results with standard deviations of Table 4. All models are run using three random seeds:{0, 42,
+2026}.
+Method
+SST-2
+RTE
+CB
+BoolQ
+WSC
+WiC
+MultiRC
+COPA
+ReCoRD
+DROP
+AVG
+MeZO (const)
+88.8 ± 0.6
+62.2 ± 3.4
+68.4 ± 1.0
+63.5 ± 1.2
+58.6 ± 1.0
+57.9 ± 1.7
+56.2 ± 1.4
+74.3 ± 1.5
+71.2 ± 1.0
+22.1 ± 0.6
+62.3 ± 0.5
++ linear
+89.9±0.6
+62.7±1.3
+69.6±1.4
+64.3±1.4
+58.3±5.3
+60.1±0.6
+59.6±1.3
+73.7±1.2
+71.0±0.8
+23.4±0.8
+63.3±0.3
++ cosine
+89.8±1.4
+62.5±1.2
+70.2±1.0
+64.1±1.4
+57.4±5.3
+60.8±0.6
+59.0±0.7
+73.3±1.2
+71.2±0.8
+23.6±0.9
+63.2±0.3
+GaNsZO (α=0.9)
+91.2±0.7
+63.3±1.3
+70.2±1.0
+64.0±1.6
+58.4±2.3
+60.1±3.0
+59.4±0.8
+76.0±1.0
+72.0±0.8
+24.8±0.9
+63.9±0.5
+Complete Results of Table 4.
+The learning rate scheduler experiments are also conducted across three seeds: {0, 42,
+2026}, and the formula for lr and step t is (η0 = 1e −6, frac= t/20000):
+linear,
+ηt = η0(1 −0.9 frac),
+cosine,
+ηt = η0 (0.1 + 0.9 · 0.5 (1 + cos(π frac))) .
+Experiment on RoBERTa-Large.
+We have primarily focused on autoregressive LLMs such as OPT and Llama
+variants in the main text. To evaluate the architectural generality of GaNsZO beyond autoregressive LLMs, we apply
+the same ZO protocol to a masked language model, RoBERTa-large. We fine-tune MeZO, HiZOO and GaNsZO on
+several downstream classification tasks (GLUE-style) using the same hyperparameter tuning procedure as in the main
+experiments and the hyperparameter setting can be found in Table 10. Results in Table 8 show that GaNsZO consistently
+outperforms the ZO baselines across the evaluated tasks. The EMA-free variant (GaNsZOα=1) also improves upon
+MeZO and HiZOO on most tasks, while adding EMA reduces variability across runs. These findings suggest that the
+benefits of GaNsZO are not limited to autoregressive architectures but extend to masked-language models as well.
+Comparison with recent ZO optimizers.
+We reproduced PseuZO[22], FZOO[48], and HELENE[10] on OPT-1.3B
+for SST-2, RTE, and BoolQ. Table 9 reports the results. PseuZO exploits the composite structure of the loss to
+refine its gradient estimate, smoothing Jacobian estimates with an EMA and using a sliding window to limit memory
+costs. FZOO takes inspiration from normalized SGD, using the standard deviation of losses across perturbations as a
+proxy for the gradient norm and batching perturbation evaluations to exploit GPU parallelism. HELENE combines
+Table 8: Experiments on Roberta-large (350M parameters), k = 512. The bold number represents the highest evaluation
+performance.
+Task
+SST-2
+SST-5
+SNLI
+MNLI
+TREC
+RTE
+AVG
+Task type
+sentiment
+natural language inference
+topic
+MeZO
+93.5
+55.1
+85.4
+79.5
+91.3
+77.9
+80.5
+MeZO (LoRA)
+90.2
+44.3
+74.2
+65.7
+56.6
+71.8
+67.1
+MeZO (prefix)
+93.3
+54.4
+83.9
+75.5
+90.6
+69.1
+77.8
+HiZOO
+93.6
+54.1
+80.4
+79.6
+89.2
+72.2
+78.2
+HiZOO (LoRA)
+90.0
+42.6
+73.6
+66.5
+52.2
+72.0
+66.2
+HiZOO (prefix)
+92.8
+55.4
+84.2
+75.6
+90.6
+69.1
+78.0
+GaNsZO
+96.9
+54.9
+85.8
+79.3
+93.2
+79.1
+81.5
+GaNsZO (LoRA)
+90.1
+45.1
+75.3
+67.1
+58.4
+73.3
+68.2
+GaNsZO (prefix)
+93.4
+54.3
+84.4
+77.2
+91.2
+74.1
+79.1
+15
+
+
+Table 9: Light single-seed reproduction of recent ZO baselines on OPT-1.3B (seed 0, one fixed learning rate per method.
+These are reproductions to confirm the methods run in our harness.
+Method
+SST2
+RTE
+BoolQ
+PseuZO
+88.8
+60.7
+63.2
+FZOO
+89.5
+63.0
+64.1
+HELENE
+87.4
+59.4
+63.0
+GaNsZO(α = 0.9)
+90.6
+63.1
+65.7
+Table 10: Hyperparameter grids for RoBERTa-large (350M). Weight decay is set to zero and batch size is 64.
+Method
+Hyperparameter
+Values
+MeZO, HiZOO
+Learning rate
+{1e−5, 1e−6, 1e−7}
+µ
+1e−3
+αHiZOO
+{1e−7, 1e−8}
+GaNsZO
+Learning rate
+{1e−2, 1e−3}
+µ
+1e−3
+αEMA
+0.9
+MeZO, HiZOO (prefix)
+Learning rate
+{1e−2, 5e−3, 1e−3}
+µ
+1e−1
+#prefix tokens
+5
+GaNsZO (prefix)
+Learning rate
+{1e−2, 1e−3}
+µ
+1e−1
+#prefix tokens
+5
+MeZO, HiZOO (LoRA)
+Learning rate
+{1e−4, 5e−5, 1e−5}
+µ
+1e−2
+(r, α)
+(8, 16)
+GaNsZO (LoRA)
+Learning rate
+{1e−2, 1e−3}
+µ
+1e−2
+(r, α)
+(8, 16)
+Gauss–Newton–Bartlett diagonal curvature estimates with annealing and layerwise clipping to precondition the update.
+GaNsZO also exploits the composite loss structure, but uses it to estimate curvature along the current perturbation
+direction. A single EMA-smoothed Gauss–Newton scalar controls the step size, preserving the direction of the zeroth-
+order update. This design keeps tuning and implementation simple. It requires neither the window settings of PseuZO
+and the clipping and annealing settings of HELENE, nor the changes to the model’s forward path that enable FZOO’s
+batched evaluations.
+B.2
+Different choices of g and h
+Our GaNsZO estimator exploits the composite structure L = g ◦h and by default it includes the linear head inside h
+and treat g as mapping from the last-hidden representation to the scalar loss. An alternative is to let h produce the model
+logits and take g as the outer loss (i.e., compute curvature / autodiff from the logits, we refer to this below as “GaNsZO
+(Logits)"). We ablate these two choices on OPT-1.3B in Table 11. Empirically, our default GaNsZO achieves better
+accuracy than the “logits" variant. We attribute this to the fact that GaNsZO performs the zeroth-order perturbation in a
+lower-dimensional feature space while leveraging additional automatic differentiation, which leads to more precise and
+lower-variance curvature estimates.
+Table 11: Accuracy of GaNsZO with different autodiff targets (g and h choices) on OPT-1.3B, under seed 0.
+Method
+SST-2
+RTE
+CB
+BoolQ
+WSC
+WIC
+MultiRC
+COPA
+ReCoRD
+DROP
+AVG
+GaNsZO (Logits)
+90.0
+62.1
+69.6
+64.1
+59.6
+55.7
+59.2
+76.0
+72.7
+25.1
+63.4
+GaNsZO
+90.6
+63.1
+69.6
+65.7
+58.7
+58.5
+59.2
+77.0
+72.2
+25.4
+64.0
+16
+
+
+Table 12: The GPU memory consumption (GiB) across different model scales on MultiRC (average input length ≈400
+tokens) with batch size 1. We compare GaNsZO when differentiating from Logits (denoted as GaNsZO (Logits)) versus
+last_hidden_state (denoted as GaNsZO, default setting).
+Model
+OPT-1.3B
+OPT-2.7B
+OPT-6.7B
+Llama3.1-8B
+GaNsZO (Logits)
+5.50 GiB
+8.22 GiB
+16.57 GiB
+24.24 GiB
+GaNsZO
+4.40 GiB
+7.38 GiB
+15.96 GiB
+21.88 GiB
+Table 13: Memory breakdown of the outer-loss autodiff step. “Forward” denotes the forward-pass memory, “Autograd”
+denotes the memory with outer-loss autodiff enabled, and “Peak” is the peak memory usage.
+Model
+Parameter
+Last hidden state
+Logits
+Forward
+Autograd
+Peak
+OPT (SST-2)
+2.45 GiB
+8 MiB
+200 MiB
+2.13 GiB
+2.59 GiB
+5.04 GiB
+Llama (SST-2)
+14.96 GiB
+18 MiB
+558 MiB
+5.69 GiB
+6.40 GiB
+21.36 GiB
+OPT (WiC)
+2.45 GiB
+10 MiB
+251 MiB
+2.88 GiB
+2.96 GiB
+5.41 GiB
+Llama (WiC)
+14.96 GiB
+20 MiB
+620 MiB
+5.69 GiB
+7.86 GiB
+22.82 GiB
+We also compare the peak memory of both variants. Specifically, we report the peak GPU memory (GiB) consumption
+on OPT series on the MultiRC task (average input length ≈400 tokens, batch size 1) in Table 12. Perhaps counter-
+intuitively, the default GaNsZO uses less peak memory than the “logits" variant. A plausible explanation is that
+the dimension of logits (which equals the vocabulary size) is usually an order of magnitude larger than the hidden-
+state dimension. Forming finite-difference outputs and computing the Gauss-Newton quadratic form on such high-
+dimensional logits therefore incurs substantial memory overhead, which can exceed the memory required to store
+activations and computation graphs when backpropagating to the last hidden state.
+B.3
+Overhead of Outer-Loss Autodiff
+In this section we provide a clearer breakdown of the additional memory and computation overhead introduced by the
+outer-loss autodiff step in GaNsZO. From a theoretical perspective, our default design computes the curvature from the
+last hidden state. As a result, the additional memory consumed by GaNsZO over MeZO mainly comes from storing
+the activations at the input and output of the last hidden state, as well as the temporary workspace introduced during
+the autodiff process (e.g., in the cross-entropy loss computation). The additional tensor activations are approximately
+O(bsv + bsd), where b, s, d, and v denote the batch size, sequence length, hidden dimension, and vocabulary size,
+respectively. In typical ZO settings, b and s are small, so this overhead remains much smaller than the total number of
+model parameters.
+Empirically, a detailer breakdown of the memory overhead is shown in Table 13 and computation overhead is shown in
+Table 14 under the settings of Table 1. The additional cost of GaNsZO over MeZO is mainly reflected in the memory
+gap between the Forward and Autograd settings, as well as the extra latency required to compute σt. Overall, the results
+show that the additional memory introduced by outer-loss autodiff is moderate compared to the full model footprint,
+and the extra latency for computing σt is small relative to the total per-step runtime. This confirms that GaNsZO incurs
+only limited overhead over MeZO in practice.
+Table 14: Runtime breakdown of the outer-loss autodiff step. We report the time cost of computing σt and the total
+per-step runtime.
+Model
+Two-forward time
+Obtain σt time
+Three-perturb time
+One-step total time
+OPT (SST-2)
+0.13 s
+0.02 s
+0.01 s
+0.16 s
+Llama (SST-2)
+0.62 s
+0.11 s
+0.01 s
+0.74 s
+OPT (WiC)
+0.15 s
+0.02 s
+0.01 s
+0.18 s
+Llama (WiC)
+0.71 s
+0.11 s
+0.02 s
+0.85 s
+17
+
+
+Table 15: Wall-clock time-to-target on OPT-1.3B (seconds; lower is better). The common target is MeZO’s final
+smoothed training loss. The last row reports the end-to-end speedup of GaNsZO over HiZOO.
+Method
+SST-2
+RTE
+CB
+BoolQ
+WSC
+WiC
+MultiRC
+COPA
+ReCoRD
+DROP
+MeZO
+2921
+5905
+8188
+9022
+4200
+1332
+14725
+2216
+4918
+11703
+HiZOO
+4488
+6317
+13489
+10918
+4518
+1748
+6468
+3932
+5052
+18363
+GaNsZO
+729
+956
+2334
+1800
+272
+197
+941
+1180
+1105
+7312
+Speedup vs. HiZOO
+6.2×
+6.6×
+5.8×
+6.1×
+16.6×
+8.9×
+6.9×
+3.3×
+4.6×
+2.5×
+Table 16: Wall-clock time-to-target on Llama-3.1-8B (seconds; lower is better). The common target is MeZO’s final
+smoothed training loss, following the same protocol as the OPT-1.3B comparison. The last row reports the end-to-end
+speedup of GaNsZO over HiZOO-L.
+Method
+SST-2
+RTE
+CB
+BoolQ
+WSC
+WiC
+MultiRC
+COPA
+ReCoRD
+DROP
+MeZO
+13941
+29332
+22978
+24457
+21354
+16988
+26200
+10334
+25022
+26826
+HiZOO-L
+27646
+23687
+37081
+30275
+†
+5927
+44617
+†
+20597
+22046
+GaNsZO
+4774
+3608
+9630
+11382
+1326
+445
+6287
+8369
+9507
+10582
+Speedup vs. HiZOO-L
+5.8×
+6.6×
+3.9×
+2.7×
+—
+13.3×
+7.1×
+—
+2.2×
+2.1×
+† On WSC and COPA, the retained HiZOO-L training runs terminated before reaching MeZO’s final loss, so a reliable time-to-target
+cannot be computed for HiZOO-L on these two tasks; we mark these cells as unavailable. GaNsZO still reaches the target on both
+(1326 s and 8369 s, respectively).
+B.4
+Wall-Clock Time-to-Target Analysis
+To make the efficiency claim directly verifiable, we report an end-to-end wall-clock time-to-target comparison on both
+OPT-1.3B and Llama-3.1-8B. For each method we smooth its training-loss trajectory with the same procedure used
+for our convergence curves, take the final (lowest) smoothed loss reached by MeZO as a common target, and report
+the wall-clock training time required for each method to first reach this target. Wall-clock time is computed from the
+measured per-iteration runtime together with the iteration at which the target is first achieved. All methods use the
+same batch size, perturbation scale (µ = 10−3), and random seed. On OPT-1.3B the baseline is HiZOO, whereas on
+Llama-3.1-8B the baseline is HiZOO-L, following the convention used throughout the paper. The results are reported in
+Table 15 (OPT-1.3B) and Table 16 (Llama-3.1-8B); all times are in seconds.
+On OPT-1.3B, GaNsZO reaches the common target substantially faster than HiZOO on every task, with per-task
+speedups ranging from 2.5× (DROP) to 16.6× (WSC), corresponding to a geometric-mean end-to-end speedup of
+approximately 6.0× over HiZOO and approximately 5.0× over MeZO. On Llama-3.1-8B, across the tasks on which
+all three methods cleanly reach the common target, GaNsZO attains a geometric-mean speedup of approximately 4.5×
+over HiZOO-L, and approximately 4.4× over MeZO across all ten tasks. These results are consistent across both
+model scales and confirm that the efficiency benefit of directional curvature-aware step-size adaptation carries over to
+larger models. On both scales, the per-task speedups are smallest on the generation-style tasks (e.g., DROP), where all
+methods converge toward a high-entropy loss plateau and the absolute loss gaps near the target are small.
+B.5
+Hessian and Guass-Newton Behavior
+Hessian Behavior in LLM.
+In Section 3.2, we identify that the diagonal Hessian of a weight matrix WQ exhibits
+a strongly skewed distribution. In this section we further investigate the statistical structure of the diagonal Hessian
+on a representative parameter matrix—the key projection WK (of the 7th self-attention layer). We uniformly sample
+10,000 coordinate positions within this matrix, and for each sampled coordinate we compute the second derivative of
+the training loss with respect to that parameter using automatic differentiation on a fixed mini-batch of sufficiently large
+batchsize.
+Figure 5 presents thorough results of the distribution of the sampled entries, including the statistical characteristics
+(mean, median, etc.) of the raw diagonal hessian value. WK exhibits a similar long-tailed distribution throughout
+fine-tuning to the WQ in Figure 1a. To deal with this near-zero-dominated structure, stabilization methods such
+as damping, clipping or Trust-region step selection are usually required for second-order optimization algorithms,
+undermining their practicality. By contrast, GaNsZO focuses on the curvature along descent direction. Under common
+perturbation settings, this scalar can be interpreted as an aggregate or mean (up to a 1/d factor) measure of diagonal
+18
+
+
+0.02
+0.00
+0.02
+0.04
+0.06
+0.08
+0.10
+Diagonal Hessian Value
+0
+50
+100
+150
+200
+250
+300
+Frequency
+Max: 9.5366e-02
+Min: -1.5112e-02
+Mean: 4.2095e-05
+Median: 6.6329e-06
+Std: 1.1588e-03
+Positive: 5576/10000
+Negative: 4424/10000
+10
+3
+10
+2
+10
+1
+Absolute Diagonal Hessian Value (Log Scale)
+100
+101
+102
+Frequency (Log Scale)
+0
+100
+200
+300
+400
+500
+Rank (1 = Largest |H|)
+0.00
+0.02
+0.04
+0.06
+0.08
+0.10
+Absolute Diagonal Hessian Value
+Top-500 Statistics:
+Max |H|: 9.5366e-02
+Min |H|: 3.8124e-04
+Mean |H|: 1.3173e-03
+Total sampled: 500
+(a) SST-2, at Step 220
+0.06
+0.04
+0.02
+0.00
+0.02
+0.04
+0.06
+Diagonal Hessian Value
+0
+50
+100
+150
+200
+250
+Frequency
+Max: 5.4163e-02
+Min: -6.3856e-02
+Mean: -9.3044e-07
+Median: 3.1220e-07
+Std: 9.1820e-04
+Positive: 5067/10000
+Negative: 4933/10000
+10
+3
+10
+2
+Absolute Diagonal Hessian Value (Log Scale)
+100
+101
+102
+Frequency (Log Scale)
+0
+100
+200
+300
+400
+500
+Rank (1 = Largest |H|)
+0.00
+0.01
+0.02
+0.03
+0.04
+0.05
+0.06
+Absolute Diagonal Hessian Value
+Top-500 Statistics:
+Max |H|: 6.3856e-02
+Min |H|: 3.8535e-04
+Mean |H|: 1.2024e-03
+Total sampled: 500
+(b) CB, at Step 370
+Figure 5: Distribution of diagonal Hessian values on SST-2 and CB during fine-tuning of OPT-1.3B. We sample 10,000
+entries from the WK parameters in the 7th self-attention layer as an empirical approximation. Top: Full distribution of
+second-order derivatives. Bottom: Distribution of absolute values (log scale) and the top-500 largest absolute values.
+Table 17: Directional curvature comparison between the full Hessian and the Gauss-Newton term on OPT-1.3B. We
+report absolute and relative errors, together with sign agreement.
+Model
+Sampling
+Abs. err.
+Med. abs.
+Std. abs.
+Rel. err.
+Med. rel.
+Std. rel.
+Sign (%)
+OPT-1.3B (4K)
+Random
+3.7 × 10−6
+0
+1.5 × 10−5
+0.26
+0
+0.70
+80
+OPT-1.3B (4K)
+Stratified
+4.1 × 10−5
+1.1 × 10−8
+5.0 × 10−4
+0.41
+0
+1.46
+67
+OPT-1.3B (10K)
+Random
+5.6 × 10−6
+0
+3.1 × 10−5
+0.19
+0
+0.89
+85
+OPT-1.3B (10K)
+Stratified
+1.6 × 10−5
+4.9 × 10−8
+9.0 × 10−5
+0.29
+0
+0.57
+73
+Hessian (Ez[˜σt] = tr(∇2L(θt))). Because it aggregates information across coordinates, this directional Gauss–Newton
+scalar is less sensitive to per-coordinate noise and hence yields more stable preconditioning in practice.
+Gauss-Newton versus Full Hessian Curvature.
+In Section 4.2, we take the Gauss-Newton (GN) matrix as an
+approximation of the full Hessian and use it for the curvature estimation. We here provide empirical evidence that the
+GN curvature closely tracks the full-Hessian curvature.
+Since computing the full Hessian and GN matrix is prohibitively expensive for LLMs, we compare their directional
+curvatures along 200 sampled directions. We consider both random sampling and stratified sampling, where directions
+are drawn from different parameter groups (including embedding, attention, and FC layers), at checkpoints 4K and 10K.
+For a direction z, we compare the Hessian curvature z⊤Hz with the GN curvature z⊤Gz, and report their absolute and
+relative errors, together with sign agreement.
+As shown in Table 17 and Figure 6, the GN directional curvatures generally remain close to those of the full Hessian.
+In particular, we observe small absolute and relative errors in many sampled directions, and the agreement becomes
+stronger at later training stages (e.g., 10K). These results provide empirical support for using the GN term as a practical
+surrogate for the Hessian curvature in our analysis.
+19
+
+
+10
+4
+10
+5
+10
+6
+10
+7
+10
+8
+0
+10
+8
+10
+7
+10
+6
+10
+5
+10
+4
+10
+3
+zTHz
+10
+4
+10
+5
+10
+6
+10
+7
+10
+80
+10
+8
+10
+7
+10
+6
+10
+5
+10
+4
+10
+3
+zTGz
+random200: zTHz vs zTGz
+count=121
+y = x
+(a) Random sampling
+10
+3
+10
+4
+10
+5
+10
+6
+10
+7
+10
+8
+0
+10
+8
+10
+7
+10
+6
+10
+5
+10
+4
+10
+3
+10
+2
+zTHz
+10
+3
+10
+4
+10
+5
+10
+6
+10
+7
+10
+80
+10
+8
+10
+7
+10
+6
+10
+5
+10
+4
+10
+3
+10
+2
+zTGz
+stra200: zTHz vs zTGz
+count=94
+y = x
+(b) Stratified sampling
+Figure 6: Directional curvature comparison between the full Hessian and the Gauss-Newton term on OPT-1.3B. The
+concentration of points near the origin (the red dot) indicates close agreement in many sampled directions.
+Table 18: Across-iteration variance of the effective step size, complementing the temporal diagnostics in the main
+text. For GaNsZO, we report Var(η/σt). For HiZOO, we report the variance of the coordinate-averaged effective
+step size mt = meani(η/ht,i) under two EMA settings (α1 = 10−6, α2 = 10−8). We also include representative
+coordinate-wise statistics to illustrate per-parameter variability not captured by the averaged quantity.
+Model
+GaNsZO var(η/σt)
+HiZOO var(mt), α1
+HiZOO var(mt), α2
+Coord. 1 (α1)
+Coord. 2 (α2)
+OPT-1.3B
+3.6 × 10−14
+5.7 × 10−14
+4.8 × 10−44
+1.5 × 10−13
+9.9 × 10−15
+Llama3.1-8B
+1.1 × 10−14
+3.4 × 10−14
+3.2 × 10−16
+1.5 × 10−14
+7.8 × 10−15
+B.6
+Diagnostics on the Curvature Scalar
+Building on the temporal analysis of the curvature scalar in Section 5.6, we provide additional diagnostics on σt,
+focusing on its stability over time and its comparison with coordinate-wise curvature estimators.
+To assess robustness, we compare the stability of the effective step size in GaNsZO against HiZOO. Since the two
+methods operate at different granularities, we align their scales by comparing the scalar effective step size η/σt in
+GaNsZO with the coordinate-wise effective step sizes η/ht,i in HiZOO. Specifically, we summarize the coordinate-wise
+behavior of HiZOO using the coordinate-averaged effective step size mt = meani(η/ht,i), and report its across-
+iteration variance under two EMA settings, α1 = 10−6 and α2 = 10−8. We additionally report representative
+coordinate-wise statistics to capture per-parameter variability that is not reflected in the averaged quantity.
+As shown in Table 18, GaNsZO achieves consistently low variance in the effective step size, comparable to or smaller
+than HiZOO across both EMA settings. Notably, while HiZOO may exhibit very small variance under aggressive
+smoothing (e.g., α2), this often corresponds to degenerate or near-constant effective step sizes, rather than stable yet
+adaptive behavior. These results indicate that GaNsZO provides a more stable and well-conditioned effective step
+size, avoiding both excessive coordinate-wise variability and over-smoothing effects, thereby improving robustness
+compared to coordinate-wise curvature estimators.
+C
+Proofs.
+This section proves the convergence of the proposed algorithms. For analytical convenience, we consider the limit as
+µ →0, and clip σt−1 to [c0, c1] prior to the EMA step. Under these conditions, Algorithm 1 reduces to Algorithm 1.
+Remark C.1. During the experiment, we found that θt remained stable with minor fluctuations. Therefore, the clipping
+of σt is unnecessary in practice.
+20
+
+
+To analyze the convergence of Algorithm 2, we need the following assumptions:
+Assumption C.2 (Effective dimension). For any θ, there exists a neighborhood B(θ, r(θ)) such that
+∇2L(θ) ⪯ˆ∇2L(θ) ⪯L1I, tr( ˆ∇2L(θ)) ≤deffL1.
+(8)
+Without loss of generality, we assume that in Algorithm 2, the iterate always satisfies θt+1 ∈B(θt, r(θt)). If not, θt+1
+can be clipped to this neighborhood.
+The effective-dimension assumption is standard in the analysis of zeroth-order optimization methods [8]. Empirically,
+LLM Hessians are often observed to exhibit low-rank or highly skewed spectral structure, including in fine-tuning
+settings [49]. Moreover, the effective-dimension assumption may still hold even when the Hessian spectrum decays
+more slowly: recent studies suggest that LLM Hessians can exhibit power-law spectral behavior of the form λk ≈λ1k−s
+for some s > 1 [50]. In this case,
+tr(∇2L)
+λmax(∇2L) ≈
+d
+X
+k=1
+k−s,
+which remains finite whenever s > 1. As shown in Tables 3 and 4 of [50], the fitted s is always larger than 1. Therefore,
+such heavy-tailed spectra are still compatible with a bounded effective dimension.
+Assumption C.3 (Hessian decomposition).
+γ1 ˆ∇2L(θ) ⪯EBJh(θ; B)⊤∇hg(h(θ); B)Jh(θ; B) ⪯γ2 ˆ∇2L(θ).
+(9)
+Assumption C.4 (stochastic gradient). For batches B, we have:
+EB (∇θg(h(θ; B)) −∇θL(θ)) (∇θg(h(θ; B)) −∇θL(θ))⊤= Σ,
+(10)
+and
+tr(Σ) = EB∥∇θg(h(θ; B)) −∇θL(θ)∥2 ≤σ2.
+(11)
+Assumption C.5 (stochastic Hessian). For batches B, we have:
+β1EBJh(θ; B)⊤∇hg(h(θ); B)Jh(θ; B) ⪯Jh(θ; B)⊤∇hg(h(θ); B)Jh(θ; B),
+(12)
+β2EBJh(θ; B)⊤∇hg(h(θ); B)Jh(θ; B) ⪰Jh(θ; B)⊤∇hg(h(θ); B)Jh(θ; B).
+(13)
+Now, we propose Theorem C.6 to analyze the convergence of Algorithm 2.
+Theorem C.6. Under Assumptions C.2, C.3, C.4 and C.5, if the step size ηt satisfies
+ηt ≤min
+αγ2
+1β2
+1
+2γ2β2
+,
+1
+12π
+ϵ2
+σ2 ·
+γ1β1(1 −α)σt−1
+αγ2β2deffL1 + (1 −α)σt−1
+
+,
+(14)
+Algorithm 2 finds an ϵ-stationary point in
+O
+
+max
+∆
+ϵ2
+(c′ + (1 −α)c1) γ2β2
+γ2
+1β2
+1
+, ∆σ2
+ϵ4
+((c′ + (1 −α)c1)(c′ + ((1 −α) c0)
+γ1β1(1 −α)c0
+
+iterations, where c′ = αγ2β2deffL1.
+Remark C.7. When (1 −α)c0 = Θ (deffL1) and (1 −α)c1 = Θ (deffL1), Theorem C.6 implies that Algorithm 2 finds
+an ϵ-stationary point in O
+
+deff · max
+n
+∆L1
+ϵ2 , δL1σ2
+ϵ4
+o
+iterations.
+Proof. By Assumption C.2, we have:
+Ez,BL(θt+1) −L(θt)
+≤Ez,B
+
+∇θL(θt), −ηtσ−1
+t
+ˆg
+
++ Ez,B
+η2
+2σ2
+t
+∥ˆg∥2
+ˆ∇2
+θL(θt)
+= −ηtEz,Bσ−1
+t
+⟨∇θL(θ), z⟩⟨∇θL(θ; B), z⟩+ η2
+t Ez,B
+⟨∇θL(θ; B), z⟩2 z⊤ˆ∇2
+θL(θt)z
+2σ2
+t
+.
+(15)
+For notatinal simplicity, we define
+B = EBJh(θ; B)⊤∇hg(h(θ); B)Jh(θ; B)
+ψ2 = z⊤ˆ∇2
+θL(θ)z.
+21
+
+
+Algorithm 2 GaNsZO (µ →0)
+Require: Parameters θ, loss L, network output h, outer loss g, steps T, perturbation µ, step size ηt, EMA rate α,
+σ0 = 1, distribution D
+1: for t = 0, . . . , T −1 do
+2:
+Sample batch B and seed s
+(A) Sample random direction
+3:
+Reset RNG with seed s
+4:
+Sample z ∼D
+▷e.g., Gaussian or Rademacher
+(B) Gauss–Newton directional curvature
+5:
+ˆσt ←z⊤Jh(θ; B)⊤∇2g(h)Jh(θ; B)z
+(C) EMA smoothing and stabilization
+6:
+σt−1 ←min{σt−1, c1}
+7:
+σt−1 ←max{σt−1, c0}
+8:
+σt ←(1 −α)σt−1 + α ˆσt
+(D) ZO gradient estimation
+9:
+ˆg ←⟨∇θL(θ; B), z⟩z
+(E) Preconditioned update
+10:
+θ ←θ −ηt σ−1
+t
+ˆg
+▷c0 is a small constant
+11: end for
+We use Assumption C.5 to obtain two inequalities:
+σt ≤(1 −α)σt−1 + αβ2z⊤Bz ≤(1 −α)σt−1 + αγ2β2ψ2,
+(16)
+σt ≥(1 −α)σt−1 + αβ1z⊤Bz ≥(1 −α)σt−1 + αγ1β1ψ2.
+(17)
+We bound the first term and the second term of (15) separately. For the first term, by (16), we have:
+Ez,Bσ−1
+t
+⟨∇θL(θ), z⟩⟨∇θL(θ; B), z⟩
+= Ezσ−1
+t
+⟨∇θL(θ), z⟩2
+≥Ez
+1
+(1 −α)σt−1 + αγ2β2ψ2
+⟨∇θL(θ), z⟩2 .
+(18)
+For the second term, by (17), we have:
+Ez,B
+⟨∇θL(θ; B), z⟩2 z⊤ˆ∇2
+θL(θt)z
+2σ2
+t
+≤Ez,B
+⟨∇θL(θ; B), z⟩2 z⊤ˆ∇2
+θL(θt)z
+2((1 −α)σt−1 + αγ1β1ψ2)2
+≤Ez
+
+⟨∇θL(θ), z⟩2 + z⊤Σz
+
+ψ2
+2((1 −α)σt−1 + αγ1β1ψ2)2
+≤Ez
+⟨∇θL(θ), z⟩2 + z⊤Σz
+2αγ1β1((1 −α)σt−1 + αγ1β1ψ2).
+(19)
+Summing up (18) and (19), we obtain:
+Ez,BL(θt+1) −L(θt)
+≤−ηtEz
+1
+(1 −α)σt−1 + αγ2β2ψ2
+⟨∇θL(θ), z⟩2 + η2
+t Ez
+⟨∇θL(θ), z⟩2 + z⊤Σz
+2αγ1β1((1 −α)σt−1 + αγ1β1ψ2)
+≤−
+
+ηt −
+η2
+t
+2αγ2
+1β2
+1/(γ2β2)
+
+Ez
+⟨∇θL(θ), z⟩2
+(1 −α)σt−1 + αγ2β2ψ2
++
+η2
+t
+2αγ1β1
+Ez
+z⊤Σz
+(1 −α)σt−1 + αγ1β1ψ2
+.
+(20)
+22
+
+
+For the first term of (20), by Cauchy-Schwarz inequality, we have:
+Ez
+⟨∇θL(θ), z⟩2
+(1 −α)σt−1 + αγ2β2ψ2
+≥
+(Ez |⟨∇θL(θ), z⟩|)2
+Ez ((1 −α)σt−1 + αγ2β2ψ2)
+=
+q
+2
+π ∥∇θL(θ)∥
+2
+αγ2β2 tr( ˆ∇2
+θL(θ)) + (1 −α)σt−1
+= 2
+π ·
+∥∇θL(θ)∥2
+αγ2β2 tr( ˆ∇2
+θL(θ)) + (1 −α)σt−1
+.
+(21)
+For the second term of (20), according to Lemma C.8, we have:
+Ez
+z⊤Σz
+(1 −α)σt−1 + αγ1β1ψ2
+≤
+3
+d(d + 2) tr(Σ) tr
+ 
+αγ1β1∇2L(θ) + (1 −α)σt−1
+d
+I
+−1!
+≤
+3
+d(d + 2)σ2 · d ·
+d
+(1 −α)σt−1
+≤
+6σ2
+(1 −α)σt−1
+.
+(22)
+Assume that ∥∇θL(θt)∥> ϵ, or θt is already an ϵ-stationary point. Then, summing up (21) and (22), by the choice of
+ηt, we have:
+Ez,BL(θt+1) −L(θt)
+≤−
+
+ηt −
+η2
+t
+2αγ2
+1β2
+1/(γ2β2)
+
+Ez
+⟨∇θL(θt), z⟩2
+(1 −α)σt−1 + αγ2β2ψ2
++
+η2
+t
+2αγ1β1
+Ez
+z⊤Σz
+(1 −α)σt−1 + αγ1β1ψ2
+≤−3ηt
+4 · 2
+π ·
+∥∇θL(θt)∥2
+αγ2β2deffL1 + (1 −α)σt−1
++
+η2
+t
+2αγ1β1
+·
+6σ2
+(1 −α)σt−1
+≤−ηt
+π
+∥∇θL(θt)∥2
+αγ2β2deffL1 + (1 −α)c1
+.
+(23)
+Summing up (23) over t, we have:
+Ez0:T −1,B0:T −1L(θT +1) −L(θ0) ≤
+T −1
+X
+t=0
+Ezt,BtL(θt+1) −L(θt)
+≤−
+T −1
+X
+t=0
+ηt
+π
+∥∇θL(θt)∥2
+αγ2β2 tr(∇2
+θL(θt)) + (1 −α)c1
+≤−
+T −1
+X
+t=0
+ηt ∥∇θL(θt)∥2
+π(αγ2β2deffL1 + (1 −α)c1).
+(24)
+Therefore, denote c′ = αγ2β2deffL1. Algorithm 2 finds an ϵ-stationary point in
+O
+
+max
+∆
+ϵ2
+(c′ + (1 −α)c1)γ2β2
+γ2
+1β2
+1
+, ∆σ2
+ϵ4
+(c′ + (1 −α)c1)(c′ + (1 −α)c0)
+γ1β1(1 −α)c0
+
+iterations.
+Lemma C.8. For a random vector z ∼N(0, Id), positive definite matrices A and B, and a constant c > 0, we have:
+Ez
+z⊤Az
+z⊤Bz + c ≤
+3
+d(d + 2) tr(A) tr
+
+B + c
+dId
+−1
+.
+(25)
+23
+
+
+Proof. Since z ∼N(0, Id), write z = ru, where r = ∥z∥and u = z/∥z∥is uniformly distributed on the unit sphere
+Sd−1. Then r2 ∼χ2(d), and r and θ are independent. Thus,
+z⊤Az
+z⊤Bz + c =
+r2u⊤Au
+r2u⊤Bu + c.
+For fixed u, let α = u⊤Bu > 0. Define φ(x) =
+x
+αx+c for x > 0. Since φ′′(x) = −
+2αc
+(αx+c)3 < 0, φ is concave. By
+Jensen’s inequality,
+Er
+
+r2
+αr2 + c
+
+≤
+E[r2]
+αE[r2] + c.
+As E[r2] = d, we have
+Er
+
+r2
+αr2 + c
+
+≤
+d
+αd + c.
+Hence,
+E
+
+z⊤Az
+z⊤Bz + c
+
+= Eu
+
+u⊤Au · Er
+
+r2
+αr2 + c
+
+≤Eu
+
+u⊤Au ·
+d
+du⊤Bu + c
+
+= Eu
+
+u⊤Au
+u⊤Bu + c/d
+
+.
+Define M = B + c
+dId, which is positive definite. Then u⊤Bu + c
+d = u⊤Mu. For any unit vector u and positive
+definite matrix M, the Cauchy-Schwarz inequality yields
+1 = (u⊤u)2 = (u⊤M1/2M−1/2u)2 ≤(u⊤Mu)(u⊤M−1u),
+so
+1
+θ⊤Mθ ≤θ⊤M−1θ.
+Therefore,
+u⊤Au
+u⊤Bu + c/d ≤(u⊤Au)(u⊤M−1u).
+Let C = M−1 =
+ B + c
+dId
+−1. For u uniformly distributed on Sd−1, the fourth moments are:
+E[uiujukul] =
+1
+d(d + 2)(δijδkl + δikδjl + δilδjk),
+where δab is the Kronecker delta. For symmetric matrices A and C, this implies
+Eu
+
+(u⊤Au)(u⊤Cu)
+
+=
+1
+d(d + 2) (tr(A) tr(C) + 2 tr(AC)) .
+Since A and C are positive definite, tr(AC) ≤tr(A)∥C∥op ≤tr(A) tr(C), where ∥C∥op is the operator norm of C.
+Thus,
+Eu
+
+(u⊤Au)(u⊤Cu)
+
+≤
+1
+d(d + 2) (tr(A) tr(C) + 2 tr(A) tr(C)) =
+3
+d(d + 2) tr(A) tr(C).
+Putting everything together, we have:
+E
+
+z⊤Az
+z⊤Bz + c
+
+≤Eu
+
+u⊤Au
+u⊤Bu + c/d
+
+≤Eu
+
+(u⊤Au)(u⊤Cu)
+
+≤
+3
+d(d + 2) tr(A) tr(C),
+with C =
+ B + c
+dId
+−1. This completes the proof.
+C.1
+Convergence Benefit of Accurate Directional Curvature
+The preceding analysis gives the same worst-case order in deff as fixed-step ZO-SGD. We now study a positive-definite
+quadratic to identify when the curvature scalar gives a stronger convergence rate. The relative Hessian approximation
+condition in ZOHA [51] motivates the relative accuracy condition below. In GaNsZO, the approximation is applied to
+the scalar curvature along the sampled direction.
+24
+
+
+Quadratic model and relative curvature accuracy.
+Consider
+L(θ) −L(θ⋆) = 1
+2(θ −θ⋆)⊤H(θ −θ⋆),
+H ≻0,
+where H = ∇2
+θL(θ) is constant. Let Ft denote the iteration history before sampling z ∼N(0, I) at step t. In the
+directional-derivative limit, with the full-objective directional derivative, the update is
+θt+1 = θt −ηtσ−1
+t
+⟨∇θL(θt), z⟩z.
+Define ψH = z⊤Hz. Suppose there exists δ ∈[0, 1) such that, conditional on Ft, the denominator used in the update
+satisfies
+(1 −δ)ψH ≤σt ≤(1 + δ)ψH
+almost surely.
+(26)
+Contraction of the curvature-scaled update.
+Set ηt = 1 −δ2. By (26), ηtψH/σt ∈[1 −δ, 1 + δ]. The exact
+quadratic expansion gives
+L(θt) −L(θt+1)
+= ⟨∇θL(θt), z⟩2
+2ψH
+"
+1 −
+
+1 −ηtψH
+σt
+2#
+≥(1 −δ2)⟨∇θL(θt), z⟩2
+2ψH
+.
+(27)
+Thus, the update retains at least a fraction 1 −δ2 of the decrease from exact line search along z.
+Define
+vt = H1/2(θt −θ⋆),
+MH = Ez
+H1/2zz⊤H1/2
+z⊤Hz
+.
+Since L(θt) −L(θ⋆) = ∥vt∥2/2, taking conditional expectations in (27) yields
+E[L(θt+1) −L(θ⋆) | Ft]
+≤L(θt) −L(θ⋆) −1 −δ2
+2
+v⊤
+t MHvt
+≤(1 −rcurv)
+ L(θt) −L(θ⋆)
+
+,
+rcurv = (1 −δ2)λmin(MH).
+(28)
+By the tower property, iterating (28) gives
+EL(θT ) −L(θ⋆) ≤(1 −rcurv)T  L(θ0) −L(θ⋆)
+
+.
+Comparison with the best fixed step.
+Consider ZO-SGD with the same Gaussian perturbations and the same
+directional derivatives, using a fixed step size η > 0. Let τ = λmin(H), LH = λmax(H), and A = tr(H). For an error
+vector aligned with an eigenvector of H with eigenvalue λ, the Gaussian fourth-moment identity gives the expected
+relative decrease
+rλ(η) = 2ηλ −η2λ(A + 2λ).
+For a general error vector, the expected relative decrease is a weighted average of these factors, with weights proportional
+to the contribution of each eigendirection to the objective gap. Since rλ(η) is concave in λ, the worst eigendirection is
+attained at τ or LH. Hence the best uniform one-step decrease factor over all fixed steps is
+r⋆
+fixed = max
+η>0 min{rτ(η), rLH(η)} =
+
+
+
+
+
+τ
+A + 2τ ,
+A + 2τ ≥2LH,
+8τLH
+[A + 2(LH + τ)]2 ,
+A + 2τ < 2LH.
+(29)
+In the first case, the maximum is attained at η = 1/(A + 2τ), the maximizer of rτ(η). In the second case, rτ(η) is
+increasing up to the positive intersection of the two curves and rLH(η) is decreasing thereafter. The maximum is
+therefore attained at η = 2/[A + 2(LH + τ)].
+Consequently, the curvature-scaled update has a strictly stronger uniform one-step contraction whenever
+(1 −δ2)λmin(MH) > r⋆
+fixed.
+(30)
+25
+
+
+Example with improved condition-number dependence.
+Let H = diag(τ, LH) and κ = LH/τ. By symmetry,
+MH is diagonal. Using the uniform angle of a two-dimensional Gaussian direction and substituting u = tan ϕ, we
+obtain
+λmin(MH) = 2
+π
+Z π/2
+0
+cos2 ϕ
+cos2 ϕ + κ sin2 ϕ dϕ =
+1
+1 + √κ.
+It follows from (28) that the curvature-scaled update reaches
+EL(θT ) −L(θ⋆) ≤ϵrel
+ L(θ0) −L(θ⋆)
+
+in O
+ (1 −δ2)−1√κ log(1/ϵrel)
+
+iterations.
+For fixed-step ZO-SGD, (29) gives r⋆
+fixed = Θ(κ−1). This dependence is necessary in the worst case on this family. For
+an eigendirection with eigenvalue λ, the conditional second moment of its error coordinate after one update is at least
+1 −2ηλ + 3η2λ2 times its current square. The cross-coordinate contribution is nonnegative. Convergence in expected
+objective from every initialization therefore requires η < 2/(3LH). For an initialization along the τ-eigendirection, the
+objective gap then decreases by at most a factor of 1 −(1 −4/(3κ))T after T steps, in the sense that the remaining
+expected gap is at least (1 −4/(3κ))T times its initial value. Thus, for large κ, the worst-case iteration complexity
+of fixed-step ZO-SGD is Θ(κ log(1/ϵrel)). For fixed δ < 1, directional curvature improves the condition-number
+dependence from linear to square root on this quadratic family.
+A condition for the EMA denominator.
+The pointwise condition (26) applies to σt after smoothing. A positive
+EMA history term can prevent this condition from holding when ∥z∥is arbitrarily small. The exact expansion in (27)
+also gives the same contraction under the following weighted condition on the actual denominator and step multiplier:
+E
+"
+⟨∇θL(θt), z⟩2
+ψH
+
+1 −ηtψH
+σt
+2  Ft
+#
+≤δ2Ez
+"
+⟨∇θL(θt), z⟩2
+ψH
+ Ft
+#
+.
+(31)
+The weight is proportional to the decrease from exact line search along z. The expectation on the left includes any
+randomness in σt in addition to z. This result characterizes the benefit of accurate directional curvature on a quadratic
+with full-objective directional derivatives. The stochastic analysis of the minibatch directional derivative is separate.
+D
+More Discussions on GaNsZO
+GaNsZO incorporates second-order information through a stepsize scaling factor that approximates the directional
+curvature along the current descent direction. In practice, we estimate the Gauss-Newton quadratic form
+z⊤Gz =
+ Jh(θ)z
+⊤∇2g
+ h(θ)
+ Jh(θ)z
+
+,
+where L = g ◦h and G denotes the Gauss-Newton matrix. This choice has two important advantages. First, the
+Gauss-Newton term captures the dominant positive-semidefinite component of the curvature for common loss functions,
+providing a stable surrogate for directional second-order information. Second, exploiting the composite structure g ◦h
+enables efficient computation of the directional quadratic form using zeroth-order perturbations on h combined with
+low-cost autodiff restricted to g, without forming or storing an O(d) diagonal curvature estimate. Moreover, as g
+corresponds to the composition of the output linear head and the cross-entropy loss, the resulting Gauss-Newton matrix
+is positive definite, ensuring that the induced stepsize scaling is well-defined and positive (while the η∗in Eq. (3) may
+not be positive when H is not positive definite).
+For stability, we initialize the scalar factor σ0 as 1. This initialization can be substantially different from the true
+magnitude of the directional second derivative, and therefore a separate global stepsize η is still required to control the
+overall update scale. After computing the scalar factor σt, GaNsZO updates the model as
+θt+1 = θt −ησ−1
+t
+ˆg,
+where ˆg is the ZO gradient estimate. Although the preconditioner does not alter the descent direction ˆg, it controls the
+magnitude of the update according the curvature information and provides more robust curvature estimation compared
+to HiZOO. On the other hand, while the diagonal preconditioner Σ−1
+t
+in HiZOO can theoretically adjust the descent
+direction to minimize variance, it only leads to inaccurate or unstable estimation. In fact, according to our experiment
+26
+
+
+of true diagonal Hessian in Section 3.2, the assumption for the diagonal Hessian to accelerate (e.g., Eq. 3.1 in [51]) is
+unlikely to hold, further indicating the possibility to use a scalar scaling factor instead of a diagonal preconditioner.
+To summarize, GaNsZO provides a principled, low-cost way to incorporate second-order information into ZO updates:
+it approximates the locally optimal step length in the descent direction while avoiding the storage and noise issues
+associated with per-parameter Hessian estimates.
+27
