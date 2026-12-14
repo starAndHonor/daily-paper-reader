@@ -1,0 +1,1964 @@
+Title: DiZO: Sample-Heterogeneity-Aware Direction Reweighting for Zeroth-Order Fine-Tuning of Large Language Models
+
+URL Source: https://arxiv.org/pdf/2612.15221v2
+
+Published Time: Fri, 11 Dec 2026 02:21:08 GMT
+
+Number of Pages: 25
+
+Markdown Content:
+# DiZO: Sample-Heterogeneity-Aware Direction Reweighting for Zeroth-Order Fine-Tuning of Large Language Models 
+
+Jinxiong Xu 1, Rui Xu 1, Shuyu Yin 1, Wei Wang 2, Bingwei Hui 2, Peilin Liu 1, Fei Wen 1* 
+
+> 1
+
+Shanghai Jiao Tong University, Shanghai, China 
+
+> 2
+
+National University of Defense Technology, Changsha, China {xujinxiong, rui_xu, shuyu.yin, liupeilin, wenfei}@sjtu.edu.cn {huibingwei07, wwang}@nudt.edu.cn 
+
+# Abstract 
+
+Fine-tuning large language models (LLMs) with backpropa-gation incurs prohibitive memory cost, limiting its deploy-ment on resource-constrained edge devices. Zeroth-order (ZO) optimization has emerged as a memory-efficient alter-native, as it avoids storing activations and estimates gradi-ents only through forward computation. However, existing ZO methods typically treat all perturbation directions uni-formly, despite the fact that different directions can exhibit different optimization reliability under limited query bud-gets. In this paper, we propose DiZO, a direction reweight-ing method for ZO optimization. DiZO exploits the per-sample finite-difference matrix induced by multiple per-turbation directions to estimate both sample difficulty and directional inconsistency. It first uses cross-direction vari-ance to identify hard and easy examples. Then, it esti-mates descent signals from hard examples and directional noise from easy examples to compute a signal-to-noise-ratio (SNR) score for each perturbation direction. These scores are used to reweight randomized ZO gradient estimation, which emphasizes directions with low sample-induced in-consistency. Extensive experiments on RoBERTa, OPT and Llama3 models demonstrate that DiZO improves fine-tuning performance over strong ZO baselines while maintaining the memory efficiency of ZO optimization. Code — https: //github.com/Xjxlock/DiZO.git 
+
+# Introduction 
+
+Fine-tuning large language models (LLMs) has become a standard paradigm for adapting pretrained models to down-stream tasks. However, backpropagation-based fine-tuning incurs substantial memory cost, which becomes especially prohibitive as model sizes grow to tens of billions of pa-rameters. For instance, full-parameter AdamW fine-tuning 
+
+> *Corresponding author.
+
+of Llama 3-8B (Grattafiori et al. 2024) on SST-2 in FP16 consumed over 80 GiB of aggregate GPU memory at peak. A common remedy is parameter-efficient fine-tuning (PEFT), such as Prefix-Tuning (Li and Liang 2021) and low-rank adaptation (Hu et al. 2022; Zhao et al. 2024), which updates only a small subset of parameters. Nevertheless, the memory cost of PEFT with first-order (FO) optimiza-tion methods can still be several times larger than inference memory, since FO methods require maintaining not only model parameters, gradients, and optimizer states, but also activations. Zeroth-order (ZO) optimization provides a much more memory-efficient alternative for LLM fine-tuning, which es-timates descent directions using only forward evaluations. Recent work has shown that ZO fine-tuning can reduce memory usage substantially while preserving competitive downstream performance (Malladi et al. 2023). Neverthe-less, ZO optimization remains much less effective compared with first-order (FO) methods. The variance of the ZO gra-dient estimator scales as O(d/q ), where d is the parame-ter dimension and q is the number of perturbations (Nes-terov and Spokoiny 2017a). In high-dimensional parameter spaces, the number of available perturbation directions is typically far smaller than the parameter dimension, which makes randomized ZO gradient estimates highly noisy.To address this challenge of applying ZO optimization to LLM fine-tuning, a number of methods have been proposed to re-duce the estimation variance and improve the optimization stability (Zhang et al. 2024; Chen et al. 2025; Gautam et al. 2024; Zhao et al. 2025c). Though much progress has been made, most existing methods treat perturbation directions uniformly. Given mul-tiple random directions, they typically average the corre-sponding finite differences to construct a gradient estimate. While simple, this strategy ignores an important fact: not all perturbation directions are equally reliable . Some di-rections may provide strong task-relevant descent signals, while others may mainly reflect sample-induced noise. Un-der a limited perturbation budget, uniformly averaging such 1arXiv:2612.15221v2 [cs.AI] 10 Dec 2026 directions can dilute useful signals and amplify noisy ones. A natural question arises: Can we identify more reliable perturbation directions using only ZO information? 
+
+In this paper, we answer this question by exploiting the per-sample finite-difference matrix generated by multiple queries. We observe that the per-sample loss differences pro-duced by multi-queries contain more information that im-plicitly reflects both the difficulty of individual examples 
+
+and the reliability of different perturbation directions .Based on this insight, we propose DiZO, a direction reweighting method with sample heterogeneity for ZO op-timization. DiZO uses cross-direction variations to identify hard and easy examples within each mini-batch. Then, hard examples are used to estimate task-informative descent sig-nals, while easy examples are used to measure directional consistency. They are combined into a direction-wise signal-to-noise ratio (SNR) score, which is used to reweight the directions. As a result, DiZO emphasizes perturbation direc-tions that are both informative and reliable, which improves ZO fine-tuning performance while preserving its forward-only, memory-efficient nature. The main contributions are as follows: • We identify that the per-sample finite-difference matrix in multi-query ZO optimization contains useful infor-mation about both sample difficulty and directional re-liability. • We propose DiZO, a ZO fine-tuning method that utilizes a direction-wise SNR-based direction-reweighting strategy to improve the stability and informativeness of randomized ZO gradient estimates. • Experiments on RoBERTa, OPT and Llama3 models demonstrate that DiZO improves ZO fine-tuning per-formance over strong baselines. Unlike prior methods that accelerate ZO fine-tuning mainly through adaptive direction sampling (Zhao et al. 2025c), adaptive learning-rate normalization (Dang et al. 2025), sparse or low-rank perturbation (Chen et al. 2025; Liu et al. 2026), DiZO adaptively reweights the sampled per-turbation directions themselves based on per-example finite-difference heterogeneity. 
+
+# Related Work 
+
+First-Order (FO) Fine-tuning of LLMs 
+
+FO optimizers, such as Adam (Kingma and Ba 2014) and AdamW (Loshchilov and Hutter 2017), are widely used for training and fine-tuning LLMs. To reduce the memory cost, parameter-efficient fine-tuning (PEFT) has recently been ex-tensively studied, including lightweight-module-based ap-proaches (Houlsby et al. 2019; Hu et al. 2022; Zhao et al. 2024) and prompt-based approaches (Shin et al. 2020; Gao, Fisch, and Chen 2021; Lester, Al-Rfou, and Constant 2021; Liu et al. 2022; Li and Liang 2021). However, most of them still rely on BP and therefore require storing intermediate activations, which still incurs substantial memory cost. 
+
+Zeroth-Order Optimization 
+
+ZO optimization estimates descent directions through func-tion queries, which makes it suitable for settings where BP is unavailable or memory-intensive. ZO methods have been widely explored for gradient-free learning (Ghadimi and Lan 2013). Despite their appeal, standard ZO estima-tors suffer from dimension-dependent high estimation vari-ance (Nesterov and Spokoiny 2017b; Duchi et al. 2015; Ghadimi and Lan 2013). To improve ZO gradient estima-tion, prior works have explored several complementary di-rections, including effective-dimension reduction via sparse or restricted perturbations (Wang et al. 2018; Chen et al. 2024), variance reduction (Liu et al. 2018; Ji et al. 2019), and the incorporation of historical or structural priors (Cheng, Wu, and Zhu 2021; Singhal et al. 2023). 
+
+Zeroth-Order Fine-Tuning of LLMs 
+
+MeZO (Malladi et al. 2023) first shows that LLMs can be fine-tuned with an inference-level memory budget via forward-only ZO gradient estimation. Subsequent studies primarily address the high variance and slow convergence of ZO optimization in high-dimensional LLMs (Zhang et al. 2024). A first group of methods reduces the effective search space. Low-rank approaches, such as LOZO (Chen et al. 2025) and TeZO (Sun et al. 2025), exploit low-rank struc-tures across parameter or temporal dimensions. Sparse-update methods further reduce dimensionality by fine-tuning sensitive parameters (Guo et al. 2025), magnitude-selected subsets (Liu et al. 2026), layer-wise sparse parameters (Wang et al. 2024), or tensorized adapters (Yang et al. 2024). A second group improves the quality of ZO estimation and optimization dynamics, including variance-reduced updates (Gautam et al. 2024), momentum-based perturbation and multi-query estimation (Jiang et al. 2024; Peng et al. 2025), and curvature-aware or Hessian-informed methods (Zhao et al. 2025c,a; Dang et al. 2025; Zhang et al. 2025). 
+
+# Preliminary on ZO Optimization 
+
+ZO optimization estimates gradients through multiple per-turbations without backpropagation. According to the choice of perturbation, ZO methods can be categorized into coordinate-wise gradient estimation (CGE) and randomized vector-wise gradient estimation (RGE) (Spall 1992). In each forward pass, CGE perturbs only one parameter coordinate, 2Figure 1: Overview of DiZO. On a batch B of size B, DiZO first computes a per-sample finite-difference matrix ∆μ ∈ RB×q
+
+on q query perturbations, then partitions samples into hard and easy subsets and computes direction-wise SNR scores, and reweights perturbation directions based on these scores. The green arrow ( →) denotes the cross-direction variance of each sample (calculated along each row), while the blue ( ↓) and red ( ↓) arrows denote the across-sample mean or variance in each direction (calculated along each column). while RGE estimates the gradient by perturbing parameters along random directions. Generally, the central finite-difference can be expressed as 
+
+∆μ(z) = L(θ + μz ; B) − L (θ − μz ; B)2μ , (1) where L(θ; B) denotes the loss over a mini-batch B =
+
+{(xi, y i)}Bi=1 , θ ∈ Rd denotes the model parameters to be updated, μ is a small perturbation scale, and z ∈ Rd is the perturbation. Then, RGE can be expressed as (Nesterov and Spokoiny 2017b; Duchi et al. 2015) 
+
+ˆ∇θ L(θ; B) = 1
+
+q
+
+> q
+
+∑︂ 
+
+> j=1
+
+∆μ(zj )zj , (2) which typically uses a perturbation from a Gaussian distri-bution zj ∼ N (0 , I d) or a Rademacher distribution (Spall 1987). q is the query number. RGE averages over q random directions with q ≪ d. With the RGE gradient estimation 
+
+ˆ∇θ L(θt; B), the parameters can be updated via SGD with a learning rate η as 
+
+θt+1 = θt − η ˆ∇θ L(θt; B). (3) 
+
+# Method 
+
+While it has been shown that using multiple queries can improve the performance over a single query (Zhang et al. 2024; Peng et al. 2025), these methods treat perturbation di-rections uniformly and ignore the fact that not all pertur-bation directions are equally reliable. This motivates us to exploit the per-sample finite-difference matrix generated by multiple queries to identify more reliable perturbation direc-tions to improve ZO fine-tuning. To this end, we propose DiZO, which reweights multi-ple perturbation directions using SNR scores computed from finite differences. First, denote the finite-difference matrix computed by q queries by 
+
+∆μ = [∆ μ,ij ] ∈ RB×q , (4) where B = |B| is the batch-size. For a sufficiently small 
+
+μ, the per-sample and per-direction central difference ∆μ,ij 
+
+can be expressed as 
+
+∆μ,ij = L(θ+μz j ; ( xi, y i)) −L (θ−μz j ; ( xi, y i)) 2μ
+
+≈ ∇ θ L(θ; ( xi, y i)) ⊤zj = g⊤ 
+
+> xi
+
+zj ,
+
+which approximates the directional derivative of the loss along zj . To mitigate the variance of ZO gradient estimates, we employ Rademacher perturbations, zj ∼ {− 1, +1 }d
+
+(Ma and Huang 2025). In the following subsections, we show that ∆μ provides two complementary views of the optimization process: 1) For a fixed perturbation direction, the variance across samples reflects the heterogeneity of the projected gradi-ents, which indicates how consistently the direction be-haves across different examples .2) For a fixed sample, the variance across perturbation di-rections approximates its gradient norm, which provides 
+
+a ZO proxy for sample difficulty .These observations suggest that the same ZO queries used for gradient estimation can also be used to estimate the reli-ability of perturbation directions. 
+
+Projected Gradient Heterogeneity 
+
+Yin et al. (2018) introduce gradient diversity to character-ize dissimilarity among concurrently computed per-example 38 16 24 32 40 48 56 64 Sample rank (sorted by exact BP gradient norm) 0200 400 600 800 1000 1200 Gradient magnitude       
+
+> Exact BP norm
+> 2
+> c,iq=4 σ
+> 2
+> c,iq=16 σ
+> 2
+> c,iq=64 σ
+
+Figure 2: Sample gradient norm ∥∇ θ L(θt; xi)∥2 and its proxy σ2 
+
+> c,i
+
+estimated with different q (uisng 64 SST-2 sam-ples with OPT-1.3B). 
+
+(a) β = 0 .2 (b) β = 0 .4 (c) β = 1 .0
+
+Figure 3: Comparison of Nj = Var x∈B easy (∆μ, :j ) and 
+
+z⊤ 
+
+> j
+
+Σeasy x zj on SST-2 with OPT-1.3B for different Beasy ra-tios over 100 directions sorted by z⊤ 
+
+> j
+
+Σeasy x zj .gradients and show that it induces a data-dependent bound on the effective batch-size for scalable mini-batch SGD. Complementarily, McCandlish et al. (2018) formalize the gradient noise scale (GNS), a scalar signal-to-noise mea-sure derived from the covariance of per-example gradients, and show that it predicts the critical batch-size in large-batch training. Moreover, Gray et al. (2024) demonstrate that per-example gradient norms enable low-variance GNS estima-tion. Motivated by this connection between sample-wise gra-dient variation and optimization efficiency, we study a direction-wise notion of sample heterogeneity in ZO op-timization. For perturbation direction zj , the cross-sample variance satisfies 
+
+σ2 
+
+> x,j
+
+:= Var x∈B (∆ μ, :j ) ≈ Var x∈B (g⊤ 
+
+> x
+
+zj ) = z⊤ 
+
+> j
+
+Σxzj , (5) where Σx := Ex[( gx − ¯g)( gx − ¯g)⊤] is the cross-sample co-variance of first-order gradient with gx := ∇θ L(θ; ( x, y )) 
+
+and ¯g := Ex[gx].Thus, σ2 
+
+> x,j
+
+measures the variance of per-sample gradi-ents after projection onto zj , equivalently the quadratic form zTj Σxzj of the cross-sample gradient covariance ma-trix along direction zj . It quantifies the degree of sample-wise disagreement observed along this perturbation direc-tion. Our method estimates this projected heterogeneity, and utilizes it as a reliability signal for direction reweighting. 
+
+Easy-Hard Example Selection 
+
+However, high projected heterogeneity is not necessarily detrimental. It may also arise from difficult or informa-tive samples whose gradients deviate from the majority. Directly down-weighting directions with large σ2 
+
+> x,j
+
+may therefore suppress useful learning signals from hard sam-ples and hurt generalization. To decouple informative dif-ficulty from noisy directional inconsistency, we further in-troduce a sample-wise gradient-norm proxy based on cross-direction variance. Prior work has shown that the cross-direction variance over a mini-batch can serve as a proxy for 
+
+∥∇ θ Lθt; B)∥2 (Dang et al. 2025). A sample-wised proxy of 
+
+∥∇ θ L(θt; x)∥2 is given by 
+
+σ2 
+
+> c,i
+
+: = Var z (∆ μ,i :) ≈ Var z (g⊤ 
+
+> x
+
+z)= Ez(︁ g⊤ 
+
+> x
+
+z − Ez (g⊤ 
+
+> x
+
+z))︁ 2 = g⊤ 
+
+> x
+
+Ez(︁ zz ⊤)︁ gx
+
+= ∥∇ θ L(θt; xi)∥2. (6) This proxy is closely related to GraNd, which ranks train-ing samples by the expected norm of their per-example loss gradients (Paul, Ganguli, and Dziugaite 2021). Figure 2shows that σ2 
+
+> c,i
+
+can approximates per-sample gradient-norm. Increasing q can reduces estimation variance but would in-cur greater query cost, we therefore use q = 4 to balance accuracy and efficiency. 
+
+Decoupled Direction Reweighting 
+
+As illustrated in Figure 1, DiZO first estimates per-sample difficulty through cross-direction variance σ2 
+
+> c,i
+
+and and se-lects hard and easy subsets with separate ratios. Then, it estimates the descent signal of each perturbation direc-tion using hard examples, which are more likely to con-tain informative task-adaptation signals. In contrast, direc-tional inconsistency is estimated using σ2 
+
+> x,j
+
+computed on easy examples, whose gradients are typically more stable for measuring the consistency. Combining these two quan-tities yields a direction-wise SNR score, which is used to reweight randomized directions. The pseudocode is pro-vided in Appendix C. Specifically, we use σ2 
+
+> c,i
+
+to partition each mini-batch into hard and easy subsets: the top-α fraction forms Bhard , and the bottom-β fraction forms Beasy . For each perturbation di-rection zj , we estimate its learning signal using the mean finite difference over hard samples 
+
+Sj := Ex∈B hard [∆μ,xj ] ≈ (Ex∈B hard [gx]) ⊤ zj . (7) This signal emphasizes directions that are informative for difficult samples. Meanwhile, we estimate directional incon-sistency using only easy samples 
+
+Nj = Var x∈B easy (∆μ, :j ) = z⊤ 
+
+> j
+
+Σeasy  
+
+> x
+
+zj . (8) 41 20 40 60 80 100 
+
+> Direction rank (ascending cosine)
+> 0.0 0.5 1.0 1.5 2.0 2.5
+> SNR score
+> SNR score cosine similarity 02468
+> cosine similarity
+> ×10 −5
+
+Figure 4: Relationship between the SNR score (9) and cos(ˆ gj , ∇L (θ; B)) . Directions are ranked by 
+
+cos(ˆ gj , ∇L (θ; B)) .Then, we compute a direction-wise SNR as 
+
+SNR j = |Sj |√︁ 
+
+Nj + ϵ . (9) We normalize the scores across the q perturbation directions with a softmax 
+
+wj = exp ( SNR j /τ )∑︁  
+
+> qk=1
+
+exp ( SNR k/τ ) , (10) where τ controls the effective diversity of the directional weights. A smaller τ concentrates the weights on a few high-scoring directions, whereas a larger τ yields a more uniform distribution and preserves greater directional diversity. Using wj as the direction weight, we reweight the q-query RGE in (2) as 
+
+ˆg(θt; B) = 
+
+> q
+
+∑︂ 
+
+> j=1
+
+wj ∆μ(zj )zj . (11) DiZO estimates signal strength from hard examples and directional inconsistency from easy examples. To validate the latter design, we rank 64 SST-2 examples by their exact per-example BP gradient norm with OPT-1.3B and construct easy subsets Beasy with varying ratio β. For each of 100 per-turbation directions, we compare the cross-example variance of finite differences with the corresponding directional pro-jection of the exact gradient covariance. As shown in Fig-ure 3, the gap widens as β increases and harder examples enter the subset, which indicates that hard examples intro-duce substantial directional heterogeneity that should not be treated as pure noise. We further examine whether the resulting SNR score cap-tures perturbation-direction quality. For each mini-batch, we construct hard and easy subsets with α = 0 .75 and β = 0 .5,respectively, and evaluate 100 perturbation directions. For each direction, we compute its SNR score and its ZO-BP alignment, cos(ˆ gj , ∇θ L(θ; B)) , where ˆgj = ∆ μ(zj )zj . As shown in Figure 4, after averaging both quantities across mini-batches, the SNR score generally increases with ZO-BP alignment, which shows that the SNR score (9) can well reflect the direction quality. Additional SNR experiments are provided in Appendix D. 
+
+# Convergence Analysis 
+
+We first introduce several standard assumptions widely used for nonconvex convergence analysis of neural networks: 
+
+Assumption 1 (L-smoothness ). Assume the loss function 
+
+L(x; θ) is L-smooth respect to parameter θ. Denote the global objective by L(θ) = Ex[L(x; θ)] . For any θ, θ ′ ∈ Rd,
+
+∥∇L (θ) − ∇L (θ′)∥ ≤ L∥θ − θ′∥. (12) 
+
+Assumption 2 (Bounded-variance ). The mini-batch first-order gradient has bounded variance 
+
+E∥∇L (θ; B)∥2 ≤ ∥∇L (θ)∥2 + ξ2, (13) where ξ2 is a constant. 
+
+Assumption 3 (Bounded-SNR ). Assume that the SNR score (9) for each direction satisfies 
+
+max SN R j − min SN R j ≤ R. (14) With (14), the normalized weight (10) has upper and lower bounds: w ≤ wj ≤ w, where w = 11+( q−1) e Rτ
+
+and 
+
+w = e Rτ   
+
+> eRτ+( q−1)
+
+. Then, we have the following results. 
+
+Lemma 1. Under Assumptions 1-3, the iteration of DiZO satisfies: 
+
+E[∇L (θt)⊤ ˆgt] ≥ wq ∥∇L (θt)∥2 − (w − w)qξ 2
+
+4
+
+− μLd 32
+
+2 ∥∇L (θt)∥,
+
+(15) 
+
+E[∥ˆgt∥2] ≤ 2wqd (∥∇L (θt)∥2 + ξ2) + μ2L2d3
+
+2 . (16) 
+
+Theorem 1 (Convergence of DiZO ). Assume that A1-A3 hold. With training time T and learning rate η =
+
+qw/ (︂ 2Lqwd + 2 √︂ (Lqwd )2 + T M 
+
+> L(θ0)−L (θ⋆)
+
+)︂ , then the iter-ation of DiZO satisfies: 
+
+1
+
+T 
+
+> T−1
+
+∑︂ 
+
+> 0
+
+E[∥∇L (θt)∥2] ≤ O(︂ 
+
+√Mw2√T)︂ +O(︂ w−ww ξ2)︂ +O(μ2),
+
+(17) 
+
+where M =(︁ 2Lq 3ww (w + w)dξ 2 + L3μ2(q2w2d3 +
+
+qwd 4))︁ /16 .
+
+50 5 10 15 20          
+
+> Training steps (×10 3)
+> 0.2 0.4 0.6 0.8 1.0 1.2
+> Training loss
+> (a)
+> 0510 15 20
+> Training steps (×10 3)
+> 65% 70% 75% 80% 85% 90%
+> Validation accuracy
+> (b)
+> DiZO ( q= 4) MeZO ( q= 4) MeZO ( q= 1)
+
+Figure 5: Loss curve and validation accuracy comparison be-tween DiZO ( q = 4 ), MeZO ( q = 4 ) and MeZO ( q = 1 ) on SST-2 with Llama3-8B. 
+
+Task SST-2 SST-5 SNLI MNLI RTE TREC Avg. 
+
+Zero-shot 79.0 35.5 50.2 48.8 51.4 32.0 49.5 LP 91.3 51.7 80.9 71.5 73.1 89.4 76.3 MeZO 93.3 53.2 83.0 78.3 78.6 94.3 80.1 HiZOO † 95.5 53.2 82.6 77.7 80.0 94.6 80.6 FZOO 94.2 55.1 84.6 79.9 79.1 95.6 81.4 LOZO 94.1 53.0 85.4 80.4 79.7 95.5 81.4 DiZO 94.8 55.4 84.4 79.3 80.5 96.4 81.8 
+
+Table 1: Results on six downstream tasks using RoBERTa-Large (k = 512) . Results for DiZO are averaged over five independent runs. Best results are highlighted in bold .HiZOO † requires 2 × M memory. The proof is provided in Appendix A. From Theorem 1, when we choose η = O( 1√T ), DiZO attains an O( 1√T ) con-vergence rate toward a first-order stationary neighborhood. Figure 5 shows a typical convergence curve of DiZO in com-parison with MeZO and MeZO (q = 4) . Moreover, a de-tailed empirical analysis on the single-step descending prop-erty of DiZO that demonstrates the advantage of the pro-posed reweighting method is provided in Appendix B. 
+
+# Experiments 
+
+We evaluate DiZO across a diverse set of tasks, includ-ing the SuperGLUE benchmark (Wang et al. 2019) and ad-ditional downstream datasets. Our experiments cover both major LLM architectures: RoBERTa-Large (350M) (Liu et al. 2019) as a representative encoder-only model, and OPT-1.3B (Zhang et al. 2022) together with Llama3-8B (Grattafiori et al. 2024) as representative decoder-only Transformer models. Experiments are conducted on A100 GPUs with 80GB memory. 
+
+Masked Language Model 
+
+We first conduct experiments for RoBERTa-Large (350M) on a variety of tasks, including sentiment classification, mul-tiple choice, and topic classification tasks. We sample k ex-amples per class and consider two conditions with k = 16 
+
+and k = 512 , respectively. We compare zero-shot evalua-tion, linear probing (LP) (He et al. 2022), in-context learn-ing (ICL) (Brown et al. 2020), MeZO (Malladi et al. 2023), HiZOO (Zhao et al. 2025b) LOZO (Chen et al. 2025) and FZOO (Dang et al. 2025). The results for k = 512 are presented in Table 1 and the results for k = 16 are provided in Appendix E. DiZO consis-tently matches the strongest existing ZO baselines across both k-shot settings. At k = 16 , it achieves 71.8% aver-age accuracy, outperforming FZOO by 0.4 percentage points and leading on MNLI and TREC. At k = 512 , it reaches 81.8%, matching FZOO and LOZO on average while lead-ing on SST-5, RTE, and TREC. 
+
+Generative Language Models 
+
+We further evaluate DiZO on larger generative OPT and Llama models, including OPT-1.3B and Llama3-8B. We compare DiZO with strong baselines HiZOO, LOZO and PaZO (Zhao et al. 2025a) on SuperGLUE tasks. For each task, we randomly sample 1,000, 500, and 1,000 exam-ples as the training, validation, and test sets, respectively. In addition to full fine-tuning, we also evaluate DiZO under parameter-efficient fine-tuning (PEFT) settings. The results are reported in Tables 2 and 3. 
+
+On OPT-1.3B, DiZO achieves the highest average ac-curacy. Under full fine-tuning and LoRA tuning, DiZO outperforms the strong baseline PaZO by 2.2% and 2.5%, respectively. On Llama 3-8B, DiZO reaches 81.1% average accuracy, exceeding FZOO by 2.8%, and obtains the best or tied-best results on four of nine tasks: CB, WSC, WiC, and COPA . These results demonstrate the scal-ability of the proposed SNR-based direction reweighting to larger generative models and PEFT settings. 
+
+The gains are not explained by additional queries alone. We compare DiZO with uniform-weighted multi-query MeZO ( q = 4 ) using the same perturbation budget and hyperparameters. The results of MeZO with q = 4 in Tables 2 and 3 show that increasing the number of queries can yield distinct improvement in terms of the average accuracy on the tasks. However, DiZO significantly outperforms MeZO (q = 4 ) in all experiments, e.g., OPT-1.3B: 70.9% vs. 69.5% (full-finetuning), 70.2% vs. 68.4% (LoRA), and 67.2% vs. 65.4% (prefix); Llama3-8B: 81.1% vs. 79.9%. These re-sults demonstrate that DiZO’s performance gain stems not only from the increase of query number but also from the proposed directional reweighting method. Ex-periment settings are presented in Appendix E. 
+
+Memory Overhead Comparison 
+
+Figure 6 compares the GPU memory usage monitored by NVIDIA’s nvidia-smi utility, conducted with a per-device 6Method SST-2 RTE CB BoolQ WSC WiC MultiRC Copa ReCoRD Average 
+
+Zero-shot 53.5 53.0 39.3 45.7 43.3 51.5 45.4 75.0 70.5 53.0 ICL 80.0 53.0 46.4 58.7 47.1 51.1 46.2 69.0 71.0 58.1 MeZO 88.5 66.1 67.8 63.4 57.6 60.6 56.3 76.0 72.3 67.6 MeZO (LoRA) 88.5 59.9 60.7 63.0 54.8 58.2 58.9 77.0 70.6 65.7 MeZO (prefix) 91.3 62.5 67.9 64.1 51.2 54.2 57.2 75.0 71.0 66.0 MeZO ( q = 4 ) 88.3 62.1 78.6 68.8 62.5 61.1 58.4 75.0 70.4 69.5 MeZO ( q = 4 , LoRA) 88.8 68.2 71.4 67.0 63.5 55.0 58.3 72.0 71.6 68.4 MeZO ( q = 4 , prefix) 88.8 57.0 67.6 63.0 58.7 55.2 52.0 71.0 71.9 65.0 HiZOO 88.5 64.3 67.9 61.4 62.5 62.2 59.3 73.0 71.9 67.9 HiZOO (LoRA) 88.5 64.6 69.6 63.1 54.8 60.6 58.9 76.0 72.5 67.6 HiZOO (prefix) 91.3 63.2 67.9 63.6 57.7 53.8 54.5 75.0 70.9 66.4 PaZO 89.0 66.4 69.6 63.4 61.5 63.2 57.6 75.0 72.1 68.6 PaZO (LoRA) 88.5 62.8 73.2 63.4 54.8 58.2 58.9 77.0 72.1 67.7 PaZO (prefix) 91.3 62.3 67.9 63.4 57.7 53.8 57.2 75.0 71.0 66.6 DiZO 92.0 66.4 76.8 65.0 65.4 62.8 59.2 78.0 71.5 70.8 
+
+DiZO (LoRA) 91.1 64.6 75.0 66.7 65.4 59.9 61.6 75.0 72.1 70.2 
+
+DiZO (prefix) 87.1 60.0. 69.6 62.8 65.4 58.0 56.5 75.0 70.8 67.2 
+
+Table 2: Results on OPT-1.3B using 1000 samples. We consider full fine-tuning, LoRA and prefix-tuning. The best results under the same fine-tuning setting are highlighted in bold .
+
+Method SST-2 RTE CB BoolQ WSC WIC MultiRC Copa ReCoRD Average 
+
+MeZO 92.2 74.4 69.5 76.7 63.5 57.8 77.6 88.0 85.6 76.1 MeZO ( q = 4 ) 89.4 82.3 89.3 81.5 64.4 62.9 83.1 87.0 79.9 79.9 HiZOO-L 94.3 75.1 69.6 77.1 63.5 57.7 77.9 89.0 85.6 76.6 FZOO 94.3 77.6 69.6 81.8 65.4 60.8 81.5 88.0 85.3 78.3 DiZO 92.4 79.1 89.3 81.3 70.2 65.2 81.4 90.0 81.1 81.1 
+
+Table 3: Results on Llama3-8B on nine downstream tasks using 1000 samples. 1.3B 2.7B 6.7B 13B 30B 
+
+> OPT Models
+> 110 100 1000
+> Peak Memory (GB)
+> Zero-shot ICL FO-Adam(FT) MeZO HiZOO DiZO
+> 7x 8x 11x 12x 11x
+
+Figure 6: Comparison of GPU peak memory usage with dif-ferent OPT models on the MultiRC task (400 tokens per ex-ample on average). batch size of 1. MeZO and DiZO have memory overhead comparable to that of the zero-shot baseline, substantially lower than that required by FO optimization methods. In contrast, HiZOO introduces additional memory consump-tion due to the need to store Hessian information. In addi-tion, the memory overhead comparison of MeZO (q = 4) ,DiZO and FO on other tasks are provided in Appendix F. −0.75 −0.5 −0.25 0 0.25 0.5 0.75 1                                                          
+
+> Easy-subset ratio β
+> 10.75 0.5 0.25 0−0.25 −0.5 −0.75
+> Hard-subset ratio  α
+> +1.72 +0.80 +0.69 +0.34 +2.87 +3.10 +2.52 +1.38 +1.15 +1.38 +1.49 +0.34 +2.87 +2.98 +2.29 +1.15 +1.15 +1.38 +2.29 +0.57 +2.64 +2.52 +2.64 +1.83 +1.83 +1.26 +1.72 +0.80 +2.06 +1.83 +2.41 +1.83 -1.03 +0.23 +0.57 +0.00 +0.11 +0.57 -1.15 -2.64 +0.23 +0.11 +1.03 +0.23 -0.57 +0.23 +0.34 +0.23 +0.11 +0.34 +0.80 +0.46 +1.49 +0.57 +0.80 +0.57 +0.69 +0.80 +0.46 +0.00 +2.41 +2.18 +0.57 +0.92
+> −4 −2 024
+> Accuracy gain ( %)
+> MeZO baseline Best score
+
+Figure 7: Test accuracy for different hard-subset ratio α and easy-subset ratio β. We subtracted the accuracy of MeZO (q = 4 ) to highlight the difference. 
+
+Computational Complexity 
+
+Figure 5 compares the loss curves of DiZO and MeZO on SST-2 with Llama 3-8B. DiZO achieves comparable accu-racy in approximately half as many iterations as MeZO. 7Method convergence step per-step runtime          
+
+> MeZO 15500 81.41 ms MeZO ( q= 4 )19000 324.19 ms HiZOO 16500 145.11 ms DiZO 17000 324.37 ms
+
+Table 4: Runtime comparison for full fine-tuning OPT-1.3B on SST-2. We report the average runtime per step and con-vergence step of each method.                 
+
+> Task DiZO Uniform Random Reverse
+> SST2 91.3 88.3 86.5 81.0 RTE 66.4 62.1 62.1 61.7 Copa 78.0 75.0 76.0 73.0
+
+Table 5: Test accuracy (%) under different direction-weight assignments ( q = 4 , α = 0 .75 , β = 0 .5). Uniform uses equal weights, Random permutes the DiZO weights, Reverse 
+
+pairs larger weights with lower-SNR directions. Table 4 compares the convergence step and the aver-age runtime per iteration. Using two-sided finite difference, while MeZO and HiZOO only require 2 or 3 forward eval-uations per update, DiZO and MeZO ( q = 4 ) require 2q for-ward evaluations per update, thus have larger per-step run-time. In addition, DiZO introduces only lightweight opera-tions on the finite-difference matrix ∆μ ∈ RB×q . Comput-ing the sample- and direction-level statistics costs O(Bq )
+
+time, while sorting examples to construct the hard and easy subsets costs at most O(B log B). The resulting overhead, 
+
+O(Bq + B log B) time and O(Bq ) memory, is negligible relative to language-model forward evaluations. 
+
+Ablation Study 
+
+Effectiveness of direction reweighting: To examine whether DiZO’s improvement relies on correctly matching the computed weights to their corresponding directions, we compute DiZO weights for four directions using α = 0 .75 
+
+and β = 0 .5, while altering only the assignment between weights and directions. Random randomly permutes the weights across directions, whereas Reverse assigns larger weights to directions with lower SNR. Both variants un-derperform DiZO, as shown in Table 5. Reverse performs worst, falling below uniform MeZO ( q = 4 ) on all tasks. The results show that DiZO benefits from correctly associ-ating larger weights with more informative directions. 
+
+Ablation on α and β: We study the sensitivity of DiZO to the Bhard and Beasy ratios. On SST-2 with OPT-1.3B, We sweep α, β ∈ {− 0.75 , −0.5, −0.25 , 0, 0.25 , 0.5, 0.75 , 1},
+
+yielding 64 configurations. For α > 0, the numerator in (9) uses the hardest α fraction of examples, whereas α < 0 re-verses the selection and uses the easiest |α| fraction. Simi-larly, β > 0 computes the denominator in (9) from the eas-iest β fraction, whereas β < 0 uses the hardest |β| fraction. Setting α = 0 or β = 0 disables numerator- or denominator-based weighting, respectively, while (α, β ) = (0 , 0) recov-ers MeZO ( q = 4 ). Figure 7 reports the accuracy change relative to this uni-form baseline. Configurations with α > 0 and β > 0
+
+generally perform better, indicating that estimating signal strength from hard examples and directional inconsistency from easy examples is effective. In contrast, reversed or one-sided weighting yields smaller and less consistent gains, and can underperform uniform weighting. These results support the joint use of both components in DiZO. Additional results are presented in Appendix G. 
+
+# Conclusion 
+
+We presented DiZO, a direction reweighting method for memory-efficient ZO fine-tuning of LLMs. DiZO exploits the per-sample finite-difference matrix to estimate both sam-ple difficulty and directional consistency, and constructs a direction-wise SNR score to reweight randomized direc-tions in ZO gradient estimation. Experiments on various models show that DiZO improves fine-tuning performance over strong ZO baselines. These results suggest that sample-heterogeneity-aware direction reweighting is an effective strategy for improving ZO fine-tuning of LLMs. 
+
+# Acknowledgments 
+
+This work was supported in part by the Brain Science and Brain-like Intelligence Technology-National Science and Technology Major Project under Grant 2022ZD0208700, the National Natural Science Foundation of China (NSFC) under Grant 62676243, and Shanghai Pilot Industry Inno-vation and Development Project (Artificial Intelligence Pro-gram) under Grant 2025-GZL-RGZN-01033. 
+
+# References 
+
+Brown, T.; Mann, B.; Ryder, N.; Subbiah, M.; Kaplan, J. D.; Dhariwal, P.; Neelakantan, A.; Shyam, P.; Sastry, G.; Askell, A.; et al. 2020. Language models are few-shot learners. 
+
+Advances in Neural Information Processing Systems , 33: 1877–1901. Chen, A.; Zhang, Y.; Jia, J.; Diffenderfer, J.; Parasyris, K.; Liu, J.; Zhang, Y.; Zhang, Z.; Kailkhura, B.; and Liu, S. 2024. DeepZero: Scaling Up Zeroth-Order Optimization for Deep Model Training. In Kim, B.; Yue, Y.; Chaudhuri, S.; 8Fragkiadaki, K.; Khan, M.; and Sun, Y., eds., International Conference on Learning Representations , 50185–50206. Chen, Y.; Zhang, Y.; Cao, L.; Yuan, K.; and Wen, Z. 2025. Enhancing zeroth-order fine-tuning for language models with low-rank structures. In The Thirteenth International Conference on Learning Representations .Cheng, S.; Wu, G.; and Zhu, J. 2021. On the conver-gence of prior-guided zeroth-order optimization algorithms. 
+
+Advances in Neural Information Processing Systems , 34: 14620–14631. Dang, S.; Guo, Y.; Zhao, Y.; Ye, H.; Zheng, X.; Dai, G.; and Tsang, I. W. 2025. FZOO: Fast Zeroth-Order Optimizer for Fine-Tuning Large Language Models towards Adam-Scale Speed. arXiv preprint arXiv:2506.09034 .Duchi, J. C.; Jordan, M. I.; Wainwright, M. J.; and Wibisono, A. 2015. Optimal rates for zero-order convex optimization: The power of two function evaluations. IEEE Transactions on Information Theory , 61(5): 2788–2806. Gao, T.; Fisch, A.; and Chen, D. 2021. Making Pre-trained Language Models Better Few-shot Learners. In Proceedings of the 59th Annual Meeting of the Association for Computa-tional Linguistics and the 11th International Joint Confer-ence on Natural Language Processing .Gautam, T.; Park, Y.; Zhou, H.; Raman, P.; and Ha, W. 2024. Variance-reduced zeroth-order methods for fine-tuning lan-guage models. In Proceedings of the 41st International Con-ference on Machine Learning , 15180–15208. Ghadimi, S.; and Lan, G. 2013. Stochastic first-and zeroth-order methods for nonconvex stochastic program-ming. SIAM Journal on Optimization , 23(4): 2341–2368. Grattafiori, A.; Dubey, A.; Jauhri, A.; Pandey, A.; Kadian, A.; Al-Dahle, A.; Letman, A.; Mathur, A.; Schelten, A.; Vaughan, A.; et al. 2024. The Llama 3 Herd of Models. arXiv:2407.21783. Gray, G.; Tiwari, A.; Bergsma, S.; and Hestness, J. 2024. Normalization Layer Per-Example Gradients are Sufficient to Predict Gradient Noise Scale in Transformers. In Glober-son, A.; Mackey, L.; Belgrave, D.; Fan, A.; Paquet, U.; Tom-czak, J.; and Zhang, C., eds., Advances in Neural Informa-tion Processing Systems , volume 37, 93510–93539. Curran Associates, Inc. Guo, W.; Long, J.; Zeng, Y.; Liu, Z.; Yang, X.; Ran, Y.; Gardner, J. R.; Bastani, O.; De Sa, C.; Yu, X.; Chen, B.; and Xu, Z. 2025. Zeroth-Order Fine-Tuning of LLMs with Transferable Static Sparsity. In The Thirteenth International Conference on Learning Representations .He, K.; Chen, X.; Xie, S.; Li, Y.; Dollár, P.; and Girshick, R. 2022. Masked autoencoders are scalable vision learners. In Proceedings of the IEEE/CVF conference on computer vision and pattern recognition , 16000–16009. Houlsby, N.; Giurgiu, A.; Jastrzebski, S.; Morrone, B.; de Laroussilhe, Q.; Gesmundo, A.; Attariyan, M.; and Gelly, S. 2019. Parameter-Efficient Transfer Learning for NLP. In 
+
+International Conference on Machine Learning .Hu, E. J.; Shen, Y.; Wallis, P.; Allen-Zhu, Z.; Li, Y.; Wang, S.; Wang, L.; Chen, W.; et al. 2022. Lora: Low-rank adapta-tion of large language models. ICLR , 1(2): 3. Ji, K.; Wang, Z.; Zhou, Y.; and Liang, Y. 2019. Improved zeroth-order variance reduced algorithms and analysis for nonconvex optimization. In International Conference on Machine Learning , 3100–3109. Jiang, S.; Chen, Q.; Pan, Y.; Xiang, Y.; Lin, Y.; Wu, X.; Liu, C.; and Song, X. 2024. Zo-adamu optimizer: Adapting per-turbation by the momentum and uncertainty in zeroth-order optimization. In Proceedings of the AAAI Conference on Artificial Intelligence , volume 38, 18363–18371. Kingma, D. P.; and Ba, J. L. 2014. Adam: A method for stochastic optimization. arXiv preprint arXiv:1412.6980 .Lester, B.; Al-Rfou, R.; and Constant, N. 2021. The Power of Scale for Parameter-Efficient Prompt Tuning. In Proceed-ings of the 2021 Conference on Empirical Methods in Natu-ral Language Processing .Li, X. L.; and Liang, P. 2021. Prefix-tuning: Optimiz-ing continuous prompts for generation. arXiv preprint arXiv:2101.00190 .Liu, S.; Kailkhura, B.; Chen, P.-Y.; Ting, P.; Chang, S.; and Amini, L. 2018. Zeroth-order stochastic variance reduction for nonconvex optimization. Advances in neural information processing systems , 31. Liu, X.; Ji, K.; Fu, Y.; Tam, W.; Du, Z.; Yang, Z.; and Tang, J. 2022. P-Tuning: Prompt Tuning Can Be Comparable to Fine-tuning Across Scales and Tasks. In Muresan, S.; Nakov, P.; and Villavicencio, A., eds., Proceedings of the 60th Annual Meeting of the Association for Computational Linguistics (Volume 2: Short Papers) .Liu, Y.; Ott, M.; Goyal, N.; Du, J.; Joshi, M.; Chen, D.; Levy, O.; Lewis, M.; Zettlemoyer, L.; and Stoyanov, V. 2019. Roberta: A robustly optimized bert pretraining ap-proach. arXiv preprint arXiv:1907.11692 .Liu, Y.; Zhu, Z.; Gong, C.; Cheng, M.; Hsieh, C.-J.; and You, Y. 2026. Sparse mezo: Less parameters for better perfor-mance in zeroth-order llm fine-tuning. Advances in Neural Information Processing Systems , 38: 21139–21169. Loshchilov, I.; and Hutter, F. 2017. Decoupled weight decay regularization. arXiv preprint arXiv:1711.05101 .Ma, S.; and Huang, H. 2025. Revisiting zeroth-order op-timization: Minimum-variance two-point estimators and di-rectionally aligned perturbations. In The Thirteenth Interna-tional Conference on Learning Representations .Malladi, S.; Gao, T.; Nichani, E.; Damian, A.; Lee, J. D.; Chen, D.; and Arora, S. 2023. Fine-tuning language models with just forward passes. Advances in Neural Information Processing Systems , 36: 53038–53075. 9McCandlish, S.; Kaplan, J.; Amodei, D.; and Team, O. D. 2018. An empirical model of large-batch training. arXiv preprint arXiv:1812.06162 .Nesterov, Y.; and Spokoiny, V. 2017a. Random Gradient-Free Minimization of Convex Functions. Foundations of Computational Mathematics , 17(2): 527–566. Nesterov, Y.; and Spokoiny, V. 2017b. Random gradient-free minimization of convex functions. Foundations of Compu-tational Mathematics , 17(2): 527–566. Paul, M.; Ganguli, S.; and Dziugaite, G. K. 2021. Deep Learning on a Data Diet: Finding Important Examples Early in Training. In Ranzato, M.; Beygelzimer, A.; Dauphin, Y.; Liang, P.; and Vaughan, J. W., eds., Advances in Neural Information Processing Systems , volume 34, 20596–20607. Curran Associates, Inc. Peng, Y.; Liu, Y.; Wen, F.; and Chen, X. 2025. MUZO: Leveraging Multiple Queries and Momentum for Zeroth-Order Fine-Tuning of Large Language Models. In Proceed-ings of Conference on Empirical Methods in Natural Lan-guage Processing , 8577–8595. Shin, T.; Razeghi, Y.; IV, R. L. L.; Wallace, E.; and Singh, S. 2020. AutoPrompt: Eliciting Knowledge from Language Models with Automatically Generated Prompts. In Proceed-ings of the 2020 Conference on Empirical Methods in Natu-ral Language Processing (EMNLP) , 4222–4235. Singhal, U.; Cheung, B.; Chandra, K.; Ragan-Kelley, J.; Tenenbaum, J. B.; Poggio, T. A.; and Yu, S. X. 2023. How to guess a gradient. arXiv preprint arXiv:2312.04709 .Spall, J. 1992. Multivariate stochastic approximation using a simultaneous perturbation gradient approximation. IEEE Transactions on Automatic Control , 37(3): 332–341. Spall, J. C. 1987. A stochastic approximation technique for generating maximum likelihood parameter estimates. In 
+
+1987 American control conference , 1161–1167. IEEE. Sun, Y.; Huang, T.; Ding, L.; Shen, L.; and Tao, D. 2025. TeZO: Empowering the Low-Rankness on the Temporal Di-mension in the Zeroth-Order Optimization for Fine-tuning LLMs. arXiv preprint arXiv:2501.19057 .Wang, A.; Pruksachatkun, Y.; Nangia, N.; Singh, A.; Michael, J.; Hill, F.; Levy, O.; and Bowman, S. 2019. Su-perglue: A stickier benchmark for general-purpose language understanding systems. Advances in neural information pro-cessing systems , 32. Wang, F.; Shen, L.; Ding, L.; Xue, C.; Liu, Y.; and Ding, C. 2024. Simultaneous computation and memory efficient zeroth-order optimizer for fine-tuning large language mod-els. arXiv preprint arXiv:2410.09823 .Wang, Y.; Du, S.; Balakrishnan, S.; and Singh, A. 2018. Stochastic zeroth-order optimization in high dimensions. In International Conference on Artificial Intelligence and Statistics , 1356–1365. Yang, Y.; Zhen, K.; Banijamali, E.; Mouchtaris, A.; and Zhang, Z. 2024. Adazeta: Adaptive zeroth-order tensor-train adaption for memory-efficient large language models fine-tuning. In Proceedings of the 2024 Conference on Empirical Methods in Natural Language Processing , 977–995. Yin, D.; Pananjady, A.; Lam, M.; Papailiopoulos, D.; Ram-chandran, K.; and Bartlett, P. 2018. Gradient diversity: a key ingredient for scalable distributed learning. In International Conference on Artificial Intelligence and Statistics , 1998– 2007. Zhang, K.; Li, H.; Zhao, Y.; Sun, Y.; and Zhang, H. 2025. Learning a Zeroth-Order Optimizer for Fine-Tuning LLMs. 
+
+arXiv preprint arXiv:2510.00419 .Zhang, S.; Roller, S.; Goyal, N.; Artetxe, M.; Chen, M.; Chen, S.; Dewan, C.; Diab, M.; Li, X.; Lin, X. V.; et al. 2022. Opt: Open pre-trained transformer language models. arXiv preprint arXiv:2205.01068 .Zhang, Y.; Li, P.; Hong, J.; Li, J.; Zhang, Y.; Zheng, W.; Chen, P.-Y.; Lee, J.; Yin, W.; Hong, M.; Wang, Z.; Liu, S.; and Chen, T. 2024. Revisiting Zeroth-Order Optimization for Memory-Efficient LLM Fine-Tuning: A Benchmark. In 
+
+International Conference on Machine Learning .Zhao, H.; Ding, S.; Fang, C.; and Lin, Z. 2025a. PaZO: Preconditioned Accelerated Zeroth-Order Optimization for Fine-Tuning LLMs. In The Thirty-ninth Annual Conference on Neural Information Processing Systems (NeurIPS) .Zhao, J.; Zhang, Z. A.; Chen, B.; Wang, Z.; Anandkumar, A.; and Tian, Y. 2024. GaLore: Memory-Efficient LLM Training by Gradient Low-Rank Projection. In International Conference on Machine Learning .Zhao, Y.; Dang, S.; Ye, H.; Dai, G.; Qian, Y.; and Tsang, I. 2025b. Second-Order Fine-Tuning without Pain for LLMs: A Hessian Informed Zeroth-Order Optimizer. In Yue, Y.; Garg, A.; Peng, N.; Sha, F.; and Yu, R., eds., Inter-national Conference on Learning Representations , volume 2025, 43496–43520. Zhao, Y.; Dang, S.; Ye, H.; Dai, G.; Qian, Y.; and Tsang, I. W. 2025c. Second-order fine-tuning without pain for llms: A hessian informed zeroth-order optimizer. In The Thir-teenth International Conference on Learning Representa-tions .10 Supplementary Material A Proof of Lemma 1 and Theorem 1 
+
+We first introduce several standard assumptions widely used for nonconvex convergence analysis of neural networks: 
+
+Assumption 1 (L-smoothness ). Assume the loss function L(x; θ) is L-smooth respect to parameter θ. Denote the global objective by L(θ) = Ex[L(x; θ)] . For any θ, θ ′ ∈ Rd,
+
+∥∇L (θ) − ∇L (θ′)∥ ≤ L∥θ − θ′∥. (A.1) 
+
+Assumption 2 (Bounded-variance ). The mini-batch first-order gradient has bounded variance 
+
+E∥∇L (θ; B)∥2 ≤ ∥∇L (θ)∥2 + ξ2, (A.2) where ξ2 is a constant. 
+
+Assumption 3 (Bounded-SNR ). Assume that the SNR score for each direction satisfies 
+
+max SN R j − min SN R j ≤ R. (A.3) 
+
+Proposition 1. Under Assumption 3, the lower bound and upper bound of the normalized weight wj is 
+
+w ≤ wj ≤ w, w = 11 + ( q − 1) e Rτ
+
+,w = e Rτ
+
+e Rτ + ( q − 1) 
+
+(A.4) 
+
+Proof. For softmax-normalized weights: 
+
+wj = eSN R j /τ ∑︁  
+
+> qk=1
+
+eSN R k /τ 
+
+= 11 + ∑︁ qk̸ =j e(SN R k −SN R j )/τ 
+
+(A.5) Under Assumption 3, 
+
+−R ≤ SN R k − SN R j ≤ R. (A.6) Thus, We obtain the upper and lower bounds of the weights: 
+
+11 + ∑︁ qk̸ =j eR/τ ≤wj ≤ 11 + ∑︁ qk̸ =j e−R/τ 
+
+w = 11 + ( q − 1) eR/τ ≤wj ≤ 11 + ( q − 1) e−R/τ = w
+
+(A.7) This complete the proof. 
+
+Lemma 1. Under Assumptions 1-3, the iteration of DiZO satisfies: 
+
+E[∇L (θt)⊤ ˆgt] ≥ wq ∥∇L (θt)∥2 − (w − w)qξ 2
+
+4 − μLd 32
+
+2 ∥∇L (θt)∥, (A.8) 
+
+E[∥ˆgt∥2] ≤ 2wqd (∥∇L (θt)∥2 + ξ2) + μ2L2d3
+
+2 . (A.9) 11 Proof. As stated in Lagrange’s Mean Value Theorem, 
+
+L(θt + μz t,j ; B) = L(θt; B) + μ∇L (θt; B)⊤zt,j + μ2
+
+2 z⊤ 
+
+> t,j
+
+∇2L(θ(1)  
+
+> t
+
+; B)zt,j 
+
+L(θt − μz t,j ; B) = L(θt; B) − μ∇L (θt; B)⊤zt,j + μ2
+
+2 z⊤ 
+
+> t,j
+
+∇2L(θ(2)  
+
+> t
+
+; B)zt,j 
+
+(A.10) where, θ(1)  
+
+> t
+
+= λ1θt + (1 − λ1)( θt + μz t,j ), θ(2)  
+
+> t
+
+= λ2θt + (1 − λ2)( θt − μz t,j ). Therefore, the finite difference can be written as: 
+
+∆μ(zt,j ) = L(θt + μz t,j ; B) − L (θt − μz t,j ; B)2μ
+
+= ∇L (θt; B)⊤zt,j + μ
+
+4 (z⊤ 
+
+> t,j
+
+∇2L(θ(1)  
+
+> t
+
+; B)zt,j − z⊤ 
+
+> t,j
+
+∇2L(θ(2)  
+
+> t
+
+; B)zt,j )
+
+(A.11) 
+
+Bias of DiZO Substituting the above expression into the DiZO weighted gradient ˆgt = Σ qj wj ∆μ(zt,j )zt,j and calculating the mathematical expectation with respect to the randomness of the direction yields: 
+
+E[ ˆ gt] = 
+
+> q
+
+∑︂ 
+
+> j
+
+E[︂ wj(︂ ∇L (θt; B)⊤zt,j )︂ zt,j ]︂ + μ
+
+4
+
+> q
+
+∑︂ 
+
+> j
+
+E[︂ wj (z⊤ 
+
+> t,j
+
+∇2L(θ(1)  
+
+> t
+
+; B)zt,j − z⊤ 
+
+> t,j
+
+∇2L(θ(2)  
+
+> t
+
+; B)zt,j )zt,j ]︂ . (A.12) For the second-order Hessian error term, it follows from the L-smooth that, 
+
+|(z⊤ 
+
+> t,j
+
+∇2L(θ(1)  
+
+> t
+
+; B)zt,j − z⊤ 
+
+> t,j
+
+∇2L(θ(2)  
+
+> t
+
+; B)zt,j )| ≤ | z⊤ 
+
+> t,j
+
+∇2L(θ(1)  
+
+> t
+
+; B)zt,j | + |z⊤ 
+
+> t,j
+
+∇2L(θ(2)  
+
+> t
+
+; B)zt,j |≤ 2L ∥ zt,j ∥2= 2 Ld (A.13) Thus, the finite-difference residuals satisfy: ⃦⃦⃦⃦⃦⃦ 
+
+μ
+
+4
+
+> q
+
+∑︂ 
+
+> j
+
+E[︂ wj (z⊤ 
+
+> t,j
+
+∇2L(θ(1)  
+
+> t
+
+; B)zt,j − z⊤ 
+
+> t,j
+
+∇2L(θ(2)  
+
+> t
+
+; B)zt,j )zt,j ]︂⃦⃦⃦⃦⃦⃦ ≤ μ
+
+4
+
+> q
+
+∑︂ 
+
+> j
+
+wj (2 Ld )√d = μLd 32
+
+2 = O(μ) (A.14) For convenience, we denote: 
+
+Bμ = μ
+
+4
+
+> q
+
+∑︂ 
+
+> j
+
+E[︂ wj (z⊤ 
+
+> t,j
+
+∇2L(θ(1)  
+
+> t
+
+; B)zt,j − z⊤ 
+
+> t,j
+
+∇2L(θ(2)  
+
+> t
+
+; B)zt,j )zt,j ]︂ 
+
+b(t) 
+
+> μ,j
+
+= μ
+
+4 (z⊤ 
+
+> t,j
+
+∇2L(θ(1)  
+
+> t
+
+; B)zt,j − z⊤ 
+
+> t,j
+
+∇2L(θ(2)  
+
+> t
+
+; B)zt,j ).
+
+(A.15) So that, ∥ Bμ ∥≤ μLd 32 
+
+> 2
+
+, |b(t) 
+
+> μ,j
+
+| ≤ μLd  
+
+> 2
+
+, ∆μ(zt,j ) = ∇L (θt; B)⊤zt,j + b(t)
+
+> μ,j
+
+Therefore, the bias of the DiZO gradient relative to the BP gradient satisfies: 
+
+E[ ˆ gt] = 
+
+> q
+
+∑︂ 
+
+> j
+
+E[︂ wj(︂ ∇L (θt; B)⊤zt,j )︂ zt,j ]︂ + Bμ.
+
+=
+
+> q
+
+∑︂ 
+
+> j
+
+E[︂ (wj − 1
+
+q )(︂ ∇L (θt; B)⊤zt,j )︂ zt,j ]︂ + 1
+
+q
+
+> q
+
+∑︂ 
+
+> j
+
+E[︂(︂ ∇L (θt; B)⊤zt,j )︂ zt,j ]︂ + Bμ
+
+=
+
+> q
+
+∑︂ 
+
+> j
+
+E[︂ (wj − 1
+
+q )(︂ ∇L (θt; B)⊤zt,j )︂ zt,j ]︂ + E[︂ zt,j z⊤
+
+> t,j
+
+]︂ ∇L (θt; B) + Bμ
+
+= ∇L (θt; B) + Bμ +
+
+> q
+
+∑︂ 
+
+> j
+
+E[︂ (wj − 1
+
+q )(︂ ∇L (θt; B)⊤zt,j )︂ zt,j ]︂ .
+
+(A.16) DiZO’s bias is related to finite difference errors and non-uniform weighting. 12 Effective First-Order Descent Next, we will prove the magnitude of its effective first-order descent: 
+
+∇L (θt)⊤ ˆgt =∑︂ 
+
+> j
+
+wj ∆μ(zj )∇L (θt)⊤zt,j 
+
+=∑︂ 
+
+> j
+
+wj (∇L (θt; B)⊤zt,j + b(t) 
+
+> μ,j
+
+)∇L (θt)⊤zt,j 
+
+=∑︂ 
+
+> j
+
+(wj − w)(︂ ∇L (θt)⊤zt,j + ϵ⊤ 
+
+> t
+
+zt,j )︂ (∇L (θt)⊤zt,j ) + w∑︂ 
+
+> j
+
+(︂ 
+
+∇L (θt)⊤zt,j + ϵ⊤ 
+
+> t
+
+zt,j )︂ (∇L (θt)⊤zt,j )+∑︂ 
+
+> j
+
+wj b(t) 
+
+> μ,j
+
+(∇L (θt)⊤zt,j )
+
+≥ w∑︂ 
+
+> j
+
+(︂ 
+
+(∇L (θt)⊤zt,j )2 + ( ϵ⊤ 
+
+> t
+
+zt,j )( ∇L (θt)⊤zt,j ))︂ − (w − w)∑︂ 
+
+> j
+
+(ϵ⊤ 
+
+> t
+
+zt,j )2
+
+4+∑︂ 
+
+> j
+
+wj b(t) 
+
+> μ,j
+
+(∇L (θt)⊤zt,j )
+
+(A.17) For any case, (∇L (θt)⊤zt,j + ϵ⊤ 
+
+> t
+
+zt,j )( ∇L (θt)⊤zt,j ) ≥ − (ϵ⊤   
+
+> tzt,j )2
+> 4
+
+, thus, 
+
+∇L (θt)⊤ ˆgt =∑︂ 
+
+> j
+
+(wj − w)(︂ ∇L (θt)⊤zt,j + ϵ⊤ 
+
+> t
+
+zt,j )︂ (∇L (θt)⊤zt,j ) + w∑︂ 
+
+> j
+
+(︂ 
+
+∇L (θt)⊤zt,j + ϵ⊤ 
+
+> t
+
+zt,j )︂ (∇L (θt)⊤zt,j )+∑︂ 
+
+> j
+
+wj b(t) 
+
+> μ,j
+
+(∇L (θt)⊤zt,j )
+
+≥∑︂ 
+
+> j
+
+(wj − w)(︂ − (ϵ⊤ 
+
+> t
+
+zt,j )2
+
+4)︂ + w∑︂ 
+
+> j
+
+(︂ 
+
+∇L (θt)⊤zt,j + ϵ⊤ 
+
+> t
+
+zt,j )︂ (∇L (θt)⊤zt,j )+∑︂ 
+
+> j
+
+wj b(t) 
+
+> μ,j
+
+(∇L (θt)⊤zt,j )
+
+≥ w∑︂ 
+
+> j
+
+(︂ 
+
+(∇L (θt)⊤zt,j )2 + ( ϵ⊤ 
+
+> t
+
+zt,j )( ∇L (θt)⊤zt,j ))︂ − (w − w)∑︂ 
+
+> j
+
+(ϵ⊤ 
+
+> t
+
+zt,j )2
+
+4+∑︂ 
+
+> j
+
+wj b(t) 
+
+> μ,j
+
+(∇L (θt)⊤zt,j )
+
+(A.18) Utilizing equation A.14, we can further obtain: ⃓⃓⃓⃓⃓⃓∑︂ 
+
+> j
+
+wj b(t) 
+
+> μ,j
+
+(∇L (θt)⊤zt,j )⃓⃓⃓⃓⃓⃓ ≤∑︂ 
+
+> j
+
+wj⃓⃓⃓ b(t) 
+
+> μ,j
+
+(∇L (θt)⊤zt,j )⃓⃓⃓ ≤ μLd 32
+
+2 ∥ ∇L (θt) ∥ (A.19) Therefore, the first-order decline can be written as, 
+
+∇L (θt)⊤ ˆgt ≥ w∑︂ 
+
+> j
+
+(︂ 
+
+(∇L (θt)⊤zt,j )2 + ( ϵ⊤ 
+
+> t
+
+zt,j )( ∇L (θt)⊤zt,j ))︂ − (w − w)∑︂ 
+
+> j
+
+(ϵ⊤ 
+
+> t
+
+zt,j )2
+
+4
+
+− μLd 32
+
+2 ∥ ∇L (θt) ∥
+
+(A.20) Since the random errors ϵt and zt,j ∼ { +1 , −1}d are independent of each other and E[ϵt] = 0 , E[zz ⊤] = Id, taking the 13 mathematical expectation of the random variables on both sides of the equation A.20 yields: 
+
+E[∇L (θt)⊤ ˆgt] ≥ w∑︂ 
+
+> j
+
+E(︂ (∇L (θt)⊤zt,j )2)︂ + w∑︂ 
+
+> j
+
+E[( ϵ⊤ 
+
+> t
+
+zt,j )( ∇L (θt)⊤zt,j )] 
+
+− (w − w)∑︂ 
+
+> j
+
+E[( ϵ⊤ 
+
+> t
+
+zt,j )2]4 − μLd 32
+
+2 ∥ ∇L (θt) ∥
+
+= wq ∥ ∇L (θt) ∥2 −(w − w)∑︂ 
+
+> j
+
+∥ ϵt ∥2
+
+4 − μLd 32
+
+2 ∥ ∇L (θt) ∥≥ wq ∥ ∇L (θt) ∥2 − (w − w)qξ 2
+
+4 − μLd 32
+
+2 ∥ ∇L (θt) ∥≥ wq ∥ ∇L (θt) ∥2 − (w − w)qξ 2
+
+4 − μ2L2d3
+
+8wq − wq ∥ ∇L (θt) ∥2
+
+2= wq ∥ ∇L (θt) ∥2
+
+2 − (w − w)qξ 2
+
+4 − μ2L2d3
+
+8wq 
+
+(A.21) 
+
+The Norm of DiZO Since the squared norm is a convex function, and Σj wj = 1 , w j > 0, by Jensen’s inequality, 
+
+E[∥ ˆgt ∥2] = E[∥ Σj wj ∆μ(zj )zj ∥2]
+
+≤ Σj E[wj ∥ ∆μ(zj )zj ∥2]= Σ j E[wj ∆μ(zj )2d]= Σ j E[wj (∇L (θt; B)⊤zt,j + b(t) 
+
+> μ,j
+
+)2d]
+
+≤ 2dE[Σ j wj (∇L (θt; B)⊤zt,j )2] + 2 dE[Σ j wj (b(t) 
+
+> μ,j
+
+)2]
+
+≤ 2wqd ∥ ∇L (θt; B) ∥2 + μ2L2d3
+
+2
+
+≤ 2wqd (∥ ∇L (θt) ∥2 +ξ2) + μ2L2d3
+
+2 .
+
+(A.22) This complete the proof of Lemma 1 
+
+Theorem 1 (Convergence of DiZO ). Assume that A1-A3 hold. With training time T and learning rate η =
+
+qw/ (︂ 2Lqwd + 2 √︂ (Lqwd )2 + T M 
+
+> L(θ0)−L (θ⋆)
+
+)︂ , then the iteration of DiZO satisfies: 
+
+1
+
+T 
+
+> T−1
+
+∑︂ 
+
+> 0
+
+E[∥∇L (θt)∥2] ≤ O(︂ 
+
+√Mw2√T)︂ +O(︂ w−ww ξ2)︂ +O(μ2), (A.23) 
+
+where M =(︁ 2Lq 3ww (w + w)dξ 2 + L3μ2(q2w2d3 + qwd 4))︁ /16 .Proof. By the Standard Descent Lemma, we know that, 
+
+L(θt+1 ) ≤ L (θt) − η∇L (θt)⊤ ˆgt + Lη 2
+
+2 ∥ ˆgt ∥2 (A.24) Substituting Equations A.22 and A.21 into the descent lemma and taking the expected value of the random variable yields, 
+
+E[L(θt+1 )] ≤ E[L(θt)] − η wq ∥ ∇L (θt) ∥2
+
+2 + η (w − w)qξ 2
+
+4 + η μ2L2d3
+
+8wq 
+
++ Lη 2wqd (∥ ∇L (θt) ∥2 +ξ2) + μ2η2L3d3
+
+4
+
+(A.25) The objective function remains decreasing when 0 < η < w 
+
+> 2Ldw
+
+, thus, 
+
+˜η ∥ ∇L (θt) ∥2 ≤ E[L(θt)] − E[L(θt+1 )] + η (w − w)qξ 2
+
+4 + η μ2L2d3
+
+8wq + μ2η2L3d3
+
+4 + Lη 2wqdξ 2 (A.26) 14 where ˜η = ηwq  
+
+> 2
+
+− Lη 2wqd . By summing the equation (A.26) over time steps and defining optimal value of the objective function L(θ∗) = min θ L(θ) we obtain, 
+
+1
+
+T 
+
+> T−1
+
+∑︂ 
+
+> 0
+
+E[∥ ∇L (θt) ∥2] ≤ L(θ0) − L (θ∗)
+
+T ˜η + η(w − w)qξ 2
+
+4˜ η + ημ 2L2d3
+
+8wq ˜η + μ2η2L3d3
+
+4˜ η + Lη 2wqdξ 2
+
+˜η (A.27) To obtain the optimal convergence bound, we differentiate the formula w.r.t. η, select η⋆ = qw   
+
+> 2
+> Lqwd +√︂ (Lqwd )2+T M
+> L(θ0)−L (θ⋆)
+
+, and obtain the convergence bound: 
+
+1
+
+T 
+
+> T−1
+
+∑︂ 
+
+> 0
+
+E[∥ ∇L (θt) ∥2] ≤ (w − w)ξ2
+
+2w + L2d3μ2
+
+4q2w2 + 8
+
+q2w2√︃ 
+
+(L(θ0) − L (θ⋆)) MT + 16 Lwd (L(θ0) − L (θ⋆)) 
+
+qw 2T (A.28) where M = Lq 3ww (w+w)dξ 2 
+
+> 8
+
++ L3μ2(q2w2d3+qwd 4)16 . This completes the proof. 
+
+# B Empirical Analysis on the Descending Advantage of DiZO 
+
+To isolate the effect of DiZO’s directional reweighting, we analyze the one-step change in the global objective L(θ). For the update θt+1 = θt − ηˆgt , Taylor’s theorem gives: 
+
+L(θt+1 ) = L(θt − ηˆgt) = L(θt) − η∇L (θt)⊤ ˆgt + η2
+
+2 ˆg⊤ 
+
+> t
+
+∇2L(˜︁ θt)ˆ gt (B.1) where ˜︁ θt lies on the line segment between θt and θt+1 . Our ZO experiments use learning rates η in the range [10 −8, 10 −3]. Thus, we use ∇L (θt)⊤ ˆgt as a leading-order diagnostic of gradient quality. Because DiZO and the uniform baseline are evaluated at the same parameter iterate using identical mini-batches, perturbation directions, and directional finite differences, their comparison isolates the effect of directional reweighting. We quantify the gain from directional reweighting as DiZO: ∇L (θt)⊤ ˆgDiZO t =
+
+> q
+
+∑︂ 
+
+> j=1
+
+wj ∇L (θt)⊤∆μ(zj )zj
+
+MeZO ( q = 4 ): ∇L (θt)⊤ ˆgunif orm t = 1
+
+q
+
+> q
+
+∑︂ 
+
+> j=1
+
+∇L (θt)⊤∆μ(zj )zj
+
+∆t = ∇L (θt)⊤ ˆgDiZO t − ∇L (θt)⊤ ˆgunif orm t =
+
+> q
+
+∑︂ 
+
+> j=1
+
+(︂ 
+
+wj − 1
+
+q)︂ ∇L (θt)⊤∆μ(zj )zj
+
+(B.2) Under the same learning rate, ∆t > 0 indicates that DiZO yields a larger predicted first-order decrease than uniform weighting. For this analysis, we construct SST-2 training, validation, and test subsets containing 1,000, 500, and 1,000 examples, re-spectively, and fine-tune OPT-1.3B. At each of the first 3,000 optimization steps, we compute the full-batch BP gradient over the 1,000-example training subset as the reference global gradient. We then construct the central finite-difference matrix ∆μ
+
+from the current mini-batch, compute the DiZO direction weights, and evaluate ∆t. Both estimators use the same perturbation directions and finite-difference estimates, differing only in their aggregation weights. The results are shown in the Figure 8. As shown in Figure 8, ∆t is positive at nearly every evaluated step. This result indicates that DiZO’s SNR-based weighting assigns greater aggregate importance to directions that contribute more strongly to global-gradient alignment, thereby producing a larger leading-order decrease than uniform q = 4 aggregation. This observation provides direct empirical support for the proposed reweighting mechanism and is consistent with the faster loss reduction achieved by DiZO. 15 500 1000 1500 2000 2500 3000 
+
+Training step 
+
+−0.5 0.0 0.5 1.0 
+
+> Δglobal
+> t
+
+×10 4 
+
+> Per-step difference Moving average
+
+0250 500 750 1000 1250 1500 
+
+> Smoothed  Δglobal
+> t
+
+Figure 8: ∆t between DiZO and uniform weighting over the first 3,000 optimization steps on SST-2 with OPT-1.3B. The raw per-step values and their moving average are shown. Positive values indicate stronger alignment with the reference full-batch gradient for DiZO. 
+
+# C Pseudocode of DiZO 
+
+The complete pseudocode for the DiZO algorithm is as Algorithm 1. 16 Algorithm 1 DiZO Algorithm 
+
+Input: model parameters θ, loss function L(θ; B) ∈ RB , step budget T , perturbation scale μ, learning rate η, hard/easy ratio 
+
+(α, β ), temperature τ . 
+
+> 1:
+
+for t = 1 , ..., T do  
+
+> 2:
+
+Sample batch B ⊂ D 
+
+> 3:
+
+Initialize ∆t ∈ RB×q 
+
+> 4:
+
+θ ← θt 
+
+> 5:
+
+for j = 1 , ..., q do  
+
+> 6:
+
+Sample random seed s 
+
+> 7:
+
+θ ← PerturbParameters( θ, μ, s j ) 
+
+> 8:
+
+L+ ← L (θ; B) 
+
+> 9:
+
+θ ← PerturbParameters( θ, −2μ, s j ) 
+
+> 10:
+
+L− ← L (θ; B) 
+
+> 11:
+
+θ ← PerturbParameters( θ, μ, s j ) 
+
+> 12:
+
+∆t[: , j ]← (L+ − L−)/(2 μ) 
+
+> 13:
+
+end for  
+
+> 14:
+
+σ2 
+
+> c
+
+← Var j∈{ 1,2,...,q }(∆ μ[i, :])  
+
+> 15:
+
+∆Bhard  
+
+> μ
+
+← Select (︁ ∆μ, α, σ2 
+
+> c
+
+, DESCENDING )︁  
+
+> 16:
+
+∆Beasy  
+
+> μ
+
+← Select (︁ ∆μ, β, σ2 
+
+> c
+
+, ASCENDING )︁  
+
+> 17:
+
+Sj ← Mean(∆ Bhard  
+
+> μ
+
+[: , j ]) , j = 1 , ..., q  
+
+> 18:
+
+Nj ← Var(∆ Beasy  
+
+> μ
+
+[: , j ]) , j = 1 , ..., q  
+
+> 19:
+
+SN R j ← | Sj |/√︁ Nj , j = 1 , ..., q  
+
+> 20:
+
+wj ← softmax( SN R j ), j = 1 , ..., q  
+
+> 21:
+
+Estimate gradient: ˆg(θ) = ∑︁ qj wj ∆μzj 
+
+> 22:
+
+θt+1 ← θt − ηˆg(θt) 
+
+> 23:
+
+end for  
+
+> 24:
+
+function SELECT (∆μ, r, σ2 
+
+> c
+
+, order ) 
+
+> 25:
+
+B ← length( σ2 
+
+> c
+
+) 
+
+> 26:
+
+k ← ⌈ rB ⌉ 
+
+> 27:
+
+π ← argsort( σ2 
+
+> c
+
+, order)  
+
+> 28:
+
+return ∆μ[π1: k, :]  
+
+> 29:
+
+end function  
+
+> 30:
+
+function PERTURB PARAMETERS (θ, μ, s ) 
+
+> 31:
+
+Reset random number generator with seed s  
+
+> 32:
+
+for θi ∈ θ do  
+
+> 33:
+
+z ∼ Uniform {+1 , −1} 
+
+> 34:
+
+θi ← θi + μz  
+
+> 35:
+
+end for  
+
+> 36:
+
+return θ 
+
+> 37:
+
+end function Output: Optimized parameters θT
+
+17 D More Analysis on the SNR Score 
+
+We fine-tuned OPT-1.3B separately on SST-2, BoolQ, and WIC. For each task, we randomly sampled mini-batches of 64 examples and constructed a finite-difference matrix ∆μ ∈ R64 ×100 for each mini-batch using 100 independently sampled Rademacher perturbation directions. We then computed the direction-wise SNR statistics used by DiZO from these matrices. 
+
+D.1 More Results on Cross-direction Variance 
+
+We use the cross-directional variance σ2 
+
+> c,i
+
+= Var z (∆ μ,i :) of each sample in the difference matrix as a proxy for ∥ ∇L (θ; xi) ∥2
+
+of each sample. We select the first q = 4 , 16 , 32 , 64 , 100 directions out of 100, calculate σ2 
+
+> c,i
+
+of each sample, and then compared it to the ∥ ∇L (θ; xi) ∥2. After sorting the samples in ascending order by ∥ ∇L (θ; xi) ∥2, the results of the σ2 
+
+> c,i
+
+versus 
+
+∥ ∇L (θ; xi) ∥2 are shown in the Figure 9 and 10. 8 16 24 32 40 48 56 64 Sample rank (sorted by exact BP gradient norm) 100 200 300 400 500 600 Gradient magnitude 
+
+Exact BP norm   
+
+> 2
+> c,i
+
+q = 4 (aligned)   
+
+> 2
+> c,i
+
+q = 8 (aligned)   
+
+> 2
+> c,i
+
+q = 16 (aligned)   
+
+> 2
+> c,i
+
+q = 32 (aligned)   
+
+> 2
+> c,i
+
+q = 64 (aligned)   
+
+> 2
+> c,i
+
+q = 100 (aligned) 
+
+Figure 9: σ2 
+
+> c,i
+
+vs. ∥ ∇L (θ; xi) ∥2 on WIC 8 16 24 32 40 48 56 64 Sample rank (sorted by exact BP gradient norm) 01000 2000 3000 4000 5000 6000 Gradient magnitude 
+
+Exact BP norm   
+
+> 2
+> c,i
+
+q = 4 (aligned)   
+
+> 2
+> c,i
+
+q = 8 (aligned)   
+
+> 2
+> c,i
+
+q = 16 (aligned)   
+
+> 2
+> c,i
+
+q = 32 (aligned)   
+
+> 2
+> c,i
+
+q = 64 (aligned)   
+
+> 2
+> c,i
+
+q = 100 (aligned) 
+
+Figure 10: σ2 
+
+> c,i
+
+vs. ∥ ∇L (θ; xi) ∥2 on BoolQ 
+
+D.2 More Results on Cross-sample Variance 
+
+We estimate the heterogeneity z⊤ 
+
+> j
+
+Σxzj along direction zj using the variance of ∆μ for each sample in each perturbation direction. We sort the samples based on true BP gradient norm ∥ ∇L (θ; xi) ∥ and then select easiest subset Beasy using different ratios β = 0 .2, 0.4, 0.6, 0.8, 1.0. The results are displayed in Figure 11-12. 18 0 25 50 75 100 Direction rank (sorted by exact BP value) 0.1 0.2 0.3 0.4 0.5 Projected covariance 
+
+×10 5
+
+BP projection variance 
+
+Nj of easy 
+
+0 25 50 75 100 Direction rank (sorted by exact BP value) 0.1 0.2 0.3 0.4 0.5 0.6 0.7 Projected covariance 
+
+×10 5
+
+BP projection variance 
+
+Nj of easy 
+
+0 25 50 75 100 Direction rank (sorted by exact BP value) 0.2 0.4 0.6 0.8 1.0 1.2 Projected covariance 
+
+×10 5
+
+BP projection variance 
+
+Nj of easy 
+
+0 25 50 75 100 Direction rank (sorted by exact BP value) 0.5 1.0 1.5 Projected covariance 
+
+×10 5
+
+BP projection variance 
+
+Nj of easy (a) β = 0 .4 (b) β = 0 .6 (c) β = 0 .8 (d) β = 1 .0
+
+Figure 11: Comparison of Nj = Var x∈B easy (∆μ, :j ) and z⊤
+
+j Σeasy x zj on WIC over 100 directions sorted by z⊤
+
+j Σeasy x zj0 25 50 75 100 Direction rank (sorted by exact BP value) 1234567Projected covariance 
+
+×10 5
+
+BP projection variance 
+
+Nj of easy 
+
+0 25 50 75 100 Direction rank (sorted by exact BP value) 246810 Projected covariance 
+
+×10 5
+
+BP projection variance 
+
+Nj of easy 
+
+0 25 50 75 100 Direction rank (sorted by exact BP value) 2.5 5.0 7.5 10.0 12.5 15.0 Projected covariance 
+
+×10 5
+
+BP projection variance 
+
+Nj of easy 
+
+0 25 50 75 100 Direction rank (sorted by exact BP value) 010 20 30 40 50 Projected covariance 
+
+×10 5
+
+BP projection variance 
+
+Nj of easy 
+
+(a) β = 0 .4 (b) β = 0 .6 (c) β = 0 .8 (d) β = 1 .0
+
+Figure 12: Comparison of Nj = Var x∈B easy (∆μ, :j ) and z⊤
+
+j Σeasy x zj on BoolQ over 100 directions sorted by z⊤
+
+j Σeasy x zj
+
+D.3 SNR Score of Directions on Different Tasks 
+
+We simulated the actual training process by sorting the samples according to their cross-directional standard deviation, then selected samples of varying difficulty using different ratios a and b, and calculated the SNR scores for 100 perturbation direc-tions. We also calculated the cosine similarity between the ZO gradients generated from these 100 directions and the true BP gradients for the current batch. We then ranked the 100 directions from lowest to highest cosine similarity and compared the SNR scores with the cosine similarity; the results are shown in the Figure 13-15. 1 20 40 60 80 100 
+
+> Direction rank (ascending cosine)
+> 0.0 0.2 0.4 0.6 0.8 1.0 1.2
+> SNR score
+> SNR score cosine similarity 02468
+> cosine similarity
+> ×10 −5
+
+(a) α = 1 .0, β = 1 .01 20 40 60 80 100  
+
+> Direction rank (ascending cosine)
+> 0.0 0.5 1.0 1.5 2.0 2.5
+> SNR score
+> SNR score cosine similarity 02468
+> cosine similarity
+> ×10 −5
+
+(b) α = 0 .75 , β = 0 .51 20 40 60 80 100  
+
+> Direction rank (ascending cosine)
+> 0.0 0.5 1.0 1.5 2.0 2.5 3.0 3.5 4.0
+> SNR score
+> SNR score cosine similarity 02468
+> cosine similarity
+> ×10 −5
+
+(c) α = 0 .25 , β = 0 .5
+
+Figure 13: Relationship between the SNR score and cos(ˆ gj , ∇L (θ; B)) calculated on SST2. Directions are ranked by 
+
+cos(ˆ gj , ∇L (θ; B)) 
+
+19 1 20 40 60 80 100 
+
+> Direction rank (ascending cosine)
+> 0.00 0.25 0.50 0.75 1.00 1.25 1.50 1.75
+> SNR score
+> SNR score cosine similarity 0.0 0.2 0.4 0.6 0.8 1.0
+> cosine similarity
+> ×10 −4
+
+(a) α = 1 .0, β = 1 .01 20 40 60 80 100  
+
+> Direction rank (ascending cosine)
+> 0.0 0.5 1.0 1.5 2.0 2.5 3.0
+> SNR score
+> SNR score cosine similarity 0.0 0.2 0.4 0.6 0.8 1.0
+> cosine similarity
+> ×10 −4
+
+(b) α = 0 .75 , β = 0 .51 20 40 60 80 100  
+
+> Direction rank (ascending cosine)
+> 012345
+> SNR score
+> SNR score cosine similarity 0.0 0.2 0.4 0.6 0.8 1.0
+> cosine similarity
+> ×10 −4
+
+(c) α = 0 .25 , β = 0 .5
+
+Figure 14: Relationship between the SNR score and cos(ˆ gj , ∇L (θ; B)) calculated on WIC. Directions are ranked by 
+
+cos(ˆ gj , ∇L (θ; B)) 1 20 40 60 80 100 
+
+> Direction rank (ascending cosine)
+> 01234567
+> SNR score
+> SNR score cosine similarity −2 0246
+> cosine similarity
+> ×10 −5
+
+(a) α = 0 .75 , β = 0 .25 1 20 40 60 80 100  
+
+> Direction rank (ascending cosine)
+> 01234
+> SNR score
+> SNR score cosine similarity −2 0246
+> cosine similarity
+> ×10 −5
+
+(b) α = 0 .5, β = 0 .51 20 40 60 80 100  
+
+> Direction rank (ascending cosine)
+> 01234
+> SNR score
+> SNR score cosine similarity −2 0246
+> cosine similarity
+> ×10 −5
+
+(c) α = 0 .25 , β = 0 .75 
+
+Figure 15: Relationship between the SNR score and cos(ˆ gj , ∇L (θ; B)) calculated on BoolQ. Directions are ranked by 
+
+cos(ˆ gj , ∇L (θ; B)) 
+
+# E Detailed Experiment Settings 
+
+E.1 Detailed Experiment Setting on RoBERTa-large 
+
+For the experiments on Roberta-Large, we tested the results on each task using the hyperparameters shown in the Table 6 and random seeds of 13, 21, 42, 87, and 100 to ensure the reliability of the results. For all experiments on Roberta-Large, the learning rate is set to a constant. The experimental results for k=16-shot and k=512-shot are presented in the Table 7. 
+
+Experiment Hyperparameters Values 
+
+DiZO Batch size 64 Learning rate ( k = 16 ) 7 × 10 −6
+
+Learning rate ( k = 512 ) 3 × 10 −6
+
+μ 3 × 10 −3
+
+Hard/Easy ratio ( α, β ) {(1 .0, 0.75) , (0 .5, 0.3) }
+
+Temperature τ for softmax 1
+
+Weight decay {0,0.15} MeZO Batch size 64 Learning rate ( k = 16 ) 3 × 10 −6
+
+Learning rate ( k = 512 ) 3 × 10 −6
+
+μ 3 × 10 −3
+
+Weight decay 0
+
+Table 6: The hyperparameter grids used for RoBERTa-large experiments. 20 Task SST-2 SST-5 SNLI MNLI RTE TREC Average Type sentiment natural language inference topic –Zero-shot 79.0 35.5 50.2 48.8 51.4 32.0 49.5 LP ( k = 16 ) 76.0 (2.8) 40.3 (1.9) 66.0 (2.7) 56.5 (2.5) 59.4 (5.3) 51.3 (5.5) 58.3 LP ( k = 512 ) 91.3 (0.5) 51.7 (0.5) 80.9 (1.0) 71.5 (1.1) 73.1 (1.5) 89.4 (0.5) 76.3 Gradient-free methods: k = 16 
+
+## MeZO 90.5 (1.2) 45.5 (2.0) 68.5 (3.9) 58.7 (2.5) 64.0 (3.3) 76.9 (2.7) 67.4 HiZOO † 93.2 (0.8) 46.2 (1.1) 74.6 (1.3) 64.9 (1.7) 66.8 (1.2) 79.8 (1.3) 70.9 FZOO 93.3 47.6 75.9 64.9 67.9 78.8 71.4 LOZO 88.0 (5.8) 41.3 (2.8) 73.4 (4.0) 61.6 (4.6) 61.2 (9.1) 77.9 (7.4) 67.2 DiZO 92.5 (1.3) 45.6 (2.4) 75.2 (3.4) 66.9 (5.9) 65.6 (2.3) 84.8 (3.3) 71.8 
+
+## Gradient-free methods: k = 512 
+
+## MeZO 93.3 (0.7) 53.2 (1.4) 83.0 (1.0) 78.3 (0.5) 78.6 (2.0) 94.3 (1.3) 80.1 HiZOO † 95.5 (0.4) 53.2 (0.9) 82.6 (0.7) 77.7 (0.6) 80.0 (1.5) 94.6 (1.1) 80.6 FZOO 94.2 55.1 84.6 79.9 79.1 95.6 81.4 LOZO 94.1 (0.7) 53.0 (0.4) 85.4 (0.8) 80.4 (1.0) 79.7 (2.0) 95.5 (0.4) 81.4 DiZO 94.8 (0.7) 55.4 (1.8) 84.4 (0.6) 79.3 (0.7) 80.5 (1.9) 96.4 (0.6) 81.8 
+
+Table 7: Experimental results on RoBERTa-Large (350M). Results are reported as mean accuracy, with standard deviations in parentheses. Bold values indicate the best results among gradient-free methods under the same k setting. HiZOO † requires 
+
+2 × M memory. 
+
+E.2 Detailed Experiment Setting on Large Generative Models 
+
+For the OPT and Llama experiments, we evaluate DiZO on nine language understanding benchmarks: SST-2, RTE, CB, BoolQ, WSC, WiC, MultiRC, COPA, and ReCoRD. These tasks span sentiment classification, natural language inference, question answering, word-sense disambiguation, coreference resolution, commonsense reasoning, and reading comprehension. We con-sider both full-parameter fine-tuning and parameter-efficient variants based on LoRA and prefix tuning. To ensure a controlled comparison, all methods use identical data splits, prompt templates, training budgets, and evaluation protocols. DiZO and the multi-query MeZO baseline both use q = 4 perturbation directions, with a mini-batch size of 64 and zero weight decay unless otherwise specified. The hyperparameters for finetuning OPT and Llama models are shown in Table 8 and 9. 21 Experiment Hyperparameters Values 
+
+DiZO Batch size 16 Learning rate {9 × 10 −8, 1 × 10 −7, 3 × 10 −7}
+
+μ 1 × 10 −3
+
+hard/easy ratio ( α, β ) {(0 .5, 0.3) , (0 .75 , 0.5) }
+
+Temperature τ for softmax 1
+
+Weight decay 0
+
+MeZO ( q = 4 ) Batch size 16 Learning rate {9 × 10 −8, 1 × 10 −7, 3 × 10 −7}
+
+μ 1 × 10 −3
+
+Weight decay 0
+
+Table 8: The hyperparameter grids used for Llama3-8B experiments. 
+
+Experiment Hyperparameters Values 
+
+DiZO Batch size 16 Learning rate {1 × 10 −7, 5 × 10 −7, 7 × 10 −7}
+
+μ {8 × 10 −4, 1 × 10 −3}
+
+hard/easy ratio ( α, β ) {(0 .75 , 0.5) , (0 .5, 0.3) }
+
+Temperature τ for softmax 1
+
+Weight decay 0
+
+DiZO-lora Batch size 16 Learning rate {9 × 10 −6, 3 × 10 −5, 5 × 10 −5}
+
+μ 1 × 10 −3
+
+hard/easy ratio ( α, β ) (0 .5, 0.3) 
+
+Temperature τ for softmax 1
+
+Weight decay 0DiZO-prefix Batch size 16 Learning rate {3 × 10 −3, 5 × 10 −3, 7 × 10 −3}
+
+μ 1 × 10 −3
+
+hard/easy ratio ( α, β ) (0 .5, 0.3) 
+
+Temperature τ for softmax 1
+
+Weight decay 0MeZO ( q = 4 ) Batch size 16 Learning rate {1 × 10 −7, 5 × 10 −7, 7 × 10 −7}
+
+μ 1 × 10 −3
+
+Weight decay 0
+
+Table 9: The hyperparameter grids used for OPT experiments. 22 F Detailed Memory Overhead Comparison 
+
+We show the detailed numbers of memory overhead comparsion results in Table 10 , which also corresponds to Figure 6 in the main text. Table 10 summarizes the GPU memory profiling results. We disable additional memory-saving techniques, such as gradient checkpointing, and use a per-device batch size of 1 to assess the minimum GPU memory required under each optimization setting. GPU memory usage is monitored using NVIDIA’s nvidia-smi utility.                             
+
+> Method Zero-shot/MeZO (FT)/DiZO (FT) HiZOO (FT) ICL Adam (FT)
+> 1.3B 1×A100 (4 GB) 1×A100 (7 GB) 1×A100 (6 GB) 1×A100 (27 GB) 2.7B 1×A100 (7 GB) 1×A100 (13 GB) 1×A100 (8 GB) 1×A100 (55 GB) 6.7B 1×A100 (14 GB) 1×A100 (29 GB) 1×A100 (16 GB) 2×A100 (156 GB) 13B 1×A100 (26 GB) 1×A100 (53 GB) 1×A100 (29 GB) 4×A100 (316 GB) 30B 1×A100 (58 GB) 2×A100 (118 GB) 1×A100 (62 GB) 8×A100 (633 GB) 66B 2×A100 (128 GB) 3×A100 (246 GB) 2×A100 (134 GB) 16 ×A100
+
+Table 10: GPU memory usage on MultiRC with an average sequence length of 400 tokens. Results for ICL, full-parameter fine-tuning and HiZOO(FT) are taken from MeZO (Malladi et al. 2023) and HiZOO (Zhao et al. 2025b). 
+
+# G Details on the Ablation Studies 
+
+G.1 Effect of Hard and Easy Subset Ratios 
+
+We investigate the sensitivity of DiZO to the proportions of examples used to estimate the signal and noise components of its direction-wise SNR score. For each mini-batch B, examples are ranked by the cross-direction variance σ2 
+
+> c,i
+
+= Var z (∆ μ,i :), with larger values indicating harder examples. For SNR j = |Sj |/√︁ Nj , when α, β > 0, we select the hardest α fraction of examples to form Bhard for computing the numerator and the easiest β fraction to form Beasy for computing the denominator. In our experiments, α and β may also take negative values to encode reversed selection: α < 0 selects the easiest |α| fraction for the numerator, whereas β < 0 selects the hardest |β| fraction for the denominator. The two subsets are not required to be disjoint and may overlap. When α = 0 and β̸ = 0 , we discard the signal component and use the noise-only score SNR j = 1 /N j .Conversely, when β = 0 and α̸ = 0 , we discard the noise component and use the signal-only score SNR j = |Sj |. When 
+
+(α, β ) = (0 , 0) , all directions are assigned equal scores, yielding uniform weights wj = 1 /q , and the method reduces to the uniform MeZO baseline with q = 4 . For each (α, β ) configuration, we compute the corresponding direction weights, fine-tune OPT-1.3B on SST-2, and validation and test accuracies. All other experimental settings are held fixed to isolate the effects of α
+
+and β. For ease of comparison, we subtracted MeZO (q = 4) ’s accuracy from the accuracy obtained under each experimental setup and the results are presented in Figure 16 and Table 11. Figure 16 shows that configurations with α > 0 and β > 0 generally yield the most consistent improvements. This pat-tern supports the intended interpretation of the two SNR components: hard examples provide a more informative estimate of directional signal, whereas easy examples provide a more stable estimate of directional inconsistency. Reversing the selection order often reduces accuracy, indicating that the gains do not arise merely from introducing non-uniform direction weights but depend on assigning the appropriate roles to hard and easy examples. Similarly, one-sided variants with α = 0 or β = 0 
+
+produce smaller and less consistent gains, suggesting that the numerator and denominator provide complementary information. These results support their joint use in DiZO. Additional results are provided in the supplementary material. 23 βα −0.75 −0.50 −0.25 0 0.25 0.50 0.75 1.00 
+
+Validation accuracy (%) 
+
+−0.75 86.80 87.20 86.60 86.40 89.40 89.00 87.40 86.80 
+
+−0.50 86.00 86.60 86.80 85.80 87.40 87.00 86.40 86.20 
+
+−0.25 85.60 86.40 86.20 85.40 86.40 87.00 86.80 85.80 
+
+0 84.40 86.00 87.20 85.80 86.40 86.20 85.20 84.60 
+
+0.25 87.80 88.20 88.00 87.20 89.20 89.60 88.40 87.80 
+
+0.50 88.00 88.40 88.00 87.20 89.60 90.60 89.00 88.00 
+
+0.75 87.40 87.80 87.60 87.00 91.00 91.20 89.40 87.80 
+
+1.00 87.60 87.40 87.00 86.60 89.80 90.60 89.20 87.60 
+
+Test accuracy (%) 
+
+−0.75 88.99 89.11 88.76 88.30 90.71 90.48 88.88 89.22 
+
+−0.50 88.42 88.65 89.11 88.76 89.79 88.88 89.11 88.88 
+
+−0.25 88.53 88.42 89.33 88.53 87.73 88.53 88.65 88.53 
+
+0 87.27 88.53 88.88 88.30 88.42 88.88 87.16 85.67 
+
+0.25 90.14 89.56 90.02 89.11 90.37 90.14 90.71 90.14 
+
+0.50 89.45 89.68 90.60 88.88 90.94 90.83 90.94 90.14 
+
+0.75 89.45 89.68 89.79 88.65 91.17 91.28 90.60 89.45 
+
+1.00 90.02 89.11 88.99 88.65 91.17 91.40 90.83 89.68 
+
+Table 11: Validation and test accuracies under different (α, β ) configurations on SST-2 with OPT-1.3B. The configuration 
+
+(α, β ) = (0 , 0) corresponds to MeZO with q = 4 . Bold values indicate the best result on each split. All other experimental settings are held fixed. −0.75 −0.5 −0.25 0 0.25 0.5 0.75 1
+
+Easy-subset ratio β
+
+10.75 0.5 0.25 0−0.25 −0.5 −0.75                                                         
+
+> Hard-subset ratio  α
+> +1.80 +1.60 +1.20 +0.80 +4.00 +4.80 +3.40 +1.80 +1.60 +2.00 +1.80 +1.20 +5.20 +5.40 +3.60 +2.00 +2.20 +2.60 +2.20 +1.40 +3.80 +4.80 +3.20 +2.20 +2.00 +2.40 +2.20 +1.40 +3.40 +3.80 +2.60 +2.00 -1.40 +0.20 +1.40 +0.00 +0.60 +0.40 -0.60 -1.20 -0.20 +0.60 +0.40 -0.40 +0.60 +1.20 +1.00 +0.00 +0.20 +0.80 +1.00 +0.00 +1.60 +1.20 +0.60 +0.40 +1.00 +1.40 +0.80 +0.60 +3.60 +3.20 +1.60 +1.00
+
+−4 −2 024
+
+> Accuracy gain ( %)
+
+MeZO baseline Best score 
+
+(a) Validation set. −0.75 −0.5 −0.25 0 0.25 0.5 0.75 1
+
+Easy-subset ratio β
+
+10.75 0.5 0.25 0−0.25 −0.5 −0.75                                                         
+
+> Hard-subset ratio  α
+> +1.72 +0.80 +0.69 +0.34 +2.87 +3.10 +2.52 +1.38 +1.15 +1.38 +1.49 +0.34 +2.87 +2.98 +2.29 +1.15 +1.15 +1.38 +2.29 +0.57 +2.64 +2.52 +2.64 +1.83 +1.83 +1.26 +1.72 +0.80 +2.06 +1.83 +2.41 +1.83 -1.03 +0.23 +0.57 +0.00 +0.11 +0.57 -1.15 -2.64 +0.23 +0.11 +1.03 +0.23 -0.57 +0.23 +0.34 +0.23 +0.11 +0.34 +0.80 +0.46 +1.49 +0.57 +0.80 +0.57 +0.69 +0.80 +0.46 +0.00 +2.41 +2.18 +0.57 +0.92
+
+−4 −2 024
+
+> Accuracy gain ( %)
+
+MeZO baseline Best score (b) Test set. 
+
+Figure 16: Accuracy changes relative to MeZO with q = 4 under different (α, β ) configurations on SST-2 with OPT-1.3B: (a) validation accuracy and (b) test accuracy. Each cell reports ∆Acc( α, β ) = Acc( α, β ) − Acc(0 , 0) in percentage points. Positive values indicate improvements over uniform weighting. All other experimental settings are held fixed. 24 G.2 Effect of the Softmax Temperature 
+
+The softmax temperature τ controls the concentration of the normalized direction weights. Specifically, a smaller τ produces a sharper distribution that assigns more weight to directions with high SNR scores, whereas a larger τ yields a flatter distribution closer to uniform weighting. To evaluate the sensitivity of DiZO to this hyperparameter, we vary τ on RTE and SST-2 while holding all other experimental settings fixed. As shown in Table 12, concentrating the weights on a small number of high-SNR directions improves performance on some datasets, but can lead to less robust performance on others. These results highlight the importance of using an appropriate temperature to balance directional selectivity and weight uniformity.                                  
+
+> τ
+> Dataset Split 0.10.51510 20
+> RTE Val. 63.80 65.40 65.00 61.80 61.40 62.20 Test 67.15 67.15 66.43 63.90 64.26 64.98 SST-2 Val. 90.80 91.20 91.00 88.20 87.00 86.80 Test 90.60 91.17 91.97 90.14 88.88 88.76
+
+Table 12: Sensitivity of DiZO to the softmax temperature τ on RTE and SST-2. Validation and test accuracies are reported in percentage points. Bold values indicate the best result for each dataset and split. 25
